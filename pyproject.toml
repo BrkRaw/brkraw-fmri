@@ -46,3 +46,7 @@ artifacts = [
 [tool.hatch.build.targets.sdist]
 include = ["src", "tests", "README.md", "pyproject.toml"]
 
+
+[tool.uv.sources]
+brkraw = { git = "https://github.com/BrkRaw/brkraw", tag = "0.6.1rc2" }
+brkraw-viewer = { git = "https://github.com/BrkRaw/brkraw-viewer", branch = "import/0.5.0b1" }
