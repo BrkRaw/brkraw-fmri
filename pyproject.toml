@@ -4,7 +4,7 @@ version = "0.0.1"
 description = "Functional MRI add-on for brkraw: BIDS sidecar specs, paradigm events and analyses"
 readme = "README.md"
 requires-python = ">=3.9"
-license = "GPL-3.0-or-later"
+license = "MIT"
 classifiers = [
     "Intended Audience :: Science/Research",
     "Natural Language :: English",
