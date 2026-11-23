@@ -1,18 +1,48 @@
 [project]
 name = "brkraw-fmri"
 version = "0.0.1"
-description = "brkraw-fmri: created by giljoby site new-module"
+description = "Functional MRI add-on for brkraw: BIDS sidecar specs, paradigm events and analyses"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.9"
+license = "GPL-3.0-or-later"
+classifiers = [
+    "Intended Audience :: Science/Research",
+    "Natural Language :: English",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
+]
 dependencies = [
+    "brkraw>=0.6.1rc2",
+    "numpy",
+    "nibabel",
 ]
 
+[project.optional-dependencies]
+viewer = ["brkraw-viewer>=0.5.0b1"]
+
 [dependency-groups]
-dev = []
+dev = ["pytest"]
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/brkraw_fmri"]
+# brkraw_hook.yaml, specs/, rules/ and transforms/ live inside the package
+# and are included as package data (hatch ships every file under the package).
+artifacts = [
+    "src/brkraw_fmri/brkraw_hook.yaml",
+    "src/brkraw_fmri/specs/**",
+    "src/brkraw_fmri/rules/**",
+    "src/brkraw_fmri/transforms/**",
+]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "README.md", "pyproject.toml"]
+
