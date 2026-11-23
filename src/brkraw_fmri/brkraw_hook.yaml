@@ -1,0 +1,9 @@
+docs: docs.md
+specs:
+  - specs/functional_common.yaml
+  - specs/functional_epi.yaml
+  - specs/functional_sordino.yaml
+rules:
+  - rules/functional.yaml
+transforms:
+  - specs/utils.py

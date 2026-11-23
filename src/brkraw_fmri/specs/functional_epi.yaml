@@ -1,0 +1,59 @@
+__meta__:
+  name: "functional_epi"
+  version: "0.1.0"
+  description: "BIDS functional sidecar for EPI: common fields plus echo spacing, readout time and phase encoding."
+  category: "metadata_spec"
+  transforms_source: "./utils.py"
+  include: "functional_common.yaml"
+
+EffectiveEchoSpacing:
+  inputs:
+    pixel_bandwidth:
+      sources:
+        - file: visu_pars
+          key: VisuAcqPixelBandwidth
+    enc_matrix:
+      sources:
+        - file: method
+          key: PVM_EncMatrix
+    grad_encoding:
+      sources:
+        - file: visu_pars
+          key: VisuAcqGradEncoding
+    phase_factor:
+      sources:
+        - file: acqp
+          key: ACQ_phase_factor
+  transform: effective_echo_spacing
+
+TotalReadoutTime:
+  inputs:
+    pixel_bandwidth:
+      sources:
+        - file: visu_pars
+          key: VisuAcqPixelBandwidth
+    enc_matrix:
+      sources:
+        - file: method
+          key: PVM_EncMatrix
+    grad_encoding:
+      sources:
+        - file: visu_pars
+          key: VisuAcqGradEncoding
+    phase_factor:
+      sources:
+        - file: acqp
+          key: ACQ_phase_factor
+  transform: total_readout_time
+
+PhaseEncodingDirection:
+  inputs:
+    grad_encoding:
+      sources:
+        - file: visu_pars
+          key: VisuAcqGradEncoding
+    enc_steps:
+      sources:
+        - file: method
+          key: PVM_EncSteps1
+  transform: phase_encoding_direction
