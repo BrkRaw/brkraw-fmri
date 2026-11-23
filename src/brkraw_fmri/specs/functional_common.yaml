@@ -1,15 +1,9 @@
 __meta__:
   name: "functional_common"
   version: "0.1.0"
-  description: "Sequence-independent BIDS functional time-series sidecar fields (BIDS 1.11.2). TaskName comes from the context map; SliceTiming is not written."
+  description: "Sequence-independent BIDS functional time-series sidecar fields (BIDS 1.11.2). TaskName comes from the context map; RepetitionTime, timing and readout fields are pending research WI-0048; SliceTiming is not written."
   category: "metadata_spec"
   transforms_source: "./utils.py"
-
-RepetitionTime:
-  sources:
-    - file: visu_pars
-      key: VisuAcqRepetitionTime
-  transform: ms_to_s
 
 EchoTime:
   sources:
@@ -22,12 +16,6 @@ FlipAngle:
     - file: visu_pars
       key: VisuAcqFlipAngle
   transform: first_float
-
-SliceEncodingDirection:
-  sources:
-    - file: visu_pars
-      key: VisuAcqGradEncoding
-  transform: slice_encoding_direction
 
 NumberOfVolumesDiscardedByScanner:
   sources:

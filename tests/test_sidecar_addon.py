@@ -23,6 +23,7 @@ def make_scan(method="<Bruker:EPI>", reps=100, ph_factor=64, extra_method=None, 
         "Method": method,
         "PVM_NRepetitions": reps,
         "PVM_DummyScans": 2,
+        "PVM_EpiNShots": 1,
         "PVM_EncMatrix": [64, 64],
         "PVM_EncSteps1": list(range(-32, 32)),
     }
@@ -92,54 +93,41 @@ def test_zero_diffusion_directions_stay_epi():
 
 # ---- fields and units ------------------------------------------------------
 
-def test_epi_fields():
+PENDING = ("EffectiveEchoSpacing", "TotalReadoutTime", "PhaseEncodingDirection", "SliceEncodingDirection",
+           "SliceTiming", "VolumeTiming", "AcquisitionDuration", "TaskName")
+
+
+def test_epi_single_shot_fields():
     meta, _ = metadata_for(make_scan())
     assert meta["RepetitionTime"] == pytest.approx(1.5)
     assert meta["EchoTime"] == pytest.approx(0.015)
     assert meta["FlipAngle"] == 60.0
     assert meta["NumberOfVolumesDiscardedByScanner"] == 2
-    assert meta["SliceEncodingDirection"] == "k"
-    assert meta["EffectiveEchoSpacing"] == pytest.approx(1 / 250000.0)
-    assert meta["TotalReadoutTime"] == pytest.approx(63 / 250000.0)
-    assert meta["PhaseEncodingDirection"] == "j"
-    assert "SliceTiming" not in meta
-    assert "VolumeTiming" not in meta and "AcquisitionDuration" not in meta
-    assert "TaskName" not in meta
+    for key in PENDING:
+        assert key not in meta
 
 
-def test_segmented_epi_echo_spacing():
-    meta, _ = metadata_for(make_scan(ph_factor=16))  # 4 segments
-    assert meta["EffectiveEchoSpacing"] == pytest.approx(16 / (250000.0 * 64))
-    assert meta["TotalReadoutTime"] == pytest.approx(16 / (250000.0 * 64) * 63)
+@pytest.mark.parametrize("shots", [2, 4])
+def test_segmented_epi_has_no_repetition_time(shots):
+    meta, name = metadata_for(make_scan(extra_method={"PVM_EpiNShots": shots}))
+    assert name == "functional_epi.yaml"
+    assert meta["RepetitionTime"] is None
+    assert meta["EchoTime"] == pytest.approx(0.015)
 
 
-def test_phase_encoding_negative_and_unknown():
-    neg = make_scan(extra_method={"PVM_EncSteps1": list(range(31, -33, -1))})
-    assert metadata_for(neg)[0]["PhaseEncodingDirection"] == "j-"
-    mixed = make_scan(extra_method={"PVM_EncSteps1": [0, 2, 1, 3]})
-    assert metadata_for(mixed)[0]["PhaseEncodingDirection"] is None
-    missing = make_scan()
-    del missing["method"]["PVM_EncSteps1"]
-    assert metadata_for(missing)[0]["PhaseEncodingDirection"] is None
+def test_unknown_segmentation_has_no_repetition_time():
+    scan = make_scan()
+    del scan["method"]["PVM_EpiNShots"]
+    assert metadata_for(scan)[0]["RepetitionTime"] is None
 
 
-def test_phase_axis_follows_grad_encoding():
-    scan = make_scan(extra_visu={"VisuAcqGradEncoding": ["phase_enc", "read_enc"]})
-    assert metadata_for(scan)[0]["PhaseEncodingDirection"] == "i"
-
-
-def test_3d_slice_encoding_direction():
-    scan = make_scan("<Bruker:FLASH>", extra_visu={"VisuAcqGradEncoding": ["read_enc", "phase_enc", "slice_enc"]})
-    assert metadata_for(scan)[0]["SliceEncodingDirection"] == "k"
-    scan = make_scan("<Bruker:FLASH>", extra_visu={"VisuAcqGradEncoding": ["read_enc", "slice_enc", "phase_enc"]})
-    assert metadata_for(scan)[0]["SliceEncodingDirection"] == "j"
-
-
-def test_common_has_no_epi_fields():
+def test_common_fragment_other_4d():
     meta, name = metadata_for(make_scan("<Bruker:FLASH>"))
     assert name == "functional_common.yaml"
-    assert meta["RepetitionTime"] == pytest.approx(1.5)
-    for key in ("EffectiveEchoSpacing", "TotalReadoutTime", "PhaseEncodingDirection"):
+    assert "RepetitionTime" not in meta
+    assert meta["EchoTime"] == pytest.approx(0.015) and meta["FlipAngle"] == 60.0
+    assert meta["NumberOfVolumesDiscardedByScanner"] == 2
+    for key in PENDING:
         assert key not in meta
 
 
@@ -150,23 +138,23 @@ def test_sordino_fragment_placeholders():
     )
     meta, name = metadata_for(scan)
     assert name == "functional_sordino.yaml"
-    assert meta["RepetitionTime"] == pytest.approx(1.5)
+    assert "RepetitionTime" not in meta
+    assert meta["EchoTime"] == pytest.approx(0.015)
     assert meta["ZTEReadoutPoints"] == 64 and meta["ZTEProjections"] == 1000
     assert meta["ZTEOverSampling"] == 2.0 and meta["ZTEEffectiveBandwidth"] == 100000.0
-    assert "EffectiveEchoSpacing" not in meta and "TotalReadoutTime" not in meta
+    for key in PENDING:
+        assert key not in meta
 
 
 def test_missing_parameters_give_none_not_error():
     scan = make_scan()
-    for key in ("VisuAcqPixelBandwidth", "VisuAcqEchoTime"):
-        del scan["visu_pars"][1][key]
+    del scan["visu_pars"][1]["VisuAcqEchoTime"]
     del scan["method"]["PVM_DummyScans"]
     meta, _ = metadata_for(scan)
-    assert meta["EffectiveEchoSpacing"] is None and meta["TotalReadoutTime"] is None
     assert meta["EchoTime"] is None and meta["NumberOfVolumesDiscardedByScanner"] is None
 
 
-def test_repetition_time_matches_nifti_time_step():
+def test_single_shot_repetition_time_matches_nifti_time_step():
     scan = make_scan(reps=100, extra_visu={"VisuAcqScanTime": 150000.0})
     cycle = resolve_cycle(scan["visu_pars"][1], {"shape": [64, 64, 100], "id": ["x", "y", "FG_CYCLE"]})
     meta, _ = metadata_for(scan)
@@ -196,22 +184,29 @@ def test_specs_validate():
         load_spec(SPECS / f"{name}.yaml", validate=True)
 
 
-def test_install_and_select(tmp_path):
-    from brkraw.apps.hook import core as hook_core
+def test_install_with_public_command_and_select(tmp_path):
+    from brkraw.cli.main import main
 
     root = tmp_path / "cfg"
     root.mkdir()
-    manifest_path = PKG / "brkraw_hook.yaml"
-    manifest = yaml.safe_load(manifest_path.read_text())
-    hook_core._install_manifest(manifest, manifest_path, root=root, namespace="brkraw-fmri")
+    # Public command: `brkraw addon add <file>` (specs first, then the rule file that uses them).
+    for rel in (
+        "specs/functional_common.yaml",
+        "specs/functional_epi.yaml",
+        "specs/functional_sordino.yaml",
+        "rules/functional.yaml",
+    ):
+        assert main(["addon", "--root", str(root), "add", str(PKG / rel)]) == 0
     rules = load_rules(root=root, validate=True)["metadata_spec"]
     names = [r["name"] for r in rules]
     assert {"fmri-functional-common", "fmri-functional-epi", "fmri-functional-sordino"} <= set(names)
-    path = select_rule_use(make_scan("<Bruker:EPI>"), rules, base=root)
+    scan = make_scan("<Bruker:EPI>")
+    path = select_rule_use(scan, rules, base=root)
     assert Path(path).name == "functional_epi.yaml"
     spec, transforms = load_spec(path, validate=True)
-    meta = map_parameters(make_scan("<Bruker:EPI>"), spec, transforms)
-    assert meta["RepetitionTime"] == pytest.approx(1.5) and meta["PhaseEncodingDirection"] == "j"
+    meta = map_parameters(scan, spec, transforms)
+    assert meta["RepetitionTime"] == pytest.approx(1.5) and meta["EchoTime"] == pytest.approx(0.015)
+    assert "PhaseEncodingDirection" not in meta
 
 
 def test_sidecars_stay_opt_in():
