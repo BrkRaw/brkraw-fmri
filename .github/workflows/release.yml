@@ -1,0 +1,52 @@
+name: Create Release
+
+# workflow_dispatch only while the repository is private. There is deliberately
+# no tag-push trigger: a tag pushed by mistake must not release.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release, the package version without v (e.g. 0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  release:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Check tag matches package version
+        env:
+          TAG: ${{ inputs.tag }}
+        run: python3 scripts/verify_release_version.py --tag "$TAG"
+      - name: Detect prerelease tag
+        id: prerelease
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if echo "$TAG" | grep -Eq '(a|b|rc)[0-9]*$'; then
+            echo "value=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: ${{ inputs.tag }}
+          generate_release_notes: true
+          prerelease: ${{ steps.prerelease.outputs.value }}
+      - name: Trigger publish workflow
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          PRERELEASE: ${{ steps.prerelease.outputs.value }}
+        run: |
+          if [ "$PRERELEASE" = "true" ]; then target=testpypi; else target=pypi; fi
+          gh workflow run publish.yml -f target="$target" -f tag="$TAG"
