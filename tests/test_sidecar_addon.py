@@ -112,6 +112,7 @@ def test_segmented_epi_has_no_repetition_time(shots):
     meta, name = metadata_for(make_scan(extra_method={"PVM_EpiNShots": shots}))
     assert name == "functional_epi.yaml"
     assert meta["RepetitionTime"] is None
+    assert meta["NumberOfVolumesDiscardedByScanner"] is None
     assert meta["EchoTime"] == pytest.approx(0.015)
 
 
@@ -126,24 +127,23 @@ def test_common_fragment_other_4d():
     assert name == "functional_common.yaml"
     assert "RepetitionTime" not in meta
     assert meta["EchoTime"] == pytest.approx(0.015) and meta["FlipAngle"] == 60.0
-    assert meta["NumberOfVolumesDiscardedByScanner"] == 2
+    assert "NumberOfVolumesDiscardedByScanner" not in meta
     for key in PENDING:
         assert key not in meta
 
 
-def test_sordino_fragment_placeholders():
-    scan = make_scan(
-        "<Bruker:SORDINO>",
-        extra_method={"NPoints": 64, "NPro": 1000, "OverSampling": 2.0, "PVM_EffSWh": 100000.0},
-    )
+def test_sordino_fragment_is_common_only():
+    scan = make_scan("<Bruker:SORDINO>", extra_method={"NPoints": 64, "NPro": 1000})
     meta, name = metadata_for(scan)
     assert name == "functional_sordino.yaml"
-    assert "RepetitionTime" not in meta
+    assert set(meta) == {"EchoTime", "FlipAngle"}
     assert meta["EchoTime"] == pytest.approx(0.015)
-    assert meta["ZTEReadoutPoints"] == 64 and meta["ZTEProjections"] == 1000
-    assert meta["ZTEOverSampling"] == 2.0 and meta["ZTEEffectiveBandwidth"] == 100000.0
-    for key in PENDING:
-        assert key not in meta
+
+
+@pytest.mark.parametrize("angle", [0.0, -1.0])
+def test_nonpositive_flip_angle_is_none(angle):
+    meta, _ = metadata_for(make_scan(extra_visu={"VisuAcqFlipAngle": angle}))
+    assert meta["FlipAngle"] is None
 
 
 def test_missing_parameters_give_none_not_error():

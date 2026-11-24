@@ -54,6 +54,19 @@ def ms_to_s(value: Any) -> Optional[float]:
     return None if number is None else number / 1000.0
 
 
+def positive_float(value: Any) -> Optional[float]:
+    """First element as float, only when greater than zero."""
+    number = first_float(value)
+    return number if number is not None and number > 0 else None
+
+
+def single_shot_dummy_scans(*, dummy: Any = None, n_shots: Any = None) -> Optional[int]:
+    """PVM_DummyScans (TR periods) only for single-shot EPI; otherwise None."""
+    if first_int(n_shots) != 1:
+        return None
+    return first_int(dummy)
+
+
 def single_shot_repetition_time(*, tr: Any = None, n_shots: Any = None) -> Optional[float]:
     """RepetitionTime in seconds, only for a single-shot acquisition (PVM_EpiNShots == 1).
 

@@ -10,13 +10,13 @@ Target BIDSVersion: 1.11.2.
 ## Specs
 
 - `functional_common`: sequence-independent fields written for any scan with more than one repetition:
-  EchoTime (VisuAcqEchoTime, ms to s), FlipAngle (VisuAcqFlipAngle) and
-  NumberOfVolumesDiscardedByScanner (PVM_DummyScans).
+  EchoTime (VisuAcqEchoTime, ms to s) and FlipAngle (VisuAcqFlipAngle, only when > 0).
 - `functional_epi`: includes the common spec and adds RepetitionTime (VisuAcqRepetitionTime, ms to s)
+  and NumberOfVolumesDiscardedByScanner (PVM_DummyScans only, TR periods; omitted when absent)
   only for single-shot scans (PVM_EpiNShots == 1). Segmented or unknown segmentation: not written.
   Selected for EPI methods that are not diffusion.
-- `functional_sordino`: includes the common spec and adds SORDINO readout fields. These are
-  placeholders until the sequence is studied. RepetitionTime is not written for SORDINO.
+- `functional_sordino`: includes the common spec and adds nothing yet: SORDINO-specific fields
+  wait for a study of the sequence. RepetitionTime is not written for SORDINO.
 
 Rules are evaluated in order and the last match wins: common, then EPI, then SORDINO. Another add-on
 adds a fragment the same way: a spec that includes `functional_common.yaml` plus a rule on the method name.

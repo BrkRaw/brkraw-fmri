@@ -1,44 +1,7 @@
 __meta__:
   name: "functional_sordino"
-  version: "0.0.1"
-  description: "BIDS functional sidecar for SORDINO: common fields plus PLACEHOLDER readout fields (not studied yet; names follow brkraw-sordino)."
+  version: "0.0.2"
+  description: "BIDS functional sidecar for SORDINO: includes the common fields only; sequence-specific fields wait for a study of the sequence."
   category: "metadata_spec"
   transforms_source: "./utils.py"
   include: "functional_common.yaml"
-
-# Placeholders: names and sources follow brkraw-sordino's metadata spec and may change once studied.
-ZTEReadoutPoints:
-  sources:
-    - file: method
-      key: NPoints
-  transform: first_int
-
-ZTEProjections:
-  sources:
-    - file: method
-      key: NPro
-  transform: first_int
-
-ZTEOverSampling:
-  sources:
-    - file: method
-      key: OverSampling
-  transform: first_float
-
-ZTEEffectiveBandwidth:
-  sources:
-    - file: method
-      key: PVM_EffSWh
-  transform: first_float
-
-ZTEAcqDelayTotal:
-  sources:
-    - file: method
-      key: AcqDelayTotal
-  transform: first_float
-
-ZTEUnderSampling:
-  sources:
-    - file: method
-      key: ProUnderSampling
-  transform: first_float
