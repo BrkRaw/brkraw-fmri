@@ -1,0 +1,73 @@
+name: Publish Package
+
+# Trusted publishing (OIDC), no API tokens. Prerelease -> TestPyPI
+# (environment testpypi), final -> PyPI (environment pypi).
+# workflow_dispatch only while the repository is private.
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Publish target"
+        type: choice
+        options: [testpypi, pypi]
+        default: testpypi
+      tag:
+        description: "Tag to publish, the package version without v (e.g. 0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Check tag matches package version
+        env:
+          TAG: ${{ inputs.tag }}
+        run: python3 scripts/verify_release_version.py --tag "$TAG"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Install build tooling
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install build twine
+      - name: Build dist
+        run: python -m build
+      - name: Check dist metadata
+        run: python -m twine check dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-artifacts
+          path: dist/
+
+  publish:
+    runs-on: ubuntu-22.04
+    needs: [build]
+    permissions:
+      id-token: write
+      contents: read
+    environment:
+      name: ${{ inputs.target }}
+      url: https://${{ inputs.target == 'pypi' && 'pypi.org' || 'test.pypi.org' }}/p/brkraw-fmri
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-artifacts
+          path: dist/
+      - name: Publish to TestPyPI
+        if: ${{ inputs.target == 'testpypi' }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          repository-url: https://test.pypi.org/legacy/
+      - name: Publish to PyPI
+        if: ${{ inputs.target == 'pypi' }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
