@@ -1,0 +1,62 @@
+# Rules are evaluated in order and the last match wins: common, then EPI, then SORDINO.
+metadata_spec:
+  - name: "fmri-functional-common"
+    description: "Any scan with more than one repetition."
+    when:
+      reps:
+        sources:
+          - file: method
+            key: PVM_NRepetitions
+          - file: acqp
+            key: NR
+        transform: first_int_or_zero
+    if:
+      gt: ["$reps", 1]
+    use: "specs/functional_common.yaml"
+
+  - name: "fmri-functional-epi"
+    description: "EPI method family, not diffusion, more than one repetition."
+    when:
+      method:
+        sources:
+          - file: method
+            key: Method
+      reps:
+        sources:
+          - file: method
+            key: PVM_NRepetitions
+          - file: acqp
+            key: NR
+        transform: first_int_or_zero
+      dwdirs:
+        sources:
+          - file: method
+            key: PVM_DwNDiffDir
+        transform: first_float_or_zero
+    if:
+      all:
+        - regex: ["$method", "(?i)epi"]
+        - gt: ["$reps", 1]
+        - not:
+            gt: ["$dwdirs", 0]
+    use: "specs/functional_epi.yaml"
+
+  - name: "fmri-functional-sordino"
+    description: "SORDINO method, more than one repetition."
+    when:
+      method:
+        sources:
+          - file: method
+            key: Method
+      reps:
+        sources:
+          - file: method
+            key: PVM_NRepetitions
+          - file: acqp
+            key: NR
+        transform: first_int_or_zero
+    if:
+      all:
+        - regex: ["$method", "(?i)sordino"]
+        - gt: ["$reps", 1]
+    use: "specs/functional_sordino.yaml"

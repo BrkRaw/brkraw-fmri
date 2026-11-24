@@ -1,0 +1,7 @@
+__meta__:
+  name: "functional_sordino"
+  version: "0.0.2"
+  description: "BIDS functional sidecar for SORDINO: includes the common fields only; sequence-specific fields wait for a study of the sequence."
+  category: "metadata_spec"
+  transforms_source: "./utils.py"
+  include: "functional_common.yaml"

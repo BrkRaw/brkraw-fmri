@@ -1,0 +1,31 @@
+__meta__:
+  name: "functional_epi"
+  version: "0.2.0"
+  description: "BIDS functional sidecar for EPI: common fields plus RepetitionTime and NumberOfVolumesDiscardedByScanner for single-shot scans (PVM_EpiNShots == 1). Echo spacing, readout time and phase encoding are pending research WI-0048."
+  category: "metadata_spec"
+  transforms_source: "./utils.py"
+  include: "functional_common.yaml"
+
+RepetitionTime:
+  inputs:
+    tr:
+      sources:
+        - file: visu_pars
+          key: VisuAcqRepetitionTime
+    n_shots:
+      sources:
+        - file: method
+          key: PVM_EpiNShots
+  transform: single_shot_repetition_time
+
+NumberOfVolumesDiscardedByScanner:
+  inputs:
+    dummy:
+      sources:
+        - file: method
+          key: PVM_DummyScans
+    n_shots:
+      sources:
+        - file: method
+          key: PVM_EpiNShots
+  transform: single_shot_dummy_scans

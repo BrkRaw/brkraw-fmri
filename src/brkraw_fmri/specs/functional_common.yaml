@@ -1,0 +1,18 @@
+__meta__:
+  name: "functional_common"
+  version: "0.1.0"
+  description: "Sequence-independent BIDS functional time-series sidecar fields (BIDS 1.11.2). EchoTime and FlipAngle (> 0) only. TaskName, timing and readout fields are not written; SliceTiming is not written."
+  category: "metadata_spec"
+  transforms_source: "./utils.py"
+
+EchoTime:
+  sources:
+    - file: visu_pars
+      key: VisuAcqEchoTime
+  transform: ms_to_s
+
+FlipAngle:
+  sources:
+    - file: visu_pars
+      key: VisuAcqFlipAngle
+  transform: positive_float
