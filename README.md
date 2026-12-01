@@ -10,5 +10,5 @@ an fMRI tab in brkraw-viewer, and opt-in BIDS sidecar specs for functional scans
 Documentation (docs/): [Home](docs/index.md), [CLI](docs/cli.md), [Viewer](docs/viewer.md),
 [Methods](docs/methods.md), [Sidecar](docs/sidecar.md).
 
-Notes: SliceTiming is on hold; motion correction is not in this release (the Rust motion core is
-planned, a numpy implementation comes first), so motion parameters are an optional input.
+Notes: SliceTiming is on hold; motion correction (`--motion-correct`) is a numpy rigid-body
+implementation and the Rust core is planned; motion parameters can also be supplied with `--motion`.

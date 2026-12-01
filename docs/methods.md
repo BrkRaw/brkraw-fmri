@@ -35,8 +35,12 @@ replicated). The default mask is the temporal mean above 20 % of its 98th percen
 ## Motion
 
 Parameters are six columns per volume: `tx ty tz rx ry rz`, translations in mm and rotations in
-radians (FSL order). Motion correction itself is not part of this release: the numpy implementation
-comes first and the Rust core is planned later; until then parameters are an optional input.
+radians (FSL order). They come from a file (`--motion`) or from the built-in correction.
+
+`--motion-correct` estimates rigid-body motion (6 parameters) per volume against the mean volume as
+reference, coarse-to-fine, with a Gauss-Newton fit on the mean squared difference and trilinear
+interpolation. The implementation is numpy; a Rust core is planned. The realigned series replaces
+the input for later steps and the parameters are written to `<base>_motion.tsv`.
 
 ## QC
 

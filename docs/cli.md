@@ -22,7 +22,7 @@ The input must be a 4D series (x, y, z, t). A scan with several slice packs is n
 
 | Option | Meaning |
 | --- | --- |
-| `-o, --output PATH` | A folder, or a file whose stem becomes the base name (one scan only). Default: the current folder. |
+| `-o, --output PATH` | Same rule as `brkraw convert`: a file only when the path ends with `.nii` or `.nii.gz` (its stem becomes the base name, one scan only); anything else is a folder. Default: the current folder. |
 | `--prefix TEXT` | Base name instead of the layout name; `{Key}` layout tags work with a dataset. Not with a file `-o`. With several scans `_scan-<id>` is appended. |
 | `-M, --context-map FILE` | Context map YAML. |
 | `--no-context-map` | Ignore any context map. |
@@ -37,7 +37,7 @@ The input must be a 4D series (x, y, z, t). A scan with several slice packs is n
 
 The layout name is what brkraw would use for the scan: the context map `layout_template` when a map
 applies, otherwise the brkraw config `layout_template` / `layout_entries`, including the slicepack
-suffix. `--prefix` replaces it. For `--nifti` input the base name is the input file stem.
+suffix. `--prefix` replaces it. For `--nifti` input the base name is the NIfTI file stem.
 
 Results: `contrast-<name>_stat-<beta|se|t|z|p>` (GLM; F contrasts give `F`, `z`, `p`),
 `desc-<metric>` (`alff`, `falff`, `reho`, `fcs`, `seedfc-<name>`, `tsnr`, `mean`, `std`), and tables
@@ -45,7 +45,7 @@ Results: `contrast-<name>_stat-<beta|se|t|z|p>` (GLM; F contrasts give `F`, `z`,
 
 ### Output folder rule
 
-1. The base location is the `-o` folder (or the folder of a file `-o`), or the current folder.
+1. The base location is the `-o` folder (or the folder of a `-o` path ending in `.nii`/`.nii.gz`), or the current folder.
 2. The brkraw config key `fmri.output_dir` is joined to it. Set it with
 
         brkraw config set fmri.output_dir derivatives/fmri
@@ -75,6 +75,7 @@ General linear model with contrasts ([methods](methods.md#glm)).
 | `--ar1` | AR(1) whitening. |
 | `--discard N` | Drop the first N volumes (event onsets are shifted accordingly). |
 | `--motion FILE` | Motion parameters, 6 columns `tx ty tz rx ry rz` (mm, rad), used as confounds. |
+| `--motion-correct` | Realign the series first (see [Motion correction](#motion-correction)) and use the estimated parameters as confounds. Cannot be combined with `--motion`. |
 
     brkraw fmri glm /data/study -s 5 --events events.tsv \
         --contrast "stim=stim" --contrast "stim-rest=stim-rest" \
@@ -99,7 +100,7 @@ Event-related or block averages of the mask-mean time series, written to `<base>
 
 ## brkraw fmri rest
 
-Resting-state preprocessing (no motion correction) and metric maps. Steps run in this order:
+Resting-state preprocessing (optional motion correction first) and metric maps. Steps run in this order:
 discard, detrend, regression, band-pass, smoothing.
 
 | Option | Meaning |
@@ -107,7 +108,8 @@ discard, detrend, regression, band-pass, smoothing.
 | `--discard N` | Drop the first N volumes. |
 | `--detrend ORDER` | Polynomial detrend. |
 | `--motion FILE` | Motion parameters (6 columns). |
-| `--regress-motion 6\|12\|24` | Regress the motion model (needs `--motion`). |
+| `--motion-correct` | Realign first and use the estimated parameters; writes `<base>_motion.tsv`. Cannot be combined with `--motion`. |
+| `--regress-motion 6\|12\|24` | Regress the motion model (needs `--motion` or `--motion-correct`). |
 | `--regress-global` | Regress the mask-mean signal. |
 | `--bandpass LOW HIGH` | Band-pass in Hz. |
 | `--smooth FWHM_MM` | Gaussian smoothing. |
@@ -121,11 +123,22 @@ discard, detrend, regression, band-pass, smoothing.
 
 ## brkraw fmri qc
 
-Writes `desc-tsnr`, `desc-mean`, `desc-std` maps and `qc.json`; with `--motion` also `motion.tsv`
+Writes `desc-tsnr`, `desc-mean`, `desc-std` maps and `qc.json`; with `--motion` or `--motion-correct` also `motion.tsv`
 (motion columns, `framewise_displacement`, `dvars`).
 
 | Option | Meaning |
 | --- | --- |
 | `--motion FILE` | Motion parameters (6 columns). |
+| `--motion-correct` | Realign first and use the estimated parameters. Cannot be combined with `--motion`. |
 | `--radius MM` | Rotation radius for FD (default 5). |
 | `--fd-thr`, `--dvars-thr` | Spike thresholds (defaults 0.5 and 1.5). |
+
+## Motion correction
+
+`--motion-correct` (on `glm`, `rest` and `qc`) realigns every volume to the mean volume with a
+rigid-body model (6 parameters `tx ty tz rx ry rz`, mm and radians), then continues with the
+realigned data. The parameters are written to `<base>_motion.tsv` and used as confounds. Giving
+`--motion` together with `--motion-correct` is an error (exit status 2). The current implementation
+is pure numpy; a Rust core is planned. See [Methods](methods.md#motion).
+
+    brkraw fmri rest /data/study -s 7 --motion-correct --regress-motion 12 -o out/

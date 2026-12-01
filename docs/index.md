@@ -43,7 +43,7 @@ Results land in `out/derivatives/fmri/`. See [CLI](cli.md) for every option and 
 ## Status
 
 - `SliceTiming` is on hold (not written to sidecars until studied from raw data).
-- Motion correction: the Rust core is planned; a numpy implementation comes first. Until it is
-  released in this package, motion parameters are an optional input (`--motion FILE`).
+- Motion correction: a numpy rigid-body implementation is included (`--motion-correct`); the Rust
+  core is planned. Motion parameters can also be supplied (`--motion FILE`).
 - BIDS derivative files (dataset_description.json and similar) are out of scope here; they come
   later with brkraw-bids.
