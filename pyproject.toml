@@ -22,8 +22,14 @@ dependencies = [
     "nibabel",
 ]
 
+[project.entry-points."brkraw.cli"]
+fmri = "brkraw_fmri.cli:register"
+
+[project.entry-points."brkraw.viewer.hook"]
+fmri = "brkraw_fmri.viewer:hook"
+
 [project.optional-dependencies]
-viewer = ["brkraw-viewer>=0.5.0b1"]
+viewer = ["brkraw-viewer>=0.5.0b3"]
 
 [dependency-groups]
 dev = ["pytest"]
