@@ -10,5 +10,9 @@ theme:
 
 nav:
   - Home: index.md
+  - Command line: cli.md
+  - Viewer: viewer.md
+  - Methods: methods.md
+  - BIDS sidecar: sidecar.md
   - Development:
       - Releasing: dev/releasing.md
