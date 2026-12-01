@@ -1,0 +1,14 @@
+site_name: brkraw-fmri
+site_description: Functional MRI add-on for brkraw.
+repo_url: https://github.com/BrkRaw/brkraw-fmri
+repo_name: BrkRaw/brkraw-fmri
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  language: en
+
+nav:
+  - Home: index.md
+  - Development:
+      - Releasing: dev/releasing.md
