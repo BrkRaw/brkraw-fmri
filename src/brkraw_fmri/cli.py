@@ -15,7 +15,7 @@ from typing import Any, Optional
 import nibabel as nib
 import numpy as np
 
-from . import glm, metrics, outputs, paradigm, preprocess, qc
+from . import glm, metrics, motion, outputs, paradigm, preprocess, qc
 
 logger = logging.getLogger("brkraw.fmri")
 
@@ -63,6 +63,9 @@ def register(subparsers: Any) -> argparse.ArgumentParser:
     g.add_argument("--ar1", action="store_true", help="AR(1) whitening.")
     g.add_argument("--discard", type=int, default=0, help="Discard this many first volumes.")
     g.add_argument("--motion", metavar="FILE", help="Motion parameters (tx ty tz rx ry rz) as confounds.")
+    g.add_argument("--motion-correct", dest="motion_correct", action="store_true",
+                     help="Rigid-body realign first; writes <base>_motion.tsv and uses the parameters "
+                          "(not with --motion).")
     g.set_defaults(func=cmd_glm)
 
     a = sub.add_parser("average", help="Event-related or block averages of the mask-mean series.")
@@ -90,6 +93,9 @@ def register(subparsers: Any) -> argparse.ArgumentParser:
                    help="ALFF band in Hz.")
     r.add_argument("--seed", action="append", metavar="NAME=I,J,K", help="Seed voxel for seed FC.")
     r.add_argument("--labels", metavar="FILE", help="Label-index NIfTI for the ROI connectivity matrix.")
+    r.add_argument("--motion-correct", dest="motion_correct", action="store_true",
+                     help="Rigid-body realign first; writes <base>_motion.tsv and uses the parameters "
+                          "(not with --motion).")
     r.set_defaults(func=cmd_rest)
 
     q = sub.add_parser("qc", help="Quality control: tSNR, mean/SD maps, FD, DVARS, summary.")
@@ -98,6 +104,9 @@ def register(subparsers: Any) -> argparse.ArgumentParser:
     q.add_argument("--radius", type=float, default=5.0, help="Rotation radius in mm for FD.")
     q.add_argument("--fd-thr", type=float, default=0.5)
     q.add_argument("--dvars-thr", type=float, default=1.5)
+    q.add_argument("--motion-correct", dest="motion_correct", action="store_true",
+                     help="Rigid-body realign first; writes <base>_motion.tsv and uses the parameters "
+                          "(not with --motion).")
     q.set_defaults(func=cmd_qc)
     return fmri
 
@@ -119,6 +128,22 @@ def _load_motion(path: Optional[str]) -> Optional[np.ndarray]:
     if arr.shape[1] != 6:
         raise ValueError("motion file needs 6 columns (tx ty tz rx ry rz)")
     return arr
+
+
+_MOTION_COLS = ["tx", "ty", "tz", "rx", "ry", "rz"]
+
+
+def _motion_for(args, run: "_Run", write: bool = True) -> tuple:
+    """Return ``(data, motion)``: realigned data and estimated parameters with --motion-correct
+    (``<base>_motion.tsv`` written when ``write``), else the data and the --motion file."""
+    if getattr(args, "motion_correct", False):
+        mask = _mask(args, run.data)
+        data, params = motion.realign(run.data, voxel_size=run.voxel_size, mask=mask)
+        if write:
+            _table(args, run, [{c: float(params[i, j]) for j, c in enumerate(_MOTION_COLS)}
+                               for i in range(params.shape[0])], "motion.tsv")
+        return data, params
+    return run.data, _load_motion(getattr(args, "motion", None))
 
 
 def _runs(args: argparse.Namespace) -> list:
@@ -192,6 +217,8 @@ def _table(args, run: _Run, rows, name: str) -> None:
 def _guard(func):
     def wrapper(args: argparse.Namespace) -> int:
         try:
+            if getattr(args, "motion_correct", False) and getattr(args, "motion", None):
+                raise ValueError("--motion-correct and --motion cannot be used together")
             for run in _runs(args):
                 func(args, run)
         except (ValueError, FileExistsError, OSError, ImportError) as exc:
@@ -254,14 +281,13 @@ def _parse_contrasts(items: Optional[list], names: list, conditions: list) -> li
 def cmd_glm(args: argparse.Namespace, run: _Run) -> None:
     """Fit the GLM and write beta/t/z/p maps per contrast."""
     rows = paradigm.read_events(args.events)
-    data = run.data
+    data, mot = _motion_for(args, run)
     if args.discard:
         rows = paradigm.shift_onsets(rows, args.discard, run.tr)
         data = preprocess.discard_volumes(data, args.discard)
     mask = _mask(args, data)
     n = data.shape[3]
     frame_times = np.arange(n) * run.tr
-    mot = _load_motion(args.motion)
     if mot is not None:
         mot = mot[args.discard:]
     names_m = ["tx", "ty", "tz", "rx", "ry", "rz"]
@@ -321,8 +347,9 @@ def _parse_seed(item: str) -> tuple:
 
 @_guard
 def cmd_rest(args: argparse.Namespace, run: _Run) -> None:
-    """Preprocess (no motion correction) and compute resting-state metric maps."""
-    mask = _mask(args, run.data)
+    """Preprocess (optionally motion-correct first) and compute resting-state metric maps."""
+    rdata, mot = _motion_for(args, run)
+    mask = _mask(args, rdata)
     steps = []
     if args.discard:
         steps.append({"name": "discard", "n": args.discard})
@@ -339,8 +366,8 @@ def cmd_rest(args: argparse.Namespace, run: _Run) -> None:
         steps.append({"name": "bandpass", "low": args.bandpass[0], "high": args.bandpass[1]})
     if args.smooth:
         steps.append({"name": "smooth", "fwhm_mm": args.smooth})
-    data, record = preprocess.run_pipeline(run.data, run.tr, steps, voxel_size=run.voxel_size,
-                                           mask=mask, motion=_load_motion(args.motion))
+    data, record = preprocess.run_pipeline(rdata, run.tr, steps, voxel_size=run.voxel_size,
+                                           mask=mask, motion=mot)
     low, high = args.band
     wanted = [m.strip() for m in args.metrics.split(",") if m.strip()]
     unknown = [m for m in wanted if m not in ("alff", "falff", "reho", "fcs")]
@@ -380,8 +407,9 @@ def cmd_rest(args: argparse.Namespace, run: _Run) -> None:
 @_guard
 def cmd_qc(args: argparse.Namespace, run: _Run) -> None:
     """Write tSNR/mean/SD maps, the QC summary JSON and, with motion, the FD table."""
+    qdata, mot = _motion_for(args, run, write=False)
+    run = _Run(qdata, run.affine, run.tr, run.voxel_size, run.base, run.source)
     mask = _mask(args, run.data)
-    mot = _load_motion(args.motion)
     summary = qc.qc_summary(run.data, mask, mot, radius_mm=args.radius, fd_thr=args.fd_thr,
                             dvars_thr=args.dvars_thr)
     summary["source"] = run.source

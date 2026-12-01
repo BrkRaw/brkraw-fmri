@@ -21,13 +21,13 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from . import epochs, glm, metrics, outputs, paradigm, preprocess, qc
+from . import epochs, glm, metrics, motion as motion_mod, outputs, paradigm, preprocess, qc
 
 logger = logging.getLogger("brkraw_fmri.viewer")
 
 __all__ = [
     "FmriController", "FmriViewerHook", "hook", "compute_glm", "compute_rest", "compute_qc",
-    "compute_averages", "load_motion", "voxel_size_from_affine",
+    "compute_averages", "load_motion", "voxel_size_from_affine", "estimate_motion",
 ]
 
 Row = Dict[str, Any]
@@ -64,6 +64,18 @@ def load_motion(path: Any) -> np.ndarray:
     if p.suffix.lower() == ".par":
         arr = np.hstack([arr[:, 3:6], arr[:, 0:3]])
     return arr
+
+
+_MOTION_COLS = ("tx", "ty", "tz", "rx", "ry", "rz")
+
+
+def estimate_motion(data: np.ndarray, voxel_size: Sequence[float]) -> Tuple[np.ndarray, np.ndarray]:
+    """Rigid-body realign a 4D series; returns ``(realigned, params (t, 6: tx ty tz rx ry rz))``."""
+    data = np.asarray(data, dtype=float)
+    if data.ndim != 4:
+        raise ValueError("data: got %dD, expected 4D" % data.ndim)
+    mask = preprocess.intensity_mask(data)
+    return motion_mod.realign(data, voxel_size=voxel_size, mask=mask)
 
 
 def _contrast_vectors(opts: Dict[str, Any], names: Sequence[str], conds: Sequence[str]
@@ -198,7 +210,7 @@ def compute_qc(data: np.ndarray, motion: Optional[np.ndarray], opts: Dict[str, A
     flags = qc.spikes(fd if fd is not None else np.zeros_like(dv), dv, fd_thr, dv_thr)
     summary = qc.qc_summary(data, mask, motion, radius_mm=radius, fd_thr=fd_thr, dvars_thr=dv_thr)
     return {
-        "fd": fd, "dvars": dv, "spikes": np.flatnonzero(flags).tolist(), "summary": summary,
+        "motion": motion, "fd": fd, "dvars": dv, "spikes": np.flatnonzero(flags).tolist(), "summary": summary,
         "carpet": qc.carpet(data, mask),
         "maps": [("tsnr", None, qc.tsnr(data, mask)), ("mean", None, qc.temporal_mean(data)),
                  ("std", None, qc.temporal_std(data))],
@@ -232,6 +244,7 @@ class FmriController:
         self.events: List[Row] = []
         self.tr: float = 1.0
         self.motion: Optional[np.ndarray] = None
+        self.estimated_motion: Optional[np.ndarray] = None  # from "Motion correction" runs
         self.results: List[Result] = []
         self.layer_ids: List[str] = []
         self.average: Dict[str, Dict[str, Any]] = {}
@@ -457,30 +470,56 @@ class FmriController:
         cmap, alpha = str(opts.get("cmap", "viridis")), float(opts.get("alpha", 0.8))
         self.pipeline_record: List[dict] = []
 
-        def done(res: Tuple[List[Result], List[dict]]) -> None:
-            maps, record = res
+        correct = bool(opts.get("motion_correct"))
+
+        def job() -> Tuple[List[Result], List[dict], Optional[np.ndarray]]:
+            d, m = data, motion
+            if correct:
+                d, m = estimate_motion(data, vox)
+            maps, record = compute_rest(d, tr, vox, opts, m, seed_ts)
+            if correct:
+                record = [{"name": "motion_correct"}] + list(record)
+            return maps, record, (m if correct else None)
+
+        def done(res: Tuple[List[Result], List[dict], Optional[np.ndarray]]) -> None:
+            maps, record, est = res
+            if est is not None:
+                self.estimated_motion = est
+                self.on_change("motion")
             self.results = list(maps)
             self.pipeline_record = record
             self._replace_layers(maps, "Rest", cmap, alpha)
             self.set_status("resting state done: %d maps" % len(maps))
             self.on_change("results")
 
-        return self.submit(lambda: compute_rest(data, tr, vox, opts, motion, seed_ts), done)
+        return self.submit(job, done)
 
     # ---- QC
     def run_qc(self, opts: Dict[str, Any]) -> threading.Thread:
-        data, _ = self.image()
+        data, affine = self.image()
         motion = self.motion
+        vox = voxel_size_from_affine(affine)
+        correct = bool(opts.get("motion_correct"))
         cmap, alpha = str(opts.get("cmap", "viridis")), float(opts.get("alpha", 0.8))
 
+        def job() -> dict:
+            d, m = data, motion
+            if correct:
+                d, m = estimate_motion(data, vox)
+            res = compute_qc(d, m, opts)
+            res["motion_estimated"] = correct
+            return res
+
         def done(res: dict) -> None:
+            if res.get("motion_estimated"):
+                self.estimated_motion = res["motion"]
             self.qc_result = res
             self.results = list(res["maps"])
             self._replace_layers(res["maps"], "QC", cmap, alpha)
             self.set_status("QC done: %d spikes" % len(res["spikes"]))
             self.on_change("qc")
 
-        return self.submit(lambda: compute_qc(data, motion, opts), done)
+        return self.submit(job, done)
 
     # ---- save
     def _subdir(self) -> Optional[str]:
@@ -495,7 +534,8 @@ class FmriController:
 
     def save(self) -> List[Path]:
         """Write the shown results; an existing file needs the user's confirmation (``confirm``)."""
-        if not self.results and self.qc_result is None and not self.average:
+        if (not self.results and self.qc_result is None and not self.average
+                and self.estimated_motion is None):
             raise ValueError("results: got none, expected a finished run")
         api = self.api
         base = api.output_base(subdir=self._subdir())
@@ -514,6 +554,7 @@ class FmriController:
                 if self.confirm("%s\nOverwrite?" % exc):
                     written.append(fn(True))
 
+        motion_done = False
         for result, label, vol in self.results:
             attempt(lambda ow, r=result, lb=label, v=vol: outputs.write_map(
                 v, affine, base, r, sidecar=sidecar, compress=compress, overwrite=ow, label=lb))
@@ -522,11 +563,21 @@ class FmriController:
                                                    overwrite=ow))
             if self.qc_result["fd"] is not None or self.qc_result["dvars"] is not None:
                 rows = []
+                fd = self.qc_result["fd"]
+                par = self.qc_result.get("motion")
                 for i, dv in enumerate(self.qc_result["dvars"]):
-                    fd = self.qc_result["fd"]
-                    rows.append({"volume": i, "fd": None if fd is None else float(fd[i]),
-                                 "dvars": float(dv)})
-                attempt(lambda ow: outputs.write_table(rows, base, "motionqc.tsv", overwrite=ow))
+                    row: Row = {"volume": i}
+                    if par is not None:
+                        row.update({c: float(par[i, j]) for j, c in enumerate(_MOTION_COLS)})
+                    row["fd"] = None if fd is None else float(fd[i])
+                    row["dvars"] = float(dv)
+                    rows.append(row)
+                attempt(lambda ow, r=rows: outputs.write_table(r, base, "motion.tsv", overwrite=ow))
+                motion_done = True
+        if self.estimated_motion is not None and not motion_done:
+            rows = [{"volume": i, **{c: float(v) for c, v in zip(_MOTION_COLS, par)}}
+                    for i, par in enumerate(self.estimated_motion)]
+            attempt(lambda ow: outputs.write_table(rows, base, "motion.tsv", overwrite=ow))
         for cond, res in self.average.items():
             rows = [{"time": float(t), "mean": float(m), "sem": float(s)}
                     for t, m, s in zip(res["time"], res["mean"], res["sem"])]
@@ -750,6 +801,8 @@ class FmriViewerHook:
             discard="0", detrend="1", nuisance="0", low="0.01", high="0.1", smooth="0", reho="27").items()}
         rb = {k: tk.BooleanVar(value=v) for k, v in dict(
             glob=False, bandpass=True, mask=True, alff=True, falff=True, reho=False, fc=False, seed=False).items()}
+        mc_rest = tk.BooleanVar(value=False)
+        ttk.Checkbutton(rf, text="Motion correction", variable=mc_rest).grid(row=6, column=2, sticky="w")
         row(rf, "discard N", rv["discard"], 0, 0, 5)
         row(rf, "detrend order", rv["detrend"], 0, 2, 5)
         ttk.Label(rf, text="nuisance").grid(row=1, column=0, sticky="w")
@@ -781,7 +834,8 @@ class FmriViewerHook:
                     "bandpass": rb["bandpass"].get(), "low": num(rv["low"], 0.01), "high": num(rv["high"], 0.1),
                     "smooth": num(rv["smooth"], 0.0), "mask": rb["mask"].get(), "metrics": mets,
                     "reho_neighbours": int(num(rv["reho"], 27)), "seed": seed_src.get(),
-                    "seed_layer": lay.get() or None, "seed_label_index": int(num(lab, 1)), "tr": ctl.tr}
+                    "seed_layer": lay.get() or None, "seed_label_index": int(num(lab, 1)), "tr": ctl.tr,
+                    "motion_correct": bool(mc_rest.get())}
 
         ttk.Button(rf, text="Run", command=lambda: guarded(lambda: ctl.run_rest(rest_opts()))).grid(
             row=6, column=1, pady=4)
@@ -790,11 +844,13 @@ class FmriViewerHook:
         qf = ttk.Frame(nb)
         nb.add(qf, text="QC")
         radius = tk.StringVar(value="5")
+        mc_qc = tk.BooleanVar(value=False)
+        ttk.Checkbutton(qf, text="Motion correction", variable=mc_qc).grid(row=4, column=0, sticky="w")
         row(qf, "FD radius (mm)", radius, 0, 0, 5)
         ttk.Button(qf, text="Load motion", command=lambda: guarded(lambda: _ask(
             filedialog.askopenfilename, ctl.load_motion))).grid(row=0, column=2)
         ttk.Button(qf, text="Run QC", command=lambda: guarded(lambda: ctl.run_qc(
-            {"radius_mm": num(radius, 5.0)}))).grid(row=0, column=3)
+            {"radius_mm": num(radius, 5.0), "motion_correct": bool(mc_qc.get())}))).grid(row=0, column=3)
         ttk.Button(qf, text="Carpet", command=lambda: guarded(lambda: show_carpet())).grid(row=0, column=4)
         fdc = tk.Canvas(qf, width=420, height=130, background="white")
         fdc.grid(row=1, column=0, columnspan=5, sticky="nsew")
@@ -818,6 +874,11 @@ class FmriViewerHook:
             qtext.delete("1.0", "end")
             s = r["summary"]
             qtext.insert("end", "spikes: %s\n" % (", ".join(map(str, r["spikes"])) or "none"))
+            par = r.get("motion")
+            if r.get("motion_estimated") and par is not None:
+                qtext.insert("end", "estimated motion (min / max):\n")
+                for j, c in enumerate(_MOTION_COLS):
+                    qtext.insert("end", "  %s: %.4g / %.4g\n" % (c, par[:, j].min(), par[:, j].max()))
             for k in sorted(s):
                 if k != "spike_indices":
                     qtext.insert("end", "%s: %s\n" % (k, s[k]))
