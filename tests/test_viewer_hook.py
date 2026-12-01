@@ -387,3 +387,80 @@ def test_rest_with_motion_correction_saves_motion(tmp_path):
     assert ctl.estimated_motion.shape == (6, 6)
     assert ctl.pipeline_record[0]["name"] == "motion_correct"
     assert "sub-01_bold_motion.tsv" in {p.name for p in ctl.save()}
+
+
+def _write_nifti(path, data, affine, tr=None):
+    import nibabel as nib
+
+    img = nib.Nifti1Image(np.asarray(data, dtype=np.float32), affine)
+    if tr is not None:
+        img.header.set_zooms(tuple(img.header.get_zooms()[:3]) + (tr,))
+    nib.save(img, str(path))
+
+
+def test_nifti_source_matching_grid_adds_layers(tmp_path):
+    ctl = viewer.FmriController(FakeApp(tmp_path, np.zeros(SHAPE)))
+    p = tmp_path / "in" / "func.nii.gz"
+    p.parent.mkdir()
+    _write_nifti(p, make_data(), AFFINE, tr=TR)
+    assert ctl.load_nifti(p) == pytest.approx(TR)  # TR from the header
+    assert ctl.tr == pytest.approx(TR) and ctl.source == "nifti"
+    ctl.generate_blocks(20.0, 20.0, 20.0, 5, "stim")
+    ctl.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})
+    ctl.wait()
+    names = sorted(v[0] for v in ctl.app.viewer_api.layers.overlays.values())
+    assert names == ["GLM beta: stim", "GLM p: stim", "GLM t: stim", "GLM z: stim"]
+    # the crosshair index is used when the grids match
+    ts, title = ctl.timeseries("crosshair")
+    assert title == "voxel 4,4,2" and ts.shape == (SHAPE[3],)
+    assert ts.mean() > 100.5  # the data of the file, not the zero scan
+
+
+def test_nifti_source_different_grid_saves_with_stem(tmp_path):
+    ctl = viewer.FmriController(FakeApp(tmp_path))  # shown scan: SHAPE, AFFINE
+    p = tmp_path / "in" / "sub-x_task-rest_bold.nii"
+    p.parent.mkdir()
+    _write_nifti(p, make_data()[:6, :6], np.diag([3.0, 3.0, 3.0, 1.0]), tr=TR)
+    ctl.load_nifti(p)
+    assert not ctl.grid_matches()
+    ctl.run_qc({})
+    ctl.wait()
+    assert not ctl.app.viewer_api.layers.overlays
+    assert "NIfTI grid differs from the shown scan: results are saved, not shown" in ctl.status
+    names = {q.name for q in ctl.save()}
+    assert "sub-x_task-rest_bold_tsnr.nii.gz" in names
+    assert (tmp_path / "sub-01" / "func" / "sub-x_task-rest_bold_tsnr.nii.gz").exists()
+    # off-grid averages use the voxel index entry
+    ctl.generate_blocks(20.0, 20.0, 20.0, 5, "stim")
+    ctl.voxel_index = (1, 2, 3)
+    ts, title = ctl.timeseries("crosshair")
+    assert title == "voxel 1,2,3"
+    ctl.voxel_index = (9, 0, 0)
+    with pytest.raises(ValueError):
+        ctl.timeseries("crosshair")
+
+
+def test_nifti_refuses_3d_and_mask_grid(tmp_path):
+    ctl = viewer.FmriController(FakeApp(tmp_path))
+    p3 = tmp_path / "v.nii.gz"
+    _write_nifti(p3, np.zeros((4, 4, 4)), AFFINE)
+    with pytest.raises(ValueError):
+        ctl.load_nifti(p3)
+    p4 = tmp_path / "f.nii.gz"
+    _write_nifti(p4, make_data(), AFFINE)  # pixdim[4] = 1 by default
+    ctl.load_nifti(p4)
+    assert ctl.tr == pytest.approx(1.0)
+    bad = tmp_path / "m.nii.gz"
+    _write_nifti(bad, np.ones((4, 4, 4)), AFFINE)
+    with pytest.raises(ValueError):
+        ctl.load_mask(bad)
+    good = tmp_path / "m2.nii.gz"
+    _write_nifti(good, np.ones(SHAPE[:3]), AFFINE)
+    ctl.load_mask(good)
+    lab = np.zeros(SHAPE[:3])
+    lab[4, 4, 2] = 3
+    lp = tmp_path / "l.nii.gz"
+    _write_nifti(lp, lab, AFFINE)
+    ctl.load_labels(lp)
+    ts, title = ctl.timeseries("label", label=3)
+    assert title == "label 3" and ts.shape == (SHAPE[3],)
