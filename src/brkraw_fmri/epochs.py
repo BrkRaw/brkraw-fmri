@@ -35,10 +35,9 @@ def _summarise(
     if baseline is not None and len(eps):
         lo = -np.inf if baseline[0] is None else baseline[0]
         hi = np.inf if baseline[1] is None else baseline[1]
-        sel = (time >= lo - 1e-9) & (time <= hi + 1e-9)
-        if not sel.any():
-            raise ValueError("baseline window contains no samples")
-        epochs = epochs - epochs[:, sel].mean(axis=1, keepdims=True)
+        sel = (time >= lo - 1e-9) & ((time <= hi + 1e-9) if hi != 0 else (time < -1e-9))
+        if sel.any():
+            epochs = epochs - epochs[:, sel].mean(axis=1, keepdims=True)
     n = epochs.shape[0]
     if n:
         mean = epochs.mean(axis=0)
@@ -60,10 +59,12 @@ def epoch_average(
 ) -> Dict[str, Any]:
     """Average windows [-pre, +post] s around ``onsets`` (s) of ``ts`` ((t,) or (t, n)).
 
-    ``baseline`` is an inclusive (start, end) window in seconds relative to the onset
-    (None = window edge) whose mean is subtracted per epoch; ``None`` disables it.
+    ``baseline`` is an [start, end] window (inclusive; an end of 0 stops before the onset frame) in seconds relative to the onset
+    (None = window edge) whose mean is subtracted per epoch (no frames in it: nothing is subtracted); ``None`` disables it.
     Returns ``time``, ``mean``, ``sem`` (across epochs), ``epochs`` (n_epochs, n_time[, n]).
     """
+    if tr <= 0:
+        raise ValueError("tr must be positive")
     if pre < 0 or post < 0:
         raise ValueError("pre and post must be >= 0")
     return _summarise(ts, onsets, tr, int(round(pre / tr)), int(round(post / tr)), baseline)
@@ -82,7 +83,7 @@ def block_average(
     """Average blocks from ``-pre`` to ``block_duration + recovery`` s after each onset.
 
     Same return value and baseline rule as :func:`epoch_average`; with the default
-    ``pre=0`` the baseline is the onset frame, give ``pre`` > 0 for a pre-block baseline.
+    ``pre=0`` there are no baseline frames; give ``pre`` > 0 for a pre-block baseline.
     """
     if block_duration <= 0 or recovery < 0 or pre < 0:
         raise ValueError("block_duration must be > 0, recovery and pre >= 0")
