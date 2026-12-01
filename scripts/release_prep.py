@@ -10,7 +10,9 @@ Changes (each only when the file exists; a missing optional file is skipped):
 - ``RELEASE_NOTES.md``: first heading, ``Date:`` line, ``## Unreleased`` heading
 
 Runs no Git command and uses no network. All checks run before the first
-write. ``--dry-run`` prints a diff and writes nothing. Afterwards
+write. ``--brkraw X.Y.Z`` also rewrites the brkraw requirement to
+``brkraw>=X.Y.Z,<X.(Y+1)`` and adds a "Requires" line to the release notes.
+``--dry-run`` prints a diff and writes nothing. Afterwards
 ``scripts/update_contributors.py`` refreshes ``docs/dev/contributors.md``
 (``--skip-contributors`` leaves it alone).
 """
@@ -39,6 +41,10 @@ INIT_RE = re.compile(r"^__version__(?:\s*:\s*[^=]+)?\s*=\s*['\"]([^'\"]+)['\"]\s
 DOCS_LINE_RE = re.compile(
     r"This documentation describes brkraw-fmri \d+\.\d+ \(current (?:pre-release|release): [^)]+\)\."
 )
+
+
+BRKRAW_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:(?:a|b|rc)\d+)?$")
+BRKRAW_REQ_RE = re.compile(r"""(['"])brkraw(?:\s*(?:[<>=!~]=?|===)[^'"]*)?\1""")
 
 
 class ReleasePrepError(Exception):
@@ -82,6 +88,33 @@ def update_pyproject(text: str, version: str) -> str:
     return text[:a] + body + text[b:]
 
 
+def brkraw_range(brkraw: str) -> str:
+    m = BRKRAW_VERSION_RE.match(brkraw)
+    if not m:
+        raise ReleasePrepError(f"--brkraw {brkraw!r} is not X.Y.Z or X.Y.ZrcN.")
+    return f"brkraw>={brkraw},<{m.group(1)}.{int(m.group(2)) + 1}"
+
+
+def update_brkraw_requirement(text: str, brkraw: str) -> str:
+    """Rewrite the brkraw requirement in [project].dependencies; [tool.uv] is untouched."""
+    spec = brkraw_range(brkraw)
+    a, b = _project_table(text)
+    body, count = BRKRAW_REQ_RE.subn(lambda m: f"{m.group(1)}{spec}{m.group(1)}", text[a:b], count=1)
+    if count != 1:
+        raise ReleasePrepError(f"Could not find the brkraw requirement in {PYPROJECT_REL}.")
+    return text[:a] + body + text[b:]
+
+
+def add_requires_note(text: str, brkraw: str) -> str:
+    line = "Requires " + brkraw_range(brkraw).replace("brkraw", "brkraw ", 1) + "\n"
+    if line in text:
+        return text
+    lines = text.splitlines(keepends=True)
+    first = next((i for i, l in enumerate(lines) if l.startswith("## ")), len(lines))
+    lines[first:first] = [line, "\n"]
+    return "".join(lines)
+
+
 def update_init(text: str, version: str) -> str:
     return _sub_once(INIT_RE.pattern, f'__version__ = "{version}"', text,
                      f"__version__ in {INIT_REL}", flags=re.MULTILINE)
@@ -120,7 +153,7 @@ def update_release_notes(text: str, version: str, previous: str, date: str) -> s
     return "".join(lines)
 
 
-def plan_release(root: Path, version: str, date: str) -> Tuple[str, Dict[str, Tuple[str, str]], List[str]]:
+def plan_release(root: Path, version: str, date: str, brkraw: Optional[str] = None) -> Tuple[str, Dict[str, Tuple[str, str]], List[str]]:
     parse_version(version)
     messages: List[str] = []
 
@@ -146,12 +179,16 @@ def plan_release(root: Path, version: str, date: str) -> Tuple[str, Dict[str, Tu
         raise ReleasePrepError(f"The version is already {version}.")
     old = {INIT_REL: init, PYPROJECT_REL: pyproject}
     new = {INIT_REL: update_init(init, version), PYPROJECT_REL: update_pyproject(pyproject, version)}
+    if brkraw:
+        new[PYPROJECT_REL] = update_brkraw_requirement(new[PYPROJECT_REL], brkraw)
     text = read(CITATION_REL, False)
     if text is not None:
         old[CITATION_REL], new[CITATION_REL] = text, update_citation(text, version, date)
     text = read(NOTES_REL, False)
     if text is not None:
         old[NOTES_REL], new[NOTES_REL] = text, update_release_notes(text, version, previous, date)
+        if brkraw:
+            new[NOTES_REL] = add_requires_note(new[NOTES_REL], brkraw)
     text = read(DOCS_INDEX_REL, False)
     if text is not None:
         old[DOCS_INDEX_REL] = text
@@ -167,6 +204,8 @@ def main(argv: Optional[List[str]] = None, root: Optional[Path] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("version", nargs="?", help="Release version, e.g. 0.1.0 or 0.1.0rc1 (no leading v)")
     parser.add_argument("--version", dest="version_opt", help="Same as the positional version")
+    parser.add_argument("--brkraw", default=None, metavar="X.Y.Z",
+                        help="Set the brkraw requirement to brkraw>=X.Y.Z,<X.(Y+1) (default: leave it)")
     parser.add_argument("--date", default=None, help="Release date, YYYY-MM-DD (default: today)")
     parser.add_argument("--skip-contributors", action="store_true", help="Do not refresh the contributor page")
     parser.add_argument("--dry-run", action="store_true", help="Print the changes as a diff; write nothing")
@@ -180,7 +219,7 @@ def main(argv: Optional[List[str]] = None, root: Optional[Path] = None) -> int:
         print(f"error: --date must be YYYY-MM-DD, got {date!r}", file=sys.stderr)
         return 2
     try:
-        previous, changes, messages = plan_release(root, version, date)
+        previous, changes, messages = plan_release(root, version, date, args.brkraw)
     except ReleasePrepError as exc:
         print(f"error: {exc} Nothing was written.", file=sys.stderr)
         return 1
