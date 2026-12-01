@@ -401,51 +401,120 @@ def _write_nifti(path, data, affine, tr=None):
     nib.save(img, str(path))
 
 
-def test_nifti_source_matching_grid_adds_layers(tmp_path):
-    ctl = viewer.FmriController(FakeApp(tmp_path, np.zeros(SHAPE)))
+class ExtAPI(FakeAPI):
+    """FakeAPI with the viewer's external image mode."""
+
+    def __init__(self, out):
+        super().__init__(np.zeros(SHAPE), out)
+        self.external_mode = False
+        self.opened = None
+        self.rois = self._ExtR()
+
+    class _ExtR:
+        def list(self):
+            return []
+
+        def timecourse(self, rid, wait=False, timeout=None):
+            return None
+
+    def open_external(self, data, affine, *, name, tr=None):
+        self.opened = (name, tr)
+        self.layers.data = np.asarray(data)
+        self.external_mode = True
+
+
+def ext_ctl(tmp_path):
+    app = FakeApp(tmp_path)
+    app.viewer_api = ExtAPI(tmp_path)
+    c = viewer.FmriController(app)
+    return c
+
+
+def test_nifti_opens_external_and_results_become_layers(tmp_path):
+    ctl = ext_ctl(tmp_path)
     p = tmp_path / "in" / "func.nii.gz"
     p.parent.mkdir()
     _write_nifti(p, make_data(), AFFINE, tr=TR)
-    assert ctl.load_nifti(p) == pytest.approx(TR)  # TR from the header
-    assert ctl.tr == pytest.approx(TR) and ctl.source == "nifti"
+    assert ctl.load_nifti(p) == pytest.approx(TR)
+    assert ctl.app.viewer_api.opened == ("func.nii.gz", pytest.approx(TR))
+    assert ctl.external
     ctl.generate_blocks(20.0, 20.0, 20.0, 5, "stim")
     ctl.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})
     ctl.wait()
     names = sorted(v[0] for v in ctl.app.viewer_api.layers.overlays.values())
     assert names == ["GLM beta: stim", "GLM p: stim", "GLM t: stim", "GLM z: stim"]
-    # the crosshair index is used when the grids match
     ts, title = ctl.timeseries("crosshair")
-    assert title == "voxel 4,4,2" and ts.shape == (SHAPE[3],)
-    assert ts.mean() > 100.5  # the data of the file, not the zero scan
+    assert title == "voxel 4,4,2" and ts.mean() > 100.5
 
 
-def test_nifti_source_different_grid_saves_with_stem(tmp_path, monkeypatch):
-    monkeypatch.setattr(viewer.FmriController, "_subdir", lambda self: "fmri")
-    ctl = viewer.FmriController(FakeApp(tmp_path))  # shown scan: SHAPE, AFFINE
-    p = tmp_path / "in" / "sub-x_task-rest_bold.nii"
-    p.parent.mkdir()
-    _write_nifti(p, make_data()[:6, :6], np.diag([3.0, 3.0, 3.0, 1.0]), tr=TR)
+def test_save_refused_for_external_image(tmp_path):
+    ctl = ext_ctl(tmp_path)
+    p = tmp_path / "f.nii.gz"
+    _write_nifti(p, make_data(), AFFINE)
     ctl.load_nifti(p)
-    assert not ctl.grid_matches()
     ctl.run_qc({})
     ctl.wait()
-    assert not ctl.app.viewer_api.layers.overlays
-    assert "NIfTI grid differs from the shown scan: results are saved, not shown" in ctl.status
-    names = {q.name for q in ctl.save()}
-    assert "sub-x_task-rest_bold_tsnr.nii.gz" in names
-    assert (tmp_path / "fmri" / "sub-x_task-rest_bold_tsnr.nii.gz").exists()
-    # off-grid averages use the voxel index entry
+    with pytest.raises(ValueError, match="saving is disabled for an external image"):
+        ctl.save()
+    assert not (tmp_path / "sub-01").exists()
+    # events.tsv still works
     ctl.generate_blocks(20.0, 20.0, 20.0, 5, "stim")
-    ctl.voxel_index = (1, 2, 3)
-    ts, title = ctl.timeseries("crosshair")
-    assert title == "voxel 1,2,3"
-    ctl.voxel_index = (9, 0, 0)
-    with pytest.raises(ValueError):
-        ctl.timeseries("crosshair")
+    ev = tmp_path / "events.tsv"
+    ctl.save_events(ev)
+    assert ev.exists()
+
+
+def test_external_roi_average_is_built_here(tmp_path):
+    ctl = ext_ctl(tmp_path)
+    p = tmp_path / "f.nii.gz"
+    _write_nifti(p, make_data(), AFFINE)
+    ctl.load_nifti(p)
+
+    class Rois:
+        def list(self):
+            return [{"id": "R1", "shape": "rect", "geometry": (3, 4, 3, 4), "axis": 2, "index": 2}]
+
+        def timecourse(self, *a, **k):
+            raise AssertionError("not used in external mode")
+
+    ctl.app.viewer_api.rois = Rois()
+    pytest.importorskip("brkraw_viewer.core.roi")
+    ts, title = ctl.timeseries("roi")
+    data = ctl.app.viewer_api.layers.data
+    assert title == "ROI R1" and ts.shape == (SHAPE[3],)
+    assert ts.mean() == pytest.approx(data[3:5, 3:5, 2].mean(axis=(0, 1)).mean(), abs=1e-3)
+
+
+def test_external_roi_without_geometry_uses_crosshair(tmp_path):
+    ctl = ext_ctl(tmp_path)
+    p = tmp_path / "f.nii.gz"
+    _write_nifti(p, make_data(), AFFINE)
+    ctl.load_nifti(p)
+
+    class Rois:
+        def list(self):
+            return [{"id": "R1", "shape": "rect", "axis": 2, "index": 2}]
+
+    ctl.app.viewer_api.rois = Rois()
+    ts, title = ctl.timeseries("roi")
+    assert title == "voxel 4,4,2" and "cannot be rasterised" in ctl.status
+
+
+def test_old_viewer_without_open_external_gives_message(tmp_path):
+    ctl = viewer.FmriController(FakeApp(tmp_path))
+    p = tmp_path / "f.nii.gz"
+    _write_nifti(p, make_data(), AFFINE)
+    with pytest.raises(RuntimeError, match="too old"):
+        ctl.load_nifti(p)
+    assert not ctl.external
+    ctl.generate_blocks(20.0, 20.0, 20.0, 5, "stim")
+    ctl.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})  # the scan still works
+    ctl.wait()
+    assert ctl.app.viewer_api.layers.overlays
 
 
 def test_nifti_refuses_3d_and_mask_grid(tmp_path):
-    ctl = viewer.FmriController(FakeApp(tmp_path))
+    ctl = ext_ctl(tmp_path)
     p3 = tmp_path / "v.nii.gz"
     _write_nifti(p3, np.zeros((4, 4, 4)), AFFINE)
     with pytest.raises(ValueError):

@@ -253,15 +253,11 @@ class FmriController:
         self.average_title = ""
         self.pipeline_record: List[dict] = []
         self._affine: Optional[np.ndarray] = None
-        self.source = "scan"  # "scan" (the shown scan) or "nifti" (a file)
         self.nifti_path: Optional[Path] = None
-        self._nifti: Optional[Tuple[np.ndarray, np.ndarray]] = None
         self.mask_path: Optional[Path] = None
         self._mask: Optional[np.ndarray] = None
         self.label_path: Optional[Path] = None
         self._labels: Optional[np.ndarray] = None
-        self.voxel_index: Tuple[int, int, int] = (0, 0, 0)  # Averages / seed index off the shown grid
-        self._layers_skipped = False
         self._queue: "queue.Queue[Tuple[Callable, tuple]]" = queue.Queue()
         self._threads: List[threading.Thread] = []
         self._tokens: List[int] = []
@@ -282,17 +278,22 @@ class FmriController:
         return layers if layers is not None else self.app.layers_api
 
     # ---- data source
-    def set_source(self, source: str) -> None:
-        if source not in ("scan", "nifti"):
-            raise ValueError("source: got %r, expected scan or nifti" % source)
-        self.source = source
-        self._affine = None
-        self.on_change("source")
+    @property
+    def external(self) -> bool:
+        """True while the viewer shows an external image (saving is disabled)."""
+        try:
+            return bool(getattr(self.api, "external_mode", False))
+        except Exception:  # noqa: BLE001 - no viewer api
+            return False
 
     def load_nifti(self, path: Any) -> float:
-        """Choose a 4D NIfTI file as the data source; sets ``tr`` from pixdim[4] when > 0."""
+        """Show a 4D NIfTI file in the Viewer tab (external image mode); returns the TR in use."""
         import nibabel as nib
 
+        api = self.api
+        if not callable(getattr(api, "open_external", None)):
+            raise RuntimeError("viewer: this brkraw-viewer is too old for NIfTI files "
+                               "(needs viewer_api.open_external); update brkraw-viewer")
         img = nib.load(str(path))
         if len(img.shape) != 4:
             raise ValueError("nifti: got %dD, expected a 4D file" % len(img.shape))
@@ -300,14 +301,15 @@ class FmriController:
         affine = np.asarray(img.affine, dtype=float)
         zooms = img.header.get_zooms()
         tr = float(zooms[3]) if len(zooms) > 3 else 0.0
-        self._nifti = (data, affine)
+        api.open_external(data, affine, name=Path(str(path)).name, tr=tr if tr > 0 else None)
         self.nifti_path = Path(str(path))
-        self.source = "nifti"
         self._affine = None
         self._mask = None
         self._labels = None
         self.mask_path = None
         self.label_path = None
+        self.results = []
+        self.layer_ids = []
         if tr > 0:
             self.tr = tr
         self.on_change("source")
@@ -316,14 +318,13 @@ class FmriController:
     def _load_3d(self, path: Any, what: str) -> np.ndarray:
         import nibabel as nib
 
-        if self._nifti is None:
-            raise ValueError("nifti: choose the data file first")
+        data, affine = self.layers.get_image(copy=False)
         img = nib.load(str(path))
         if len(img.shape) != 3:
             raise ValueError("%s: got %dD, expected a 3D file" % (what, len(img.shape)))
-        data, affine = self._nifti
-        if tuple(img.shape) != tuple(data.shape[:3]) or not np.allclose(img.affine, affine, atol=1e-4):
-            raise ValueError("%s: grid differs from the data, expected the same shape and affine" % what)
+        if (tuple(img.shape) != tuple(np.shape(data)[:3])
+                or not np.allclose(img.affine, np.asarray(affine, dtype=float), atol=1e-4)):
+            raise ValueError("%s: grid differs from the shown image, expected the same shape and affine" % what)
         return np.asarray(img.dataobj, dtype=float)
 
     def load_mask(self, path: Any) -> None:
@@ -336,50 +337,20 @@ class FmriController:
         self.label_path = Path(str(path))
         self.on_change("source")
 
-    def grid_matches(self) -> bool:
-        """True when the source is the shown scan, or its grid equals the shown scan's."""
-        if self.source != "nifti":
-            return True
-        if self._nifti is None:
-            return False
-        try:
-            data, affine = self.layers.get_image(copy=False)
-        except Exception:  # noqa: BLE001 - no scan shown
-            return False
-        if np.ndim(data) < 3:
-            return False
-        nd, na = self._nifti
-        return (tuple(np.shape(data)[:3]) == tuple(nd.shape[:3])
-                and bool(np.allclose(np.asarray(affine, dtype=float), na, atol=1e-4)))
-
     def _ijk(self) -> Tuple[int, int, int]:
-        if self.source != "nifti" or self.grid_matches():
-            return tuple(int(v) for v in self.api.view.crosshair)  # type: ignore[return-value]
-        data = self.image()[0]
-        ijk = tuple(int(v) for v in self.voxel_index)
-        if any(i < 0 or i >= n for i, n in zip(ijk, data.shape[:3])):
-            raise ValueError("voxel index: got %r, expected inside %r" % (ijk, tuple(data.shape[:3])))
-        return ijk  # type: ignore[return-value]
+        return tuple(int(v) for v in self.api.view.crosshair)  # type: ignore[return-value]
 
     def image(self) -> Tuple[np.ndarray, np.ndarray]:
-        """The data source as (4D array, affine); a 3D scan or a missing scan is refused."""
-        if self.source == "nifti":
-            if self._nifti is None:
-                raise ValueError("nifti: got no file, expected a chosen 4D NIfTI file")
-            data, affine = self._nifti
-            if self._mask is not None:
-                data = data * self._mask[..., None]
-            self._affine = np.asarray(affine, dtype=float)
-            return data, self._affine
+        """The shown image as (4D array, affine); a 3D image or a missing one is refused."""
         data, affine = self.layers.get_image(copy=False)
         if np.ndim(data) != 4:
             raise ValueError("image: got %dD, expected a 4D scan" % np.ndim(data))
+        if self._mask is not None and self._mask.shape == tuple(np.shape(data)[:3]):
+            data = data * self._mask[..., None]
         self._affine = np.asarray(affine, dtype=float)
         return data, self._affine
 
     def _done_status(self, text: str) -> None:
-        if self._layers_skipped:
-            text = "%s; NIfTI grid differs from the shown scan: results are saved, not shown" % text
         self.set_status(text)
 
     def set_status(self, text: str) -> None:
@@ -493,10 +464,6 @@ class FmriController:
 
     # ---- layers
     def _replace_layers(self, maps: Sequence[Result], prefix: str, cmap: str, alpha: float) -> None:
-        self._layers_skipped = False
-        if self.source == "nifti" and not self.grid_matches():
-            self._layers_skipped = True  # results are kept for saving, not shown
-            return
         for lid in self.layer_ids:
             try:
                 self.layers.remove_overlay(lid)
@@ -533,19 +500,19 @@ class FmriController:
             data, _ = self.image()
             x, y, z = self._ijk()
             return np.asarray(data[x, y, z, :], dtype=float), "voxel %d,%d,%d" % (x, y, z)
-        if source == "label" and self.source == "nifti" and self._labels is not None:
+        if source == "label" and self._labels is not None:
             data, _ = self.image()
             ids = [int(label)] if label is not None else sorted(int(v) for v in np.unique(self._labels) if v)
             sel = np.isin(self._labels, ids) if ids else np.zeros(self._labels.shape, bool)
             if not sel.any():
                 raise ValueError("label: got no voxels")
             return np.asarray(data[sel].mean(axis=0), dtype=float), "label %s" % (ids[0] if ids else "")
-        if self.source == "nifti" and not self.grid_matches():
-            raise ValueError("%s: needs the shown scan's grid; the NIfTI grid differs" % source)
         if source == "roi":
             rois = api.rois.list()
             if not rois:
                 raise ValueError("roi: got none, expected a drawn ROI")
+            if self.external:
+                return self._external_roi_series(rois[0])
             tc = api.rois.timecourse(rois[0]["id"], wait=True, timeout=10.0)
             return np.asarray(tc["mean"], dtype=float), "ROI %s" % rois[0]["id"]
         if source == "label":
@@ -557,6 +524,33 @@ class FmriController:
             key = sorted(curves)[0]
             return np.asarray(curves[key], dtype=float), "label %s" % key
         raise ValueError("source: got %r, expected crosshair, roi or label" % source)
+
+    def _external_roi_series(self, roi: Dict[str, Any]) -> Tuple[np.ndarray, str]:
+        """Mean over a ROI built here: the viewer computes no ROI timecourse for an external image."""
+        title = "ROI %s" % roi.get("id", "")
+        geometry = roi.get("geometry")
+        try:
+            if geometry is None:
+                raise ValueError("no geometry")
+            from brkraw_viewer.core.roi import roi_mask
+
+            data, _ = self.image()
+            axis, index = int(roi.get("axis", 2)), int(roi.get("index", 0))
+            plane = tuple(int(n) for a, n in enumerate(data.shape[:3]) if a != axis)
+            plane_mask = np.asarray(roi_mask(str(roi["shape"]), plane, geometry), dtype=bool)
+            mask = np.zeros(data.shape[:3], dtype=bool)
+            sl = [slice(None)] * 3
+            sl[axis] = index
+            mask[tuple(sl)] = plane_mask
+            if not mask.any():
+                raise ValueError("empty mask")
+        except Exception as exc:  # noqa: BLE001 - fall back to the crosshair
+            self.set_status("ROI %s cannot be rasterised for an external image (%s); "
+                            "using the crosshair" % (roi.get("id", ""), exc))
+            data, _ = self.image()
+            x, y, z = self._ijk()
+            return np.asarray(data[x, y, z, :], dtype=float), "voxel %d,%d,%d" % (x, y, z)
+        return np.asarray(data[mask].mean(axis=0), dtype=float), title
 
     def compute_average(self, opts: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
         ts, title = self.timeseries(str(opts.get("source", "crosshair")), opts.get("layer"),
@@ -662,20 +656,20 @@ class FmriController:
 
     def save(self) -> List[Path]:
         """Write the shown results; an existing file needs the user's confirmation (``confirm``)."""
+        if self.external:
+            msg = "saving is disabled for an external image"
+            self.set_status(msg)
+            raise ValueError(msg)
         if (not self.results and self.qc_result is None and not self.average
                 and self.estimated_motion is None):
             raise ValueError("results: got none, expected a finished run")
         api = self.api
         base = api.output_base(subdir=self._subdir())
-        if self.source == "nifti" and self.nifti_path is not None:
-            base = self._nifti_folder() / outputs._sanitize(outputs._strip_ext(self.nifti_path.name))
         opts = api.output_options()
         compress = bool(opts.get("compress", True))
         affine = self._affine if self._affine is not None else self.image()[1]
         written: List[Path] = []
         sidecar = {"Generator": "brkraw-fmri", "Source": "viewer"} if opts.get("sidecar") else None
-        if sidecar is not None and self.source == "nifti" and self.nifti_path is not None:
-            sidecar["SourceFile"] = self.nifti_path.name
         if getattr(self, "pipeline_record", None) and sidecar is not None:
             sidecar["Preprocessing"] = self.pipeline_record
 
@@ -801,25 +795,20 @@ class FmriViewerHook:
         top.pack(fill="x", padx=4, pady=2)
         tr_var = tk.StringVar(value="1.0")
         status_var = tk.StringVar(value="")
-        src_var = tk.StringVar(value="Shown scan")
         nii_var = tk.StringVar(value="")
-        vox_var = tk.StringVar(value="0, 0, 0")
         dsrc = ttk.Frame(root)
         dsrc.pack(fill="x", padx=4, pady=2)
         ttk.Label(dsrc, text="Data").pack(side="left")
-        ttk.Combobox(dsrc, textvariable=src_var, values=("Shown scan", "NIfTI file"), width=11,
-                     state="readonly").pack(side="left", padx=4)
         ttk.Label(dsrc, textvariable=nii_var).pack(side="left", padx=4)
         top.pack_forget()
         top.pack(fill="x", padx=4, pady=2)
         ttk.Label(top, text="TR (s)").pack(side="left")
         ttk.Entry(top, textvariable=tr_var, width=7).pack(side="left", padx=4)
-        ttk.Label(top, text="voxel i,j,k").pack(side="left")
-        ttk.Entry(top, textvariable=vox_var, width=9).pack(side="left", padx=4)
-        ttk.Button(dsrc, text="Browse...", command=lambda: guarded_browse("data")).pack(side="left")
+        ttk.Button(dsrc, text="NIfTI file...", command=lambda: guarded_browse("data")).pack(side="left")
         ttk.Button(dsrc, text="Mask...", command=lambda: guarded_browse("mask")).pack(side="left", padx=2)
         ttk.Button(dsrc, text="Labels...", command=lambda: guarded_browse("labels")).pack(side="left")
-        ttk.Button(top, text="Save results", command=lambda: guarded(ctl.save)).pack(side="left", padx=8)
+        save_btn = ttk.Button(top, text="Save results", command=lambda: guarded(ctl.save))
+        save_btn.pack(side="left", padx=8)
         ttk.Label(top, textvariable=status_var).pack(side="left", padx=8)
         nb = ttk.Notebook(root)
         nb.pack(fill="both", expand=True)
@@ -830,24 +819,11 @@ class FmriViewerHook:
             except (ValueError, tk.TclError):
                 return default
 
-        def sync_source() -> None:
-            if src_var.get() == "NIfTI file":
-                if ctl._nifti is None:
-                    raise ValueError("nifti: choose a file with Browse...")
-                ctl.set_source("nifti")
-            else:
-                ctl.set_source("scan")
-            try:
-                ctl.voxel_index = tuple(int(float(v)) for v in vox_var.get().replace(",", " ").split())[:3]
-            except ValueError:
-                pass
-
         def browse(kind: str) -> None:
             if kind == "data":
                 path = filedialog.askopenfilename(parent=root, filetypes=[("NIfTI", "*.nii *.nii.gz")])
                 if path:
                     tr_var.set("%g" % ctl.load_nifti(path))
-                    src_var.set("NIfTI file")
                     nii_var.set(Path(path).name)
             else:
                 path = filedialog.askopenfilename(parent=root, filetypes=[("NIfTI", "*.nii *.nii.gz")])
@@ -857,7 +833,6 @@ class FmriViewerHook:
         def guarded(fn: Callable[[], Any]) -> None:
             try:
                 ctl.tr = num(tr_var, 1.0)
-                sync_source()
                 fn()
             except Exception as exc:  # noqa: BLE001 - show, never break the viewer
                 logger.warning("fMRI action failed: %s", exc)
@@ -1087,6 +1062,10 @@ class FmriViewerHook:
         # ---- wiring: poll worker results on the main thread, follow the viewer
         def on_change(what: str) -> None:
             status_var.set(ctl.status)
+            try:
+                save_btn.state(["disabled"] if ctl.external else ["!disabled"])
+            except Exception:  # noqa: BLE001
+                pass
             if what in ("average",) or (what == "crosshair" and follow.get() and src.get() == "crosshair"
                                         and ctl.events and ctl.average):
                 if what == "crosshair":
