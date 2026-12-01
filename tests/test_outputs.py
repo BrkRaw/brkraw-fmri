@@ -47,7 +47,7 @@ def test_absolute_output_dir_used_as_is(fake, tmp_path):
     out = tmp_path / "out"
     out.mkdir()
     p = outputs.planned_output(object(), 3, 1, output=out)
-    assert p.parent.parent == tmp_path / "abs"
+    assert p == tmp_path / "abs" / "sub-01" / "func" / "scan3"
 
 
 def test_output_file_gives_stem_and_folder(fake, tmp_path):
