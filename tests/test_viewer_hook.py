@@ -1,0 +1,342 @@
+import os
+import threading
+
+import numpy as np
+import pytest
+
+from brkraw_fmri import paradigm, viewer
+
+TR = 2.0
+SHAPE = (8, 8, 4, 120)
+
+
+def make_data(seed=0):
+    rng = np.random.default_rng(seed)
+    data = 100.0 + rng.normal(0, 1.0, SHAPE)
+    onsets = np.arange(20.0, 220.0, 40.0)
+    t = np.arange(SHAPE[3]) * TR
+    box = np.zeros(SHAPE[3])
+    for o in onsets:
+        box[(t >= o) & (t < o + 20)] = 1.0
+    data[4, 4, 2, :] += 8.0 * box
+    return data
+
+
+AFFINE = np.diag([2.0, 2.0, 3.0, 1.0])
+
+
+class FakeLayers:
+    def __init__(self, data):
+        self.data = data
+        self.overlays = {}
+        self.n = 0
+
+    def get_image(self, copy=True):
+        return (self.data.copy() if copy else self.data), AFFINE
+
+    def add_overlay(self, data, affine, *, name, kind="image", **fields):
+        assert data.shape == self.data.shape[:3]
+        self.n += 1
+        lid = "L%d" % self.n
+        self.overlays[lid] = (name, np.array(data), fields)
+        return lid
+
+    def remove_overlay(self, lid):
+        del self.overlays[lid]
+
+
+class FakeEvents:
+    def __init__(self):
+        self.subs = {}
+        self.n = 0
+
+    def subscribe(self, name, cb):
+        self.n += 1
+        self.subs[self.n] = (name, cb)
+        return self.n
+
+    def unsubscribe(self, tok):
+        del self.subs[tok]
+
+    def emit(self, name, **kw):
+        for n, cb in list(self.subs.values()):
+            if n == name:
+                cb(**kw)
+
+
+class FakeView:
+    crosshair = (4, 4, 2)
+
+
+class FakeAPI:
+    api_version = "1.0"
+
+    def __init__(self, data, out):
+        self.layers = FakeLayers(data)
+        self.view = FakeView()
+        self.events = FakeEvents()
+        self.out = out
+        self.subdirs = []
+        self.rois_added = []
+
+    class _R:
+        def list(self):
+            return []
+
+    rois = _R()
+
+    def output_base(self, scan_id=None, reco_id=None, *, subdir=None):
+        self.subdirs.append(subdir)
+        return self.out / "sub-01" / "func" / "sub-01_bold"
+
+    def output_options(self):
+        return {"sidecar": True, "sidecar_format": "json", "compress": True}
+
+
+class FakeApp:
+    def __init__(self, tmp_path, data=None):
+        self.viewer_api = FakeAPI(make_data() if data is None else data, tmp_path)
+
+
+@pytest.fixture
+def ctl(tmp_path):
+    c = viewer.FmriController(FakeApp(tmp_path))
+    c.tr = TR
+    c.generate_blocks(20.0, 20.0, 20.0, 5, "stim")
+    return c
+
+
+def test_hook_object_contract():
+    assert viewer.hook.name == "fMRI"
+    assert callable(viewer.hook.build_tab)
+    assert not callable(viewer.hook)  # the viewer calls callables: it must get the object itself
+
+
+def test_paradigm_edit_and_events_roundtrip(ctl, tmp_path):
+    assert len(ctl.events) == 5
+    ctl.add_event(5.0, 1.0, "cue")
+    assert ctl.events[0]["trial_type"] == "cue"
+    ctl.remove_events([0])
+    assert len(ctl.events) == 5
+    p = tmp_path / "events.tsv"
+    ctl.save_events(p)
+    other = viewer.FmriController(FakeApp(tmp_path))
+    other.load_events(p)
+    assert other.events == paradigm.read_events(p)
+    assert len(other.events) == 5
+
+
+def test_glm_adds_layers_off_main_thread(ctl):
+    ctl.run_glm({"contrasts": [{"name": "stim", "vector": "1"}], "threshold": 2.0, "cmap": "hot",
+                 "derivatives": "time", "ar1": True})
+    ctl.wait()
+    assert ctl.compute_threads and threading.get_ident() not in ctl.compute_threads
+    layers = ctl.app.viewer_api.layers.overlays
+    names = sorted(v[0] for v in layers.values())
+    assert names == ["GLM beta: stim", "GLM p: stim", "GLM t: stim", "GLM z: stim"]
+    z = [v[1] for v in layers.values() if v[0] == "GLM z: stim"][0]
+    assert z[4, 4, 2] > 3
+    assert all(v[2]["cmap"] == "hot" for v in layers.values())
+    # a second run replaces the layers
+    ctl.run_glm({})
+    ctl.wait()
+    assert len(layers) == 4
+    assert "GLM z: stim" in {v[0] for v in layers.values()}
+
+
+def test_glm_bad_contrast_reports_error(ctl):
+    ctl.run_glm({"contrasts": [{"name": "x", "vector": "1 2 3"}]})
+    ctl.wait()
+    assert ctl.status.startswith("error")
+    assert not ctl.app.viewer_api.layers.overlays
+
+
+def test_average_for_crosshair(ctl):
+    res = ctl.compute_average({"source": "crosshair", "pre": 4.0, "post": 20.0})
+    r = res["stim"]
+    assert r["epochs"].shape[0] >= 3
+    peak = r["mean"][r["time"] >= 4].mean()
+    assert peak > 4.0 > r["mean"][r["time"] < 0].mean() + 1
+    res = ctl.compute_average({"source": "crosshair", "mode": "block", "block_duration": 20.0,
+                               "recovery": 10.0, "pre": 4.0})
+    assert "stim" in res
+
+
+def test_average_follows_crosshair_event(ctl):
+    seen = []
+    ctl.on_change = seen.append
+    ctl.attach()
+    ctl.app.viewer_api.events.emit("crosshair_changed", x=1, y=1, z=1)
+    assert "crosshair" in seen
+    ctl.app.viewer_api.events.emit("viewer_invalidated")
+    assert "invalidated" in seen
+    ctl.detach()
+    assert ctl.app.viewer_api.events.subs == {}
+
+
+def test_resting_state_adds_metric_layers(ctl, tmp_path):
+    ctl.run_rest({"discard": 2, "detrend": 1, "bandpass": True, "low": 0.01, "high": 0.1,
+                  "smooth": 0, "metrics": ["alff", "falff", "reho", "fc_strength", "seed_fc"],
+                  "reho_neighbours": 7, "seed": "crosshair"})
+    ctl.wait()
+    assert threading.get_ident() not in ctl.compute_threads
+    names = sorted(v[0] for v in ctl.app.viewer_api.layers.overlays.values())
+    assert names == ["Rest alff", "Rest falff", "Rest fcstrength", "Rest reho: n7",
+                     "Rest seedfc: crosshair"]
+    assert [s["name"] for s in ctl.pipeline_record] == ["discard", "detrend", "bandpass"]
+
+
+def test_resting_state_needs_motion_for_nuisance(ctl):
+    ctl.run_rest({"nuisance": 6, "metrics": ["alff"]})
+    ctl.wait()
+    assert ctl.status.startswith("error")
+
+
+def test_motion_loading(tmp_path):
+    tsv = tmp_path / "m.tsv"
+    tsv.write_text("tx\tty\ttz\trx\try\trz\n" + "\n".join("1 2 3 0.1 0.2 0.3" for _ in range(4)))
+    m = viewer.load_motion(tsv)
+    assert m.shape == (4, 6) and m[0, 0] == 1 and m[0, 3] == 0.1
+    par = tmp_path / "m.par"
+    par.write_text("\n".join("0.1 0.2 0.3 1 2 3" for _ in range(4)))
+    p = viewer.load_motion(par)
+    assert list(p[0]) == [1, 2, 3, 0.1, 0.2, 0.3]  # MCFLIRT order reordered to tx..rz
+    bad = tmp_path / "b.tsv"
+    bad.write_text("1 2 3\n")
+    with pytest.raises(ValueError):
+        viewer.load_motion(bad)
+
+
+def test_qc_with_motion_and_spike(tmp_path):
+    data = make_data()
+    data[..., 50] += 30.0
+    ctl = viewer.FmriController(FakeApp(tmp_path, data))
+    rng = np.random.default_rng(1)
+    motion = rng.normal(0, 0.01, (SHAPE[3], 6))
+    motion[50, 0] += 2.0
+    mp = tmp_path / "motion.tsv"
+    np.savetxt(mp, motion)
+    ctl.load_motion(mp)
+    ctl.run_qc({})
+    ctl.wait()
+    r = ctl.qc_result
+    assert r["fd"] is not None and 50 in r["spikes"]
+    assert r["carpet"].shape[1] == SHAPE[3]
+    names = sorted(v[0] for v in ctl.app.viewer_api.layers.overlays.values())
+    assert names == ["QC mean", "QC std", "QC tsnr"]
+
+
+def test_qc_motion_length_mismatch(tmp_path):
+    ctl = viewer.FmriController(FakeApp(tmp_path))
+    ctl.motion = np.zeros((5, 6))
+    ctl.run_qc({})
+    ctl.wait()
+    assert ctl.status.startswith("error")
+
+
+def test_save_writes_expected_names_and_confirms_overwrite(ctl, tmp_path):
+    ctl.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})
+    ctl.wait()
+    ctl.compute_average({"pre": 4.0, "post": 20.0})
+    paths = ctl.save()
+    base = tmp_path / "sub-01" / "func"
+    assert (base / "sub-01_bold_desc-stim_z.nii.gz") in paths
+    assert (base / "sub-01_bold_desc-stim_z.json").exists()  # sidecar option honoured
+    assert (base / "sub-01_bold_desc-stim_average.tsv") in paths
+    assert ctl.app.viewer_api.subdirs  # output_base got the fmri.output_dir subdir argument
+    # second save: refused to overwrite when the user declines
+    before = (base / "sub-01_bold_desc-stim_z.nii.gz").stat().st_mtime_ns
+    assert ctl.save() == []
+    assert (base / "sub-01_bold_desc-stim_z.nii.gz").stat().st_mtime_ns == before
+    ctl.confirm = lambda msg: True
+    assert len(ctl.save()) >= 5
+
+
+def test_save_rejects_empty(tmp_path):
+    ctl = viewer.FmriController(FakeApp(tmp_path))
+    with pytest.raises(ValueError):
+        ctl.save()
+
+
+def test_qc_save_tables(tmp_path):
+    ctl = viewer.FmriController(FakeApp(tmp_path))
+    ctl.run_qc({})
+    ctl.wait()
+    paths = ctl.save()
+    names = {p.name for p in paths}
+    assert "sub-01_bold_qc.json" in names and "sub-01_bold_tsnr.nii.gz" in names
+    assert "sub-01_bold_motionqc.tsv" in names
+
+
+def test_3d_scan_refused(tmp_path):
+    ctl = viewer.FmriController(FakeApp(tmp_path, np.zeros((4, 4, 4))))
+    with pytest.raises(ValueError):
+        ctl.run_glm({})
+
+
+def test_roi_and_label_series(tmp_path):
+    app = FakeApp(tmp_path)
+    api = app.viewer_api
+
+    class Rois:
+        def list(self):
+            return [{"id": "r1"}]
+
+        def timecourse(self, rid, wait=False, timeout=None):
+            return {"mean": [1.0, 2.0, 3.0]}
+
+        def label_timecourse(self, layer, label=None):
+            return {7: [4.0, 5.0]}
+
+    api.rois = Rois()
+    ctl = viewer.FmriController(app)
+    ts, title = ctl.timeseries("roi")
+    assert list(ts) == [1, 2, 3] and "r1" in title
+    ts, title = ctl.timeseries("label", layer="Lx", label=7)
+    assert list(ts) == [4, 5]
+
+
+gui = pytest.mark.skipif(os.environ.get("BRKRAW_VIEWER_SMOKE") != "1", reason="needs BRKRAW_VIEWER_SMOKE=1")
+
+
+@gui
+def test_build_tab_in_tk_and_run_glm(tmp_path):
+    tk = pytest.importorskip("tkinter")
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip("no display: %s" % exc)
+    try:
+        app = FakeApp(tmp_path)
+        tab = viewer.hook.build_tab(root, app)
+        tab.pack()
+        ctl = tab.fmri_controller
+        assert len(app.viewer_api.events.subs) == 2
+        ctl.tr = TR
+        ctl.generate_blocks(20.0, 20.0, 20.0, 5, "stim")
+        root.update()
+        tree = [w for w in _walk(tab) if w.winfo_class() == "Treeview"][0]
+        assert len(tree.get_children()) == 5
+        ctl.run_glm({})
+        for _ in range(200):
+            root.update()
+            if app.viewer_api.layers.overlays:
+                break
+            root.after(50)
+            root.update()
+        assert app.viewer_api.layers.overlays
+        ctl.compute_average({"pre": 4.0, "post": 20.0})
+        ctl.run_qc({})
+        ctl.wait()
+        root.update()
+        tab.destroy()
+        root.update()
+        assert app.viewer_api.events.subs == {}
+    finally:
+        root.destroy()
+
+
+def _walk(w):
+    yield w
+    for c in w.winfo_children():
+        yield from _walk(c)

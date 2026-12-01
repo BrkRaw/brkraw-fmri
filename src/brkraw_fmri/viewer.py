@@ -1,0 +1,880 @@
+"""brkraw viewer extension for fMRI: one "fMRI" tab with Paradigm, GLM, Averages, Resting state and QC.
+
+The viewer loads ``hook`` through the ``brkraw.viewer.hook`` entry point. The logic lives in
+:class:`FmriController` (no Tk needed, driven by an ``app`` exposing ``viewer_api``); the Tk widgets
+only read their variables, call the controller and show its results.
+
+Rules kept here:
+- Heavy computation runs in a worker thread (:meth:`FmriController.submit`); results are handed back
+  through a queue and applied (layers, plots) on the Tk main thread by :meth:`FmriController.pump`.
+- Layers are added through ``app.viewer_api.layers`` (fallback ``app.layers_api``); results are written
+  with :mod:`brkraw_fmri.outputs` to ``viewer_api.output_base(subdir=<fmri.output_dir>)``.
+- Only numpy, nibabel, tkinter and the standard library are used (plots are drawn on a Tk canvas).
+"""
+from __future__ import annotations
+
+import logging
+import queue
+import threading
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from . import epochs, glm, metrics, outputs, paradigm, preprocess, qc
+
+logger = logging.getLogger("brkraw_fmri.viewer")
+
+__all__ = [
+    "FmriController", "FmriViewerHook", "hook", "compute_glm", "compute_rest", "compute_qc",
+    "compute_averages", "load_motion", "voxel_size_from_affine",
+]
+
+Row = Dict[str, Any]
+Result = Tuple[str, Optional[str], np.ndarray]  # (result name, label, 3D volume)
+
+
+# --------------------------------------------------------------------------- pure computations
+def voxel_size_from_affine(affine: np.ndarray) -> Tuple[float, float, float]:
+    """Voxel sizes (mm) as the column norms of the affine."""
+    a = np.asarray(affine, dtype=float)
+    return tuple(float(v) for v in np.linalg.norm(a[:3, :3], axis=0))  # type: ignore[return-value]
+
+
+def load_motion(path: Any) -> np.ndarray:
+    """Read motion parameters from a ``.tsv``/``.txt`` (tx ty tz rx ry rz) or ``.par`` file.
+
+    A ``.par`` file is taken as FSL MCFLIRT output (rx ry rz tx ty tz, radians) and reordered to
+    the qc convention (tx, ty, tz in mm, rx, ry, rz in rad). A header line is skipped.
+    """
+    p = Path(path)
+    lines = [ln for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    rows: List[List[float]] = []
+    for ln in lines:
+        try:
+            rows.append([float(v) for v in ln.replace(",", " ").split()])
+        except ValueError:
+            if rows:
+                raise
+            continue  # header
+    arr = np.asarray(rows, dtype=float)
+    if arr.ndim != 2 or arr.shape[1] < 6:
+        raise ValueError("motion file needs at least 6 numeric columns")
+    arr = arr[:, :6]
+    if p.suffix.lower() == ".par":
+        arr = np.hstack([arr[:, 3:6], arr[:, 0:3]])
+    return arr
+
+
+def _contrast_vectors(opts: Dict[str, Any], names: Sequence[str], conds: Sequence[str]
+                      ) -> List[Tuple[str, np.ndarray]]:
+    """Expand contrasts given over the conditions to vectors over all design columns."""
+    given = opts.get("contrasts") or []
+    if not given:
+        given = [{"name": c, "vector": [1.0 if k == c else 0.0 for k in conds]} for c in conds]
+    out = []
+    for item in given:
+        vec = item["vector"]
+        if isinstance(vec, str):
+            vec = [float(v) for v in vec.replace(",", " ").split()]
+        if len(vec) != len(conds):
+            raise ValueError("contrast %r: got %d values, expected %d (conditions: %s)"
+                             % (item["name"], len(vec), len(conds), ", ".join(conds)))
+        c = np.zeros(len(names))
+        for cond, v in zip(conds, vec):
+            c[list(names).index(cond)] = float(v)
+        out.append((str(item["name"]), c))
+    return out
+
+
+def compute_glm(data: np.ndarray, tr: float, events: Sequence[Row], opts: Dict[str, Any]
+                ) -> List[Result]:
+    """GLM on 4D ``data``; one beta/t/z/p map per contrast.
+
+    ``opts``: ``derivatives`` ("none", "time", "time+dispersion"), ``drift_cutoff`` (s), ``ar1``
+    (bool), ``contrasts`` (list of {name, vector over the sorted conditions}; default one per
+    condition), ``threshold`` (|z| below it is set to 0 in the t and z maps).
+    """
+    data = np.asarray(data, dtype=float)
+    if data.ndim != 4:
+        raise ValueError("data: got %dD, expected 4D" % data.ndim)
+    if not events:
+        raise ValueError("events: got none, expected at least one row")
+    der = {"none": (), "time": ("time",), "time+dispersion": ("time", "dispersion")}[
+        str(opts.get("derivatives", "none"))]
+    cutoff = float(opts.get("drift_cutoff", 128.0))
+    ft = np.arange(data.shape[3]) * float(tr)
+    X, names = glm.design_matrix(ft, events, derivatives=der, drift_cutoff=1.0 / cutoff)
+    conds = sorted({str(r.get("trial_type", "n/a")) for r in events})
+    mask = preprocess.intensity_mask(data)
+    fit = glm.fit_glm_4d(data, mask, X, ar1=bool(opts.get("ar1", False)))
+    thr = float(opts.get("threshold", 0.0) or 0.0)
+    out: List[Result] = []
+    for cname, c in _contrast_vectors(opts, names, conds):
+        maps = glm.contrast_maps(fit, mask, c)
+        for key in ("beta", "t", "z", "p"):
+            vol = np.array(maps[key], dtype=float)
+            if thr > 0 and key in ("t", "z"):
+                vol[np.abs(maps["z"]) < thr] = 0.0
+            out.append((key, cname, vol))
+    return out
+
+
+def compute_rest(data: np.ndarray, tr: float, voxel_size: Sequence[float], opts: Dict[str, Any],
+                 motion: Optional[np.ndarray] = None,
+                 seed_ts: Optional[np.ndarray] = None) -> Tuple[List[Result], List[dict]]:
+    """Resting-state preprocessing then metrics; returns (maps, pipeline record).
+
+    ``opts``: ``discard`` N, ``detrend`` order (0 = off), ``nuisance`` 0/6/12/24, ``global_signal``,
+    ``bandpass`` (bool) with ``low``/``high``, ``smooth`` FWHM mm (0 = off), ``mask`` (bool),
+    ``metrics`` (names from alff, falff, reho, fc_strength, seed_fc), ``reho_neighbours`` (7/19/27),
+    ``seed`` : "crosshair" with ``seed_xyz``, or a series passed as ``seed_ts`` (already discarded
+    for ROI and label seeds).
+    """
+    data = np.array(data, dtype=float)
+    if data.ndim != 4:
+        raise ValueError("data: got %dD, expected 4D" % data.ndim)
+    raw_mask = preprocess.intensity_mask(data) if opts.get("mask", True) else np.ones(data.shape[:3], bool)
+    steps: List[dict] = []
+    n = int(opts.get("discard", 0) or 0)
+    if n > 0:
+        steps.append({"name": "discard", "n": n})
+    if int(opts.get("detrend", 0) or 0) > 0:
+        steps.append({"name": "detrend", "order": int(opts["detrend"])})
+    model = int(opts.get("nuisance", 0) or 0)
+    if model or opts.get("global_signal"):
+        steps.append({"name": "regress", "motion": model or None,
+                      "global": bool(opts.get("global_signal"))})
+    if opts.get("bandpass"):
+        steps.append({"name": "bandpass", "low": float(opts.get("low", 0.01)),
+                      "high": float(opts.get("high", 0.1))})
+    if float(opts.get("smooth", 0) or 0) > 0:
+        steps.append({"name": "smooth", "fwhm_mm": float(opts["smooth"])})
+    proc, record = preprocess.run_pipeline(data, tr, steps, voxel_size=voxel_size, mask=raw_mask,
+                                           motion=motion)
+    wanted = list(opts.get("metrics") or [])
+    maps: List[Result] = []
+    lo, hi = float(opts.get("low", 0.01)), float(opts.get("high", 0.1))
+    for name in wanted:
+        if name == "alff":
+            maps.append(("alff", None, metrics.alff(proc, tr, lo, hi, raw_mask)))
+        elif name == "falff":
+            maps.append(("falff", None, metrics.falff(proc, tr, lo, hi, raw_mask)))
+        elif name == "reho":
+            k = int(opts.get("reho_neighbours", 27))
+            maps.append(("reho", "n%d" % k, metrics.reho(proc, raw_mask, k)))
+        elif name == "fc_strength":
+            maps.append(("fcstrength", None, metrics.fc_strength(proc, raw_mask)))
+        elif name == "seed_fc":
+            if opts.get("seed", "crosshair") == "crosshair" and seed_ts is None:
+                x, y, z = (int(v) for v in opts["seed_xyz"])
+                seed = proc[x, y, z, :]
+            elif seed_ts is None:
+                raise ValueError("seed: got no time series")
+            else:
+                seed = np.asarray(seed_ts, dtype=float)
+            maps.append(("seedfc", str(opts.get("seed_label") or opts.get("seed", "crosshair")),
+                         metrics.seed_correlation(proc, seed, raw_mask)))
+        else:
+            raise ValueError("metrics: got %r, expected alff, falff, reho, fc_strength or seed_fc" % name)
+    if not maps:
+        raise ValueError("metrics: got none, expected at least one")
+    return maps, record
+
+
+def compute_qc(data: np.ndarray, motion: Optional[np.ndarray], opts: Dict[str, Any]) -> dict:
+    """QC numbers: FD (if motion), DVARS, spikes, tSNR/mean/std maps, carpet matrix and summary."""
+    data = np.asarray(data, dtype=float)
+    if data.ndim != 4:
+        raise ValueError("data: got %dD, expected 4D" % data.ndim)
+    mask = preprocess.intensity_mask(data)
+    radius = float(opts.get("radius_mm", 5.0))
+    fd_thr = float(opts.get("fd_thr", 0.5))
+    dv_thr = float(opts.get("dvars_thr", 1.5))
+    dv = qc.dvars(data, mask)
+    fd = qc.framewise_displacement(motion, radius) if motion is not None else None
+    if fd is not None and fd.shape[0] != data.shape[3]:
+        raise ValueError("motion: got %d rows, expected %d volumes" % (fd.shape[0], data.shape[3]))
+    flags = qc.spikes(fd if fd is not None else np.zeros_like(dv), dv, fd_thr, dv_thr)
+    summary = qc.qc_summary(data, mask, motion, radius_mm=radius, fd_thr=fd_thr, dvars_thr=dv_thr)
+    return {
+        "fd": fd, "dvars": dv, "spikes": np.flatnonzero(flags).tolist(), "summary": summary,
+        "carpet": qc.carpet(data, mask),
+        "maps": [("tsnr", None, qc.tsnr(data, mask)), ("mean", None, qc.temporal_mean(data)),
+                 ("std", None, qc.temporal_std(data))],
+    }
+
+
+def compute_averages(ts: np.ndarray, events: Sequence[Row], tr: float, opts: Dict[str, Any]
+                     ) -> Dict[str, Dict[str, Any]]:
+    """Per-condition epoch (``mode`` "epoch") or block (``mode`` "block") averages of ``ts`` (t,)."""
+    ts = np.asarray(ts, dtype=float)
+    if not events:
+        raise ValueError("events: got none, expected at least one row")
+    kw: Dict[str, Any] = {"pre": float(opts.get("pre", 2.0))}
+    if opts.get("mode", "epoch") == "block":
+        kw.update(block_duration=float(opts.get("block_duration", 10.0)),
+                  recovery=float(opts.get("recovery", 10.0)))
+    else:
+        kw["post"] = float(opts.get("post", 20.0))
+    return epochs.condition_averages(ts, events, tr, **kw)
+
+
+# --------------------------------------------------------------------------- controller
+class FmriController:
+    """Everything the tab does, independent of Tk (``app`` supplies ``viewer_api``)."""
+
+    def __init__(self, app: Any, confirm: Optional[Callable[[str], bool]] = None,
+                 on_change: Optional[Callable[[str], None]] = None) -> None:
+        self.app = app
+        self.confirm = confirm or (lambda msg: False)
+        self.on_change = on_change or (lambda what: None)
+        self.events: List[Row] = []
+        self.tr: float = 1.0
+        self.motion: Optional[np.ndarray] = None
+        self.results: List[Result] = []
+        self.layer_ids: List[str] = []
+        self.average: Dict[str, Dict[str, Any]] = {}
+        self.qc_result: Optional[dict] = None
+        self.status = ""
+        self.average_title = ""
+        self.pipeline_record: List[dict] = []
+        self._affine: Optional[np.ndarray] = None
+        self._queue: "queue.Queue[Tuple[Callable, tuple]]" = queue.Queue()
+        self._threads: List[threading.Thread] = []
+        self._tokens: List[int] = []
+        self.compute_threads: List[int] = []  # thread idents that ran compute jobs (for tests)
+
+    # ---- viewer access (main thread)
+    @property
+    def api(self) -> Any:
+        api = getattr(self.app, "viewer_api", None)
+        if api is None:
+            raise RuntimeError("viewer_api: got none, expected a viewer with viewer_api 1.0")
+        return api
+
+    @property
+    def layers(self) -> Any:
+        api = getattr(self.app, "viewer_api", None)
+        layers = getattr(api, "layers", None) if api is not None else None
+        return layers if layers is not None else self.app.layers_api
+
+    def image(self) -> Tuple[np.ndarray, np.ndarray]:
+        """The shown scan as (4D array, affine); a 3D scan or a missing scan is refused."""
+        data, affine = self.layers.get_image(copy=False)
+        if np.ndim(data) != 4:
+            raise ValueError("image: got %dD, expected a 4D scan" % np.ndim(data))
+        self._affine = np.asarray(affine, dtype=float)
+        return data, self._affine
+
+    def set_status(self, text: str) -> None:
+        self.status = text
+        self.on_change("status")
+
+    # ---- worker plumbing
+    def submit(self, fn: Callable[[], Any], done: Callable[[Any], None],
+               failed: Optional[Callable[[BaseException], None]] = None) -> threading.Thread:
+        """Run ``fn`` in a worker thread; ``done(result)`` / ``failed(exc)`` run in :meth:`pump`."""
+        def work() -> None:
+            self.compute_threads.append(threading.get_ident())
+            try:
+                res = fn()
+            except BaseException as exc:  # noqa: BLE001 - handed to the main thread
+                self._queue.put((failed or self._default_failed, (exc,)))
+            else:
+                self._queue.put((done, (res,)))
+
+        t = threading.Thread(target=work, name="brkraw-fmri", daemon=True)
+        self._threads.append(t)
+        self.set_status("running")
+        t.start()
+        return t
+
+    def _default_failed(self, exc: BaseException) -> None:
+        logger.warning("fMRI job failed: %s", exc)
+        self.set_status("error: %s" % exc)
+
+    def pump(self) -> int:
+        """Apply queued results; call on the Tk main thread. Returns the number applied."""
+        n = 0
+        while True:
+            try:
+                fn, args = self._queue.get_nowait()
+            except queue.Empty:
+                return n
+            try:
+                fn(*args)
+            except Exception as exc:  # noqa: BLE001 - never break the viewer loop
+                logger.warning("fMRI result handler failed: %s", exc)
+                self.set_status("error: %s" % exc)
+            n += 1
+
+    def wait(self, timeout: float = 60.0) -> None:
+        """Join running jobs and apply their results (tests and scripts)."""
+        for t in list(self._threads):
+            t.join(timeout)
+        self._threads = [t for t in self._threads if t.is_alive()]
+        self.pump()
+
+    @property
+    def busy(self) -> bool:
+        return any(t.is_alive() for t in self._threads) or not self._queue.empty()
+
+    # ---- viewer events
+    def attach(self) -> None:
+        """Subscribe to crosshair and scan events of the viewer (older viewers: nothing)."""
+        api = getattr(self.app, "viewer_api", None)
+        ev = getattr(api, "events", None)
+        if ev is None:
+            return
+        self._tokens.append(ev.subscribe("crosshair_changed", self._on_crosshair))
+        self._tokens.append(ev.subscribe("viewer_invalidated", self._on_invalidated))
+
+    def detach(self) -> None:
+        ev = getattr(getattr(self.app, "viewer_api", None), "events", None)
+        for tok in self._tokens:
+            try:
+                ev.unsubscribe(tok)
+            except Exception:  # noqa: BLE001
+                pass
+        self._tokens = []
+
+    def _on_crosshair(self, **kwargs: Any) -> None:
+        self.on_change("crosshair")
+
+    def _on_invalidated(self, **kwargs: Any) -> None:
+        self.layer_ids = []  # the viewer drops grid-bound layers itself
+        self._affine = None
+        self.on_change("invalidated")
+
+    # ---- paradigm
+    def add_event(self, onset: float, duration: float, trial_type: str) -> None:
+        self.events.append({"onset": float(onset), "duration": float(duration),
+                            "trial_type": str(trial_type)})
+        self.events.sort(key=lambda r: r["onset"])
+        self.on_change("events")
+
+    def remove_events(self, indices: Sequence[int]) -> None:
+        for i in sorted(set(int(i) for i in indices), reverse=True):
+            del self.events[i]
+        self.on_change("events")
+
+    def generate_blocks(self, first_onset: float, on: float, off: float, repeats: int,
+                        condition: str = "stim", replace: bool = True) -> None:
+        rows = paradigm.block_events(first_onset, on, off, repeats, condition)
+        self.events = rows if replace else sorted(self.events + rows, key=lambda r: r["onset"])
+        self.on_change("events")
+
+    def load_events(self, path: Any) -> None:
+        self.events = [dict(r) for r in paradigm.read_events(path)]
+        self.on_change("events")
+
+    def save_events(self, path: Any) -> None:
+        paradigm.write_events(path, self.events, ["onset", "duration", "trial_type"])
+
+    def load_motion(self, path: Any) -> None:
+        self.motion = load_motion(path)
+        self.on_change("motion")
+
+    # ---- layers
+    def _replace_layers(self, maps: Sequence[Result], prefix: str, cmap: str, alpha: float) -> None:
+        for lid in self.layer_ids:
+            try:
+                self.layers.remove_overlay(lid)
+            except Exception:  # noqa: BLE001 - already gone
+                pass
+        self.layer_ids = []
+        affine = self._affine
+        for result, label, vol in maps:
+            name = "%s %s%s" % (prefix, result, (": " + label) if label else "")
+            lid = self.layers.add_overlay(vol, affine, name=name, kind="image", cmap=cmap, alpha=alpha)
+            self.layer_ids.append(lid)
+
+    # ---- GLM
+    def run_glm(self, opts: Dict[str, Any]) -> threading.Thread:
+        data, _ = self.image()
+        events = [dict(r) for r in self.events]
+        tr = float(opts.get("tr", self.tr))
+        cmap, alpha = str(opts.get("cmap", "hot")), float(opts.get("alpha", 0.7))
+
+        def done(maps: List[Result]) -> None:
+            self.results = list(maps)
+            self._replace_layers(maps, "GLM", cmap, alpha)
+            self.set_status("GLM done: %d maps" % len(maps))
+            self.on_change("results")
+
+        return self.submit(lambda: compute_glm(data, tr, events, opts), done)
+
+    # ---- averages
+    def timeseries(self, source: str = "crosshair", layer: Optional[str] = None,
+                   label: Optional[int] = None) -> Tuple[np.ndarray, str]:
+        """Time series (t,) of the crosshair voxel, the first ROI or a label (main thread)."""
+        api = self.api
+        if source == "crosshair":
+            data, _ = self.image()
+            x, y, z = api.view.crosshair
+            return np.asarray(data[x, y, z, :], dtype=float), "voxel %d,%d,%d" % (x, y, z)
+        if source == "roi":
+            rois = api.rois.list()
+            if not rois:
+                raise ValueError("roi: got none, expected a drawn ROI")
+            tc = api.rois.timecourse(rois[0]["id"], wait=True, timeout=10.0)
+            return np.asarray(tc["mean"], dtype=float), "ROI %s" % rois[0]["id"]
+        if source == "label":
+            if layer is None:
+                raise ValueError("layer: got none, expected a label layer id")
+            curves = api.rois.label_timecourse(layer, label)
+            if not curves:
+                raise ValueError("label: got no voxels")
+            key = sorted(curves)[0]
+            return np.asarray(curves[key], dtype=float), "label %s" % key
+        raise ValueError("source: got %r, expected crosshair, roi or label" % source)
+
+    def compute_average(self, opts: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+        ts, title = self.timeseries(str(opts.get("source", "crosshair")), opts.get("layer"),
+                                    opts.get("label"))
+        self.average = compute_averages(ts, self.events, float(opts.get("tr", self.tr)), opts)
+        self.average_title = title
+        self.on_change("average")
+        return self.average
+
+    # ---- resting state
+    def run_rest(self, opts: Dict[str, Any]) -> threading.Thread:
+        data, affine = self.image()
+        opts = dict(opts)
+        tr = float(opts.get("tr", self.tr))
+        vox = voxel_size_from_affine(affine)
+        motion = self.motion
+        seed_ts = None
+        if "seed_fc" in (opts.get("metrics") or []):
+            src = opts.get("seed", "crosshair")
+            if src == "crosshair":
+                opts["seed_xyz"] = tuple(int(v) for v in self.api.view.crosshair)
+            else:
+                seed_ts, title = self.timeseries(src, opts.get("seed_layer"), opts.get("seed_label_index"))
+                seed_ts = seed_ts[int(opts.get("discard", 0) or 0):]
+                opts["seed_label"] = title.replace(" ", "")
+        cmap, alpha = str(opts.get("cmap", "viridis")), float(opts.get("alpha", 0.8))
+        self.pipeline_record: List[dict] = []
+
+        def done(res: Tuple[List[Result], List[dict]]) -> None:
+            maps, record = res
+            self.results = list(maps)
+            self.pipeline_record = record
+            self._replace_layers(maps, "Rest", cmap, alpha)
+            self.set_status("resting state done: %d maps" % len(maps))
+            self.on_change("results")
+
+        return self.submit(lambda: compute_rest(data, tr, vox, opts, motion, seed_ts), done)
+
+    # ---- QC
+    def run_qc(self, opts: Dict[str, Any]) -> threading.Thread:
+        data, _ = self.image()
+        motion = self.motion
+        cmap, alpha = str(opts.get("cmap", "viridis")), float(opts.get("alpha", 0.8))
+
+        def done(res: dict) -> None:
+            self.qc_result = res
+            self.results = list(res["maps"])
+            self._replace_layers(res["maps"], "QC", cmap, alpha)
+            self.set_status("QC done: %d spikes" % len(res["spikes"]))
+            self.on_change("qc")
+
+        return self.submit(lambda: compute_qc(data, motion, opts), done)
+
+    # ---- save
+    def _subdir(self) -> Optional[str]:
+        try:
+            from brkraw.core import config as config_core
+            cfg = config_core.resolve_config(root=None) or {}
+            sec = cfg.get("fmri") or {}
+            value = sec.get("output_dir") if isinstance(sec, dict) else None
+            return value.strip() if isinstance(value, str) and value.strip() else None
+        except Exception:  # noqa: BLE001 - config is optional
+            return None
+
+    def save(self) -> List[Path]:
+        """Write the shown results; an existing file needs the user's confirmation (``confirm``)."""
+        if not self.results and self.qc_result is None and not self.average:
+            raise ValueError("results: got none, expected a finished run")
+        api = self.api
+        base = api.output_base(subdir=self._subdir())
+        opts = api.output_options()
+        compress = bool(opts.get("compress", True))
+        affine = self._affine if self._affine is not None else self.image()[1]
+        written: List[Path] = []
+        sidecar = {"Generator": "brkraw-fmri", "Source": "viewer"} if opts.get("sidecar") else None
+        if getattr(self, "pipeline_record", None) and sidecar is not None:
+            sidecar["Preprocessing"] = self.pipeline_record
+
+        def attempt(fn: Callable[[bool], Path]) -> None:
+            try:
+                written.append(fn(False))
+            except FileExistsError as exc:
+                if self.confirm("%s\nOverwrite?" % exc):
+                    written.append(fn(True))
+
+        for result, label, vol in self.results:
+            attempt(lambda ow, r=result, lb=label, v=vol: outputs.write_map(
+                v, affine, base, r, sidecar=sidecar, compress=compress, overwrite=ow, label=lb))
+        if self.qc_result is not None:
+            attempt(lambda ow: outputs.write_table(self.qc_result["summary"], base, "qc.json",
+                                                   overwrite=ow))
+            if self.qc_result["fd"] is not None or self.qc_result["dvars"] is not None:
+                rows = []
+                for i, dv in enumerate(self.qc_result["dvars"]):
+                    fd = self.qc_result["fd"]
+                    rows.append({"volume": i, "fd": None if fd is None else float(fd[i]),
+                                 "dvars": float(dv)})
+                attempt(lambda ow: outputs.write_table(rows, base, "motionqc.tsv", overwrite=ow))
+        for cond, res in self.average.items():
+            rows = [{"time": float(t), "mean": float(m), "sem": float(s)}
+                    for t, m, s in zip(res["time"], res["mean"], res["sem"])]
+            attempt(lambda ow, c=cond, r=rows: outputs.write_table(r, base, "average.tsv",
+                                                                   overwrite=ow, label=c))
+        self.set_status("saved %d files" % len(written))
+        return written
+
+
+# --------------------------------------------------------------------------- Tk widgets
+def _line_plot(canvas: Any, series: Sequence[Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], str]],
+               title: str = "", marks: Sequence[float] = ()) -> None:
+    """Draw (x, y, optional SEM band, colour) series on a Tk canvas."""
+    canvas.delete("all")
+    w = int(canvas.winfo_reqwidth()) if not canvas.winfo_width() > 1 else int(canvas.winfo_width())
+    h = int(canvas.winfo_reqheight()) if not canvas.winfo_height() > 1 else int(canvas.winfo_height())
+    m = 28
+    xs = [np.asarray(s[0], float) for s in series if len(s[0])]
+    if not xs:
+        canvas.create_text(w // 2, h // 2, text=title or "no data")
+        return
+    ys = []
+    for _, y, band, _c in series:
+        y = np.asarray(y, float)
+        ys.append(y[np.isfinite(y)])
+        if band is not None:
+            b = np.asarray(band, float)
+            ok = np.isfinite(b) & np.isfinite(y)
+            ys.append((y + b)[ok])
+            ys.append((y - b)[ok])
+    ys = [v for v in ys if v.size]
+    x0, x1 = min(v.min() for v in xs), max(v.max() for v in xs)
+    y0, y1 = (min(v.min() for v in ys), max(v.max() for v in ys)) if ys else (0.0, 1.0)
+    if x1 == x0:
+        x1 = x0 + 1.0
+    if y1 == y0:
+        y1 = y0 + 1.0
+
+    def px(x: float) -> float:
+        return m + (x - x0) / (x1 - x0) * (w - 2 * m)
+
+    def py(y: float) -> float:
+        return h - m - (y - y0) / (y1 - y0) * (h - 2 * m)
+
+    canvas.create_rectangle(m, m, w - m, h - m, outline="#888")
+    canvas.create_text(w // 2, 10, text=title)
+    canvas.create_text(m, h - 10, text="%.3g" % x0, anchor="w")
+    canvas.create_text(w - m, h - 10, text="%.3g" % x1, anchor="e")
+    canvas.create_text(4, h - m, text="%.3g" % y0, anchor="sw")
+    canvas.create_text(4, m, text="%.3g" % y1, anchor="nw")
+    for xm in marks:
+        if x0 <= xm <= x1:
+            canvas.create_line(px(xm), m, px(xm), h - m, fill="#d33", dash=(2, 2))
+    for x, y, band, colour in series:
+        x = np.asarray(x, float)
+        y = np.asarray(y, float)
+        if band is not None:
+            b = np.asarray(band, float)
+            if np.isfinite(b).all() and len(x) > 1:
+                up = [(px(a), py(c + d)) for a, c, d in zip(x, y, b)]
+                dn = [(px(a), py(c - d)) for a, c, d in zip(x[::-1], y[::-1], b[::-1])]
+                pts = [v for p in up + dn for v in p]
+                canvas.create_polygon(*pts, fill=colour, stipple="gray25", outline="")
+        pts = [v for a, c in zip(x, y) if np.isfinite(c) for v in (px(a), py(c))]
+        if len(pts) >= 4:
+            canvas.create_line(*pts, fill=colour, width=1.5)
+
+
+_COLOURS = ("#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#17becf")
+
+
+class FmriViewerHook:
+    """Viewer hook: ``name`` and ``build_tab(parent, app)`` (see brkraw-viewer docs/dev/hooks.md)."""
+
+    name = "fMRI"
+
+    def __init__(self) -> None:
+        self.controllers: List[FmriController] = []
+
+    def build_tab(self, parent: Any, app: Any) -> Any:
+        import tkinter as tk
+        from tkinter import filedialog, messagebox, ttk
+
+        root = ttk.Frame(parent)
+        ctl = FmriController(app, confirm=lambda m: messagebox.askyesno("fMRI", m, parent=root))
+        self.controllers.append(ctl)
+        root.fmri_controller = ctl  # type: ignore[attr-defined]
+        top = ttk.Frame(root)
+        top.pack(fill="x", padx=4, pady=2)
+        tr_var = tk.StringVar(value="1.0")
+        status_var = tk.StringVar(value="")
+        ttk.Label(top, text="TR (s)").pack(side="left")
+        ttk.Entry(top, textvariable=tr_var, width=7).pack(side="left", padx=4)
+        ttk.Button(top, text="Save results", command=lambda: guarded(ctl.save)).pack(side="left", padx=8)
+        ttk.Label(top, textvariable=status_var).pack(side="left", padx=8)
+        nb = ttk.Notebook(root)
+        nb.pack(fill="both", expand=True)
+
+        def num(var: Any, default: float) -> float:
+            try:
+                return float(var.get())
+            except (ValueError, tk.TclError):
+                return default
+
+        def guarded(fn: Callable[[], Any]) -> None:
+            try:
+                ctl.tr = num(tr_var, 1.0)
+                fn()
+            except Exception as exc:  # noqa: BLE001 - show, never break the viewer
+                logger.warning("fMRI action failed: %s", exc)
+                status_var.set("error: %s" % exc)
+
+        def row(frame: Any, label: str, var: Any, r: int, c: int = 0, width: int = 8) -> None:
+            ttk.Label(frame, text=label).grid(row=r, column=c, sticky="w", padx=2, pady=1)
+            ttk.Entry(frame, textvariable=var, width=width).grid(row=r, column=c + 1, sticky="w")
+
+        # ---- Paradigm
+        pf = ttk.Frame(nb)
+        nb.add(pf, text="Paradigm")
+        tree = ttk.Treeview(pf, columns=("onset", "duration", "trial_type"), show="headings", height=8)
+        for col in ("onset", "duration", "trial_type"):
+            tree.heading(col, text=col)
+            tree.column(col, width=90)
+        tree.grid(row=0, column=0, columnspan=6, sticky="nsew")
+        pf.rowconfigure(0, weight=1)
+        pf.columnconfigure(5, weight=1)
+        ev = [tk.StringVar(value=v) for v in ("0", "10", "stim")]
+        for i, (lab, v) in enumerate(zip(("onset", "duration", "type"), ev)):
+            row(pf, lab, v, 1, 2 * i if i < 2 else 4)
+        ttk.Button(pf, text="Add", command=lambda: guarded(lambda: ctl.add_event(
+            float(ev[0].get()), float(ev[1].get()), ev[2].get()))).grid(row=2, column=0)
+        ttk.Button(pf, text="Remove", command=lambda: guarded(lambda: ctl.remove_events(
+            [tree.index(i) for i in tree.selection()]))).grid(row=2, column=1)
+        bg = [tk.StringVar(value=v) for v in ("10", "20", "20", "5", "stim")]
+        for i, (lab, v) in enumerate(zip(("first onset", "on", "off", "repeats", "condition"), bg)):
+            row(pf, lab, v, 3 + i // 3, 2 * (i % 3))
+        ttk.Button(pf, text="Generate blocks", command=lambda: guarded(lambda: ctl.generate_blocks(
+            float(bg[0].get()), float(bg[1].get()), float(bg[2].get()), int(float(bg[3].get())),
+            bg[4].get()))).grid(row=5, column=0, columnspan=2)
+        ttk.Button(pf, text="Load events.tsv", command=lambda: guarded(lambda: _ask(
+            filedialog.askopenfilename, ctl.load_events))).grid(row=5, column=2)
+        ttk.Button(pf, text="Save events.tsv", command=lambda: guarded(lambda: _ask(
+            filedialog.asksaveasfilename, ctl.save_events))).grid(row=5, column=3)
+
+        def _ask(dialog: Callable[..., str], action: Callable[[str], Any]) -> None:
+            path = dialog(parent=root)
+            if path:
+                action(path)
+
+        # ---- GLM
+        gf = ttk.Frame(nb)
+        nb.add(gf, text="GLM")
+        der = tk.StringVar(value="none")
+        drift = tk.StringVar(value="128")
+        ar1 = tk.BooleanVar(value=False)
+        thr = tk.StringVar(value="3.1")
+        cmap = tk.StringVar(value="hot")
+        ttk.Label(gf, text="HRF derivatives").grid(row=0, column=0, sticky="w")
+        ttk.Combobox(gf, textvariable=der, values=("none", "time", "time+dispersion"), width=16,
+                     state="readonly").grid(row=0, column=1)
+        row(gf, "drift cutoff (s)", drift, 1)
+        ttk.Checkbutton(gf, text="AR(1)", variable=ar1).grid(row=2, column=0, sticky="w")
+        row(gf, "threshold |z|", thr, 3)
+        row(gf, "colour map", cmap, 4)
+        ttk.Label(gf, text="Contrasts (one per line: name: v1 v2 ...)").grid(row=5, column=0, columnspan=2, sticky="w")
+        ctext = tk.Text(gf, height=4, width=36)
+        ctext.grid(row=6, column=0, columnspan=3, sticky="ew")
+
+        def glm_opts() -> Dict[str, Any]:
+            cons = []
+            for ln in ctext.get("1.0", "end").splitlines():
+                if ":" in ln:
+                    n, v = ln.split(":", 1)
+                    cons.append({"name": n.strip(), "vector": v.strip()})
+            return {"derivatives": der.get(), "drift_cutoff": num(drift, 128.0), "ar1": ar1.get(),
+                    "threshold": num(thr, 0.0), "cmap": cmap.get(), "contrasts": cons, "tr": ctl.tr}
+
+        ttk.Button(gf, text="Run GLM", command=lambda: guarded(lambda: ctl.run_glm(glm_opts()))).grid(
+            row=7, column=0, pady=4)
+
+        # ---- Averages
+        af = ttk.Frame(nb)
+        nb.add(af, text="Averages")
+        src = tk.StringVar(value="crosshair")
+        mode = tk.StringVar(value="epoch")
+        pre, post, bdur, rec = (tk.StringVar(value=v) for v in ("2", "20", "10", "10"))
+        lay = tk.StringVar(value="")
+        lab = tk.StringVar(value="1")
+        follow = tk.BooleanVar(value=True)
+        ttk.Combobox(af, textvariable=src, values=("crosshair", "roi", "label"), width=10,
+                     state="readonly").grid(row=0, column=0)
+        ttk.Combobox(af, textvariable=mode, values=("epoch", "block"), width=8,
+                     state="readonly").grid(row=0, column=1)
+        row(af, "pre (s)", pre, 1, 0, 5)
+        row(af, "post (s)", post, 1, 2, 5)
+        row(af, "block (s)", bdur, 2, 0, 5)
+        row(af, "recovery (s)", rec, 2, 2, 5)
+        row(af, "label layer", lay, 3, 0, 8)
+        row(af, "label", lab, 3, 2, 5)
+        ttk.Checkbutton(af, text="follow crosshair", variable=follow).grid(row=0, column=2)
+        acanvas = tk.Canvas(af, width=420, height=220, background="white")
+        acanvas.grid(row=5, column=0, columnspan=5, sticky="nsew")
+
+        def avg_opts() -> Dict[str, Any]:
+            return {"source": src.get(), "mode": mode.get(), "pre": num(pre, 2.0), "post": num(post, 20.0),
+                    "block_duration": num(bdur, 10.0), "recovery": num(rec, 10.0), "tr": ctl.tr,
+                    "layer": lay.get() or None, "label": int(num(lab, 1))}
+
+        def draw_avg() -> None:
+            series = [(r["time"], r["mean"], r["sem"], _COLOURS[i % len(_COLOURS)])
+                      for i, r in enumerate(ctl.average.values())]
+            _line_plot(acanvas, series, getattr(ctl, "average_title", ""), marks=(0.0,))
+
+        ttk.Button(af, text="Compute", command=lambda: guarded(lambda: ctl.compute_average(avg_opts()))).grid(
+            row=4, column=0, pady=4)
+
+        # ---- Resting state
+        rf = ttk.Frame(nb)
+        nb.add(rf, text="Resting state")
+        rv = {k: tk.StringVar(value=v) for k, v in dict(
+            discard="0", detrend="1", nuisance="0", low="0.01", high="0.1", smooth="0", reho="27").items()}
+        rb = {k: tk.BooleanVar(value=v) for k, v in dict(
+            glob=False, bandpass=True, mask=True, alff=True, falff=True, reho=False, fc=False, seed=False).items()}
+        row(rf, "discard N", rv["discard"], 0, 0, 5)
+        row(rf, "detrend order", rv["detrend"], 0, 2, 5)
+        ttk.Label(rf, text="nuisance").grid(row=1, column=0, sticky="w")
+        ttk.Combobox(rf, textvariable=rv["nuisance"], values=("0", "6", "12", "24"), width=5,
+                     state="readonly").grid(row=1, column=1)
+        ttk.Checkbutton(rf, text="global signal", variable=rb["glob"]).grid(row=1, column=2, sticky="w")
+        ttk.Checkbutton(rf, text="band-pass", variable=rb["bandpass"]).grid(row=2, column=0, sticky="w")
+        row(rf, "low (Hz)", rv["low"], 2, 1, 6)
+        row(rf, "high (Hz)", rv["high"], 2, 3, 6)
+        row(rf, "smooth FWHM mm", rv["smooth"], 3, 0, 5)
+        ttk.Checkbutton(rf, text="mask", variable=rb["mask"]).grid(row=3, column=2, sticky="w")
+        for i, (key, text) in enumerate((("alff", "ALFF"), ("falff", "fALFF"), ("reho", "ReHo"),
+                                         ("fc", "FC strength"), ("seed", "Seed FC"))):
+            ttk.Checkbutton(rf, text=text, variable=rb[key]).grid(row=4, column=i, sticky="w")
+        ttk.Label(rf, text="ReHo neighbours").grid(row=5, column=0, sticky="w")
+        ttk.Combobox(rf, textvariable=rv["reho"], values=("7", "19", "27"), width=5,
+                     state="readonly").grid(row=5, column=1)
+        seed_src = tk.StringVar(value="crosshair")
+        ttk.Combobox(rf, textvariable=seed_src, values=("crosshair", "roi", "label"), width=10,
+                     state="readonly").grid(row=5, column=2)
+        ttk.Button(rf, text="Load motion", command=lambda: guarded(lambda: _ask(
+            filedialog.askopenfilename, ctl.load_motion))).grid(row=6, column=0)
+
+        def rest_opts() -> Dict[str, Any]:
+            mets = [m for m, k in (("alff", "alff"), ("falff", "falff"), ("reho", "reho"),
+                                   ("fc_strength", "fc"), ("seed_fc", "seed")) if rb[k].get()]
+            return {"discard": int(num(rv["discard"], 0)), "detrend": int(num(rv["detrend"], 0)),
+                    "nuisance": int(num(rv["nuisance"], 0)), "global_signal": rb["glob"].get(),
+                    "bandpass": rb["bandpass"].get(), "low": num(rv["low"], 0.01), "high": num(rv["high"], 0.1),
+                    "smooth": num(rv["smooth"], 0.0), "mask": rb["mask"].get(), "metrics": mets,
+                    "reho_neighbours": int(num(rv["reho"], 27)), "seed": seed_src.get(),
+                    "seed_layer": lay.get() or None, "seed_label_index": int(num(lab, 1)), "tr": ctl.tr}
+
+        ttk.Button(rf, text="Run", command=lambda: guarded(lambda: ctl.run_rest(rest_opts()))).grid(
+            row=6, column=1, pady=4)
+
+        # ---- QC
+        qf = ttk.Frame(nb)
+        nb.add(qf, text="QC")
+        radius = tk.StringVar(value="5")
+        row(qf, "FD radius (mm)", radius, 0, 0, 5)
+        ttk.Button(qf, text="Load motion", command=lambda: guarded(lambda: _ask(
+            filedialog.askopenfilename, ctl.load_motion))).grid(row=0, column=2)
+        ttk.Button(qf, text="Run QC", command=lambda: guarded(lambda: ctl.run_qc(
+            {"radius_mm": num(radius, 5.0)}))).grid(row=0, column=3)
+        ttk.Button(qf, text="Carpet", command=lambda: guarded(lambda: show_carpet())).grid(row=0, column=4)
+        fdc = tk.Canvas(qf, width=420, height=130, background="white")
+        fdc.grid(row=1, column=0, columnspan=5, sticky="nsew")
+        dvc = tk.Canvas(qf, width=420, height=130, background="white")
+        dvc.grid(row=2, column=0, columnspan=5, sticky="nsew")
+        qtext = tk.Text(qf, height=6, width=50)
+        qtext.grid(row=3, column=0, columnspan=5, sticky="nsew")
+
+        def draw_qc() -> None:
+            r = ctl.qc_result
+            if r is None:
+                return
+            n = len(r["dvars"])
+            t = np.arange(n)
+            marks = [float(i) for i in r["spikes"]]
+            if r["fd"] is not None:
+                _line_plot(fdc, [(t, r["fd"], None, _COLOURS[0])], "FD (mm)", marks)
+            else:
+                _line_plot(fdc, [], "FD: load motion parameters")
+            _line_plot(dvc, [(t, r["dvars"], None, _COLOURS[1])], "DVARS (std)", marks)
+            qtext.delete("1.0", "end")
+            s = r["summary"]
+            qtext.insert("end", "spikes: %s\n" % (", ".join(map(str, r["spikes"])) or "none"))
+            for k in sorted(s):
+                if k != "spike_indices":
+                    qtext.insert("end", "%s: %s\n" % (k, s[k]))
+
+        def show_carpet() -> None:
+            r = ctl.qc_result
+            if r is None:
+                raise ValueError("carpet: run QC first")
+            mat = np.asarray(r["carpet"], dtype=float)
+            step = max(1, mat.shape[0] // 300)
+            mat = mat[::step]
+            z = (mat - mat.mean(axis=1, keepdims=True)) / (mat.std(axis=1, keepdims=True) + 1e-9)
+            g = (np.clip(z, -3, 3) + 3) / 6 * 255
+            rgb = np.repeat(g.astype(np.uint8)[:, :, None], 3, axis=2)
+            top = tk.Toplevel(root)
+            top.title("Carpet plot")
+            hdr = b"P6 %d %d 255\n" % (rgb.shape[1], rgb.shape[0])
+            img = tk.PhotoImage(data=hdr + rgb.tobytes(), format="PPM")
+            scale = max(1, 600 // max(1, rgb.shape[1]))
+            if scale > 1:
+                img = img.zoom(scale, 1)
+            lbl = ttk.Label(top, image=img)
+            lbl.image = img  # keep a reference
+            lbl.pack()
+
+        # ---- wiring: poll worker results on the main thread, follow the viewer
+        def on_change(what: str) -> None:
+            status_var.set(ctl.status)
+            if what in ("average",) or (what == "crosshair" and follow.get() and src.get() == "crosshair"
+                                        and ctl.events and ctl.average):
+                if what == "crosshair":
+                    try:
+                        ctl.compute_average(avg_opts())
+                    except Exception as exc:  # noqa: BLE001
+                        status_var.set("error: %s" % exc)
+                        return
+                draw_avg()
+            if what == "qc":
+                draw_qc()
+            if what == "events":
+                tree.delete(*tree.get_children())
+                for r in ctl.events:
+                    tree.insert("", "end", values=(r["onset"], r["duration"], r["trial_type"]))
+
+        ctl.on_change = on_change
+
+        def poll() -> None:
+            try:
+                ctl.pump()
+                root.after(100, poll)
+            except tk.TclError:
+                pass  # widget destroyed
+
+        ctl.attach()
+        root.bind("<Destroy>", lambda e: ctl.detach() if e.widget is root else None)
+        poll()
+        return root
+
+
+hook = FmriViewerHook()
