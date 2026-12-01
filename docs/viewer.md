@@ -4,14 +4,22 @@ With brkraw-viewer >= 0.5.0b3 installed (`pip install "brkraw-fmri[viewer]"`) th
 **fMRI** tab for the loaded scan. The top row has the TR (s) field (default 1.0; set it to the scan's
 TR), the **Save results** button and a status line. Errors appear in the status line; the viewer keeps running.
 
-## Data source
+## Opening a NIfTI file
 
-The **Data source** selector chooses what the analyses run on: **Shown scan** (the scan loaded in the
-viewer) or **NIfTI file**, with optional mask and labels files. The TR is read from the NIfTI header.
-Results become overlay layers only when the NIfTI grid matches the shown scan; otherwise they are
-saved only. With a NIfTI source, results are saved to
-`<Convert output folder>/<fmri.output_dir>/<stem>_<result>`. When the grids differ, enter seed or
-crosshair voxels as `i,j,k` indices.
+The fMRI tab's **NIfTI file...** button opens a 4D NIfTI in the Viewer tab through the viewer's external
+image mode (needs brkraw-viewer 0.5.0b3 or later with `viewer_api.open_external`). The TR is read from the
+NIfTI header. While the mode is active:
+
+- the loaded dataset is unloaded; only the Viewer and Extensions tabs (and Config) stay usable, while
+  Addons, Params and Convert are disabled;
+- results always become layers on the shown image;
+- saving (maps, tables, `motion.tsv`) is disabled for an external image; loading and saving `events.tsv`
+  still works;
+- ROI averages are computed by the tab from the ROI shape;
+- opening a dataset through the viewer leaves the mode.
+
+This is a temporary mode until the viewer opens NIfTI files natively (folder navigation in the sidebar is
+planned).
 
 Sub-tabs:
 
@@ -30,7 +38,7 @@ Sub-tabs:
 
 ## Save
 
-**Save results** writes everything shown, using the viewer's own output rules: the Convert tab's output
+**Save results** (disabled for an external NIfTI image) writes everything shown, using the viewer's own output rules: the Convert tab's output
 folder, the scan's rendered layout name, the viewer's sidecar switch and compression setting. The
 config key `fmri.output_dir` is joined to the output folder exactly as in the [CLI](cli.md#output-folder-rule).
 Files are `<layout name>[_desc-<label>]_<result>`: maps as NIfTI, plus `qc.json`, `motion.tsv` (when
