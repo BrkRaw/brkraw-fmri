@@ -87,7 +87,10 @@ class FakeAPI:
 
     def output_base(self, scan_id=None, reco_id=None, *, subdir=None):
         self.subdirs.append(subdir)
-        return self.out / "sub-01" / "func" / "sub-01_bold"
+        base = self.out / "sub-01" / "func" / "sub-01_bold"
+        if subdir:
+            base = self.out / subdir / "sub-01" / "func" / "sub-01_bold"
+        return base
 
     def output_options(self):
         return {"sidecar": True, "sidecar_format": "json", "compress": True}
@@ -416,7 +419,8 @@ def test_nifti_source_matching_grid_adds_layers(tmp_path):
     assert ts.mean() > 100.5  # the data of the file, not the zero scan
 
 
-def test_nifti_source_different_grid_saves_with_stem(tmp_path):
+def test_nifti_source_different_grid_saves_with_stem(tmp_path, monkeypatch):
+    monkeypatch.setattr(viewer.FmriController, "_subdir", lambda self: "fmri")
     ctl = viewer.FmriController(FakeApp(tmp_path))  # shown scan: SHAPE, AFFINE
     p = tmp_path / "in" / "sub-x_task-rest_bold.nii"
     p.parent.mkdir()
@@ -429,7 +433,7 @@ def test_nifti_source_different_grid_saves_with_stem(tmp_path):
     assert "NIfTI grid differs from the shown scan: results are saved, not shown" in ctl.status
     names = {q.name for q in ctl.save()}
     assert "sub-x_task-rest_bold_tsnr.nii.gz" in names
-    assert (tmp_path / "sub-01" / "func" / "sub-x_task-rest_bold_tsnr.nii.gz").exists()
+    assert (tmp_path / "fmri" / "sub-x_task-rest_bold_tsnr.nii.gz").exists()
     # off-grid averages use the voxel index entry
     ctl.generate_blocks(20.0, 20.0, 20.0, 5, "stim")
     ctl.voxel_index = (1, 2, 3)

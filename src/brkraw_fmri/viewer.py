@@ -647,6 +647,19 @@ class FmriController:
         except Exception:  # noqa: BLE001 - config is optional
             return None
 
+    def _nifti_folder(self) -> Path:
+        """Convert output folder joined with ``fmri.output_dir``; no layout sub-folders."""
+        import os
+        api = self.api
+        try:
+            plain = Path(str(api.output_base()))
+            probe = Path(str(api.output_base(subdir="_brkraw_fmri_probe_")))
+            root = Path(os.path.commonpath([str(plain), str(probe)]))
+        except Exception:  # noqa: BLE001 - no scan shown, or no common root
+            root = Path.cwd()
+        sub = self._subdir()
+        return root / sub if sub else root
+
     def save(self) -> List[Path]:
         """Write the shown results; an existing file needs the user's confirmation (``confirm``)."""
         if (not self.results and self.qc_result is None and not self.average
@@ -655,7 +668,7 @@ class FmriController:
         api = self.api
         base = api.output_base(subdir=self._subdir())
         if self.source == "nifti" and self.nifti_path is not None:
-            base = Path(base).parent / outputs._sanitize(outputs._strip_ext(self.nifti_path.name))
+            base = self._nifti_folder() / outputs._sanitize(outputs._strip_ext(self.nifti_path.name))
         opts = api.output_options()
         compress = bool(opts.get("compress", True))
         affine = self._affine if self._affine is not None else self.image()[1]
