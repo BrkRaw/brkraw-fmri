@@ -76,8 +76,8 @@ def _split_output(output: Optional[PathLike]) -> tuple:
         return path, None
     if _is_nifti_name(path):
         return path.parent, _strip_ext(path.name)
-    # a plain prefix path: folder part and base name
-    return path.parent, path.name
+    # not a .nii/.nii.gz name: a folder (created when writing)
+    return path, None
 
 
 def output_folder(output: Optional[PathLike] = None, *, root: Optional[PathLike] = None) -> Path:

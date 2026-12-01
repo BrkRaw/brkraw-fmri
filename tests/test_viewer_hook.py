@@ -265,7 +265,7 @@ def test_qc_save_tables(tmp_path):
     paths = ctl.save()
     names = {p.name for p in paths}
     assert "sub-01_bold_qc.json" in names and "sub-01_bold_tsnr.nii.gz" in names
-    assert "sub-01_bold_motionqc.tsv" in names
+    assert "sub-01_bold_motion.tsv" in names
 
 
 def test_3d_scan_refused(tmp_path):
@@ -340,3 +340,50 @@ def _walk(w):
     yield w
     for c in w.winfo_children():
         yield from _walk(c)
+
+
+def _shifted_data():
+    from brkraw_fmri.motion import rigid_matrix
+
+    vox = (2.0, 2.0, 3.0)  # matches AFFINE
+    shape = (24, 24, 12)
+    ax = [(np.arange(n) - (n - 1) / 2) * v for n, v in zip(shape, vox)]
+    X = np.stack(np.meshgrid(*ax, indexing="ij")).reshape(3, -1)
+
+    def vol(params):
+        M = rigid_matrix(params)
+        x, y, z = M[:3, :3] @ X + M[:3, 3:4]
+        f = np.exp(-((x - 2) ** 2 / 40 + (y + 1) ** 2 / 30 + (z - 1) ** 2 / 30))
+        f += 0.7 * np.exp(-((x + 8) ** 2 / 30 + (y - 6) ** 2 / 30 + (z + 4) ** 2 / 20))
+        return (100 * f).reshape(shape)
+
+    frames = [vol([0, 0, 0, 0, 0, 0] if t % 2 == 0 else [-1.5, 0, 0, 0, 0, 0]) for t in range(6)]
+    return np.stack(frames, axis=3)
+
+
+def test_qc_with_motion_correction_and_save(tmp_path):
+    ctl = viewer.FmriController(FakeApp(tmp_path, _shifted_data()))
+    ctl.run_qc({"motion_correct": True})
+    ctl.wait()
+    r = ctl.qc_result
+    assert r is not None and r["motion_estimated"] and r["motion"].shape == (6, 6)
+    assert r["fd"] is not None
+    assert abs(np.ptp(r["motion"][:, 0]) - 1.5) < 0.5
+    assert ctl.estimated_motion is not None
+    assert ctl.compute_threads and all(t != threading.get_ident() for t in ctl.compute_threads)
+    names = {p.name for p in ctl.save()}
+    assert "sub-01_bold_motion.tsv" in names and "sub-01_bold_motionqc.tsv" not in names
+    text = (tmp_path / "sub-01" / "func" / "sub-01_bold_motion.tsv").read_text()
+    assert text.splitlines()[0].split("\t")[:7] == ["volume", "tx", "ty", "tz", "rx", "ry", "rz"]
+
+
+def test_rest_with_motion_correction_saves_motion(tmp_path):
+    ctl = viewer.FmriController(FakeApp(tmp_path, _shifted_data()))
+    ctl.tr = TR
+    ctl.run_rest({"discard": 0, "detrend": 0, "nuisance": 6, "metrics": ["alff"], "motion_correct": True,
+                  "low": 0.01, "high": 0.2})
+    ctl.wait()
+    assert not ctl.status.startswith("error"), ctl.status
+    assert ctl.estimated_motion.shape == (6, 6)
+    assert ctl.pipeline_record[0]["name"] == "motion_correct"
+    assert "sub-01_bold_motion.tsv" in {p.name for p in ctl.save()}
