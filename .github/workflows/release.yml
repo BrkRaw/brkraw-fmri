@@ -2,6 +2,8 @@ name: Create Release
 
 # workflow_dispatch only while the repository is private. There is deliberately
 # no tag-push trigger: a tag pushed by mistake must not release.
+# One dispatch is enough: if the tag does not exist yet, this workflow creates it
+# at origin/main HEAD (after the version check) and pushes only that tag.
 # Releases only from main: scripts/check_release_ref.py refuses tags not on origin/main.
 on:
   workflow_dispatch:
@@ -19,6 +21,32 @@ jobs:
   release:
     runs-on: ubuntu-22.04
     steps:
+      - name: Validate tag format
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if ! echo "$TAG" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?$'; then
+            echo "Invalid tag '$TAG': expected X.Y.Z or X.Y.ZaN/bN/rcN, no leading v" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Create tag on main if missing
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          git fetch --tags origin
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "Tag $TAG already exists; using it as is"
+          else
+            python3 scripts/verify_release_version.py --tag "$TAG"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag "$TAG" origin/main
+            git push origin "refs/tags/$TAG"
+          fi
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag }}
