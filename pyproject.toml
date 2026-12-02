@@ -1,6 +1,6 @@
 [project]
 name = "brkraw-fmri"
-version = "0.1.0b4"
+version = "0.1.0b5"
 description = "Functional MRI add-on for brkraw: BIDS sidecar specs, paradigm events and analyses"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -29,7 +29,7 @@ fmri = "brkraw_fmri.cli:register"
 fmri = "brkraw_fmri.viewer:hook"
 
 [project.optional-dependencies]
-viewer = ["brkraw-viewer>=0.5.0b6"]
+viewer = ["brkraw-viewer>=0.5.0b7"]
 report = ["matplotlib>=3.5"]
 
 [dependency-groups]
@@ -59,4 +59,4 @@ override-dependencies = ["brkraw @ git+https://github.com/BrkRaw/brkraw@import/0
 
 [tool.uv.sources]
 brkraw = { git = "https://github.com/BrkRaw/brkraw", branch = "import/0.6.1rc2" }
-brkraw-viewer = { git = "https://github.com/BrkRaw/brkraw-viewer", branch = "import/0.5.0b1" }
+brkraw-viewer = { git = "https://github.com/BrkRaw/brkraw-viewer", branch = "release/0.5.0b7" }
