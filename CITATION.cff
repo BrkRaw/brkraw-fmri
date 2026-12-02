@@ -21,4 +21,5 @@ keywords:
   - BIDS
   - neuroimaging
 
-version: "0.0.1"
+version: "0.1.0b1"
+date-released: 2026-12-01
