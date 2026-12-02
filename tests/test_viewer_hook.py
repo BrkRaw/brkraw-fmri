@@ -537,3 +537,70 @@ def test_nifti_refuses_3d_and_mask_grid(tmp_path):
     ctl.load_labels(lp)
     ts, title = ctl.timeseries("label", label=3)
     assert title == "label 3" and ts.shape == (SHAPE[3],)
+
+
+class SeriesAPI(FakeAPI):
+    """A viewer whose layers hold one 3D frame but which offers the full series and the TR."""
+
+    def __init__(self, series, out, tr=None):
+        super().__init__(series[..., 0], out)
+        self.series = series
+        self.repetition_time = tr
+        self.series_calls = 0
+        self.scan_id = 3
+        self.reco_id = 1
+
+    def get_series(self, *, timeout=None):
+        self.series_calls += 1
+        return self.series.copy(), AFFINE
+
+
+def _series_ctl(tmp_path, tr=None):
+    app = FakeApp(tmp_path)
+    app.viewer_api = SeriesAPI(make_data(), tmp_path, tr=tr)
+    c = viewer.FmriController(app)
+    c.tr = TR
+    c.generate_blocks(20.0, 20.0, 20.0, 5, "stim")
+    return c, app.viewer_api
+
+
+def test_glm_uses_full_series_and_caches_it(tmp_path):
+    c, api = _series_ctl(tmp_path)
+    c.attach()
+    data, _ = c.image()
+    assert data.shape == SHAPE
+    c.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})
+    c.wait()
+    assert c.results
+    c.image()
+    assert api.series_calls == 1
+    api.scan_id = 4
+    api.events.emit("scan_changed", scan_id=4, reco_id=1)
+    c.image()
+    assert api.series_calls == 2
+
+
+def test_repetition_time_fills_tr(tmp_path):
+    c, api = _series_ctl(tmp_path, tr=1.5)
+    seen = []
+    c.on_change = seen.append
+    c.attach()
+    assert c.tr == 1.5 and "tr" in seen
+    api.repetition_time = 0.5
+    api.events.emit("scan_changed", scan_id=5, reco_id=1)
+    assert c.tr == 0.5
+
+
+def test_older_viewer_with_one_frame_is_refused(tmp_path):
+    c = viewer.FmriController(FakeApp(tmp_path, data=make_data()[..., 0]))
+    with pytest.raises(ValueError, match="update brkraw-viewer to 0.5.0b4"):
+        c.image()
+
+
+def test_onset_outside_run_is_refused(ctl):
+    ctl.add_event(500.0, 1.0, "late")
+    with pytest.raises(ValueError, match=r"onset 500 s is outside the run \(120 volumes x 2 s = 240 s\)"):
+        ctl.run_glm({})
+    ctl.events = [{"onset": -1.0, "duration": 1.0, "trial_type": "x"}]
+    with pytest.raises(ValueError, match="outside the run"):
+        ctl.run_glm({})
