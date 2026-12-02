@@ -1,3 +1,24 @@
+# Release v0.1.0b2
+
+Second beta of brkraw-fmri. Published to TestPyPI.
+
+## Requirements
+
+- brkraw >= 0.6.1rc2, < 0.7
+- Optional viewer tab: `pip install "brkraw-fmri[viewer]"` (needs brkraw-viewer >= 0.5.0b4)
+
+## Changes since 0.1.0b1
+
+- The fMRI tab works on the raw scan shown in brkraw-viewer: it reads the whole 4D series (needs
+  brkraw-viewer 0.5.0b4), not only NIfTI. Events outside the run are refused with a clear message.
+- Clusters: connected clusters of a statistical map become a label layer, one label per cluster, with
+  per-cluster time courses.
+- Window average: mean (and SEM) from onset - x s to onset + duration + alpha, per cluster label,
+  segmentation label, ROI or the crosshair, plotted in the viewer's label plot window.
+- Volume TR is entered by the user (no auto-fill, because header TR values can be per excitation); a
+  "Use" button copies the header value.
+- Packaging: brkraw upper bound < 0.7.
+
 # Release v0.1.0b1
 
 First beta of brkraw-fmri, the functional MRI add-on for brkraw. Published to TestPyPI.

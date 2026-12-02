@@ -1,8 +1,15 @@
 # Viewer tab
 
-With brkraw-viewer >= 0.5.0b3 installed (`pip install "brkraw-fmri[viewer]"`) the viewer shows an
-**fMRI** tab for the loaded scan. The top row has the TR (s) field (default 1.0; set it to the scan's
-TR), the **Save results** button and a status line. Errors appear in the status line; the viewer keeps running.
+With brkraw-viewer >= 0.5.0b4 installed (`pip install "brkraw-fmri[viewer]"`) the viewer shows an
+**fMRI** tab for the loaded scan. The tab reads the whole 4D series of the raw scan shown in the viewer
+(not only NIfTI); events outside the run are refused with a clear message. The top row has the TR (s)
+field, a **Use** button, the **Save results** button and a status line. Errors appear in the status line;
+the viewer keeps running.
+
+## Volume TR
+
+The volume TR is entered by the user and is not filled in automatically, because header TR values can be
+per excitation. **Use** copies the header value into the field; check it before you run an analysis.
 
 ## Opening a NIfTI file
 
@@ -30,6 +37,10 @@ Sub-tabs:
   **Run GLM** shows the resulting maps as overlay layers.
 - **Averages**: source (crosshair, roi, label), mode (epoch or block), pre/post, block and recovery
   seconds. **Compute** plots mean and SEM per condition; the source can follow the crosshair.
+- **Clusters**: connected clusters of a statistical map become a label layer, one label per cluster, with
+  a time course per cluster.
+- **Window average**: mean (and SEM) from onset - x s to onset + duration + alpha, for each cluster label,
+  segmentation label, ROI or the crosshair. The result is plotted in the viewer's label plot window.
 - **Resting state**: discard, detrend order, nuisance model (0/6/12/24), global signal, band-pass,
   smoothing, mask, and the metrics ALFF, fALFF, ReHo (7/19/27 neighbours), FC strength and seed FC
   (seed from crosshair, roi or label). **Load motion** supplies motion parameters; the **Motion correction** checkbox realigns the series
