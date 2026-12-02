@@ -13,6 +13,7 @@ Rules kept here:
 """
 from __future__ import annotations
 
+import inspect
 import logging
 import queue
 import re
@@ -28,14 +29,18 @@ logger = logging.getLogger("brkraw_fmri.viewer")
 
 __all__ = [
     "FmriController", "FmriViewerHook", "hook", "compute_glm", "compute_rest", "compute_qc",
-    "compute_averages", "load_motion", "voxel_size_from_affine", "estimate_motion",
+    "compute_averages", "load_motion", "voxel_size_from_affine", "estimate_motion", "event_markers",
 ]
 
 Row = Dict[str, Any]
 TR_MSG = "enter the volume TR (s) first"
 EVENTS_MSG = "Add events in Paradigm (task analysis only)"
 REST_MSG = "Preprocess first (or choose Preprocessed data)"
-DATA_KINDS = ("Raw", "Preprocessed", "Averaged")
+DATA_KINDS = ("Raw", "Motion corrected", "Preprocessed", "Averaged")
+MARKER_MODES = ("bands", "lines", "off")
+SEM_NAME = "Averaged SEM"
+MC_NAME = "Motion corrected"
+REPORT_MSG = "QC reports need matplotlib: pip install 'brkraw-fmri[report]'"
 Result = Tuple[str, Optional[str], np.ndarray]  # (result name, label, 3D volume)
 
 
@@ -426,6 +431,42 @@ def params_hash(params: Any, n: int = 12) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:n]
 
 
+def event_markers(events: Sequence[Row], mode: str = "bands", shift: float = 0.0,
+                  with_line: bool = False) -> List[Dict[str, Any]]:
+    """Marker dicts for ``plots.show(markers=...)``: a band per event from onset to onset + duration
+    (``bands``), a dashed line at each onset (``lines``), nothing (``off``). ``shift`` (s) moves onsets
+    earlier (discarded volumes); ``with_line`` adds the onset line next to a band (averaged plots)."""
+    if mode not in MARKER_MODES:
+        raise ValueError("markers: got %r, expected one of %s" % (mode, ", ".join(MARKER_MODES)))
+    out: List[Dict[str, Any]] = []
+    if mode == "off":
+        return out
+    for r in events:
+        start = float(r["onset"]) - float(shift)
+        dur = float(r.get("duration") or 0.0)
+        label = str(r.get("trial_type", "n/a"))
+        if max(start, start + dur) < 0:
+            continue  # inside the discarded volumes
+        if mode == "bands" and dur > 0:
+            out.append({"start": start, "end": start + dur, "label": label})
+            if with_line:
+                out.append({"start": start, "end": None, "label": label})
+        else:
+            out.append({"start": start, "end": None, "label": label})
+    return out
+
+
+def _accepted_kwargs(fn: Callable[..., Any]) -> Optional[set]:
+    """Keyword names ``fn`` takes; None when it takes any (**kwargs)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return set()
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return None
+    return set(params)
+
+
 class FmriController:
     """Everything the tab does, independent of Tk (``app`` supplies ``viewer_api``)."""
 
@@ -457,6 +498,12 @@ class FmriController:
         self.discarded = 0
         self.preproc_motion: Optional[np.ndarray] = None
         self._pp_key: Optional[str] = None  # cache key of the Preprocessed data in memory
+        self.motion_corrected: Optional[np.ndarray] = None  # Preprocess: the series right after motion correction
+        self._mc_key: Optional[str] = None
+        self.sem_shown = False  # Data shows the SEM image of the Averaged data
+        self.marker_mode = "bands"  # paradigm markers on plots sent to the viewer: bands | lines | off
+        self.cluster_extent: Optional[Dict[str, Any]] = None  # last auto min size (k, fwhm_vox, n_sim ...)
+        self.extent_text = ""
         # long actions
         self.running: Optional[str] = None
         self.progress: Tuple[str, float] = ("", 0.0)
@@ -681,6 +728,10 @@ class FmriController:
         self.discarded = 0
         self.preproc_motion = None
         self._pp_key = None
+        self.motion_corrected = None
+        self._mc_key = None
+        self.sem_shown = False
+        self.cluster_extent, self.extent_text = None, ""
         self.data_kind = "Raw"
         self.remove_tab_layers()
         # results belong to one image: no cache across scans (saved files stay on disk)
@@ -762,7 +813,7 @@ class FmriController:
 
     @staticmethod
     def _proc_key(kind: str, record: Any) -> str:
-        return ("pp-" if kind == "preprocessed" else "avg-") + params_hash(record, 8)
+        return {"preprocessed": "pp-", "mc": "mc-"}.get(kind, "avg-") + params_hash(record, 8)
 
     def cache_files(self, kind: str, folder: Optional[Path] = None) -> List[Path]:
         """Cached .npy files of ``kind`` ("preprocessed" / "averaged") of the shown scan, newest first."""
@@ -770,7 +821,7 @@ class FmriController:
         did = self._data_id()
         if folder is None or did is None or not folder.is_dir():
             return []
-        tag = "pp-" if kind == "preprocessed" else "avg-"
+        tag = {"preprocessed": "pp-", "mc": "mc-"}.get(kind, "avg-")
         files = []
         for js in folder.glob("%s_*.json" % did):
             npy = js.with_suffix(".npy")
@@ -834,10 +885,21 @@ class FmriController:
                 st["params"] = np.asarray(st["params"], dtype=float)
         return data, record
 
+    @staticmethod
+    def _sem_path(npy: Path) -> Path:
+        did, rest = npy.name.split("_", 1)  # "<id>_sem-<key>.npy": never matches the <id>_avg-* glob
+        return npy.with_name("%s_sem-%s" % (did, rest))
+
     def _read_cached_averaged(self, nii: Path) -> Dict[str, Any]:
         data, meta = self._cache_read(nii)
         res = dict(meta.get("result", {}))
         res["data"] = data
+        sem = self._sem_path(nii)
+        if sem.is_file():
+            try:
+                res["sem"] = np.load(str(sem), mmap_mode="r")
+            except Exception as exc:  # noqa: BLE001 - the average still works without its SEM
+                logging.getLogger(__name__).warning("fmri cache read (sem): %s", exc)
         if "time" in res:
             res["time"] = np.asarray(res["time"], dtype=float)
         return res
@@ -848,6 +910,10 @@ class FmriController:
             files = self.cache_files("preprocessed")
             if files:
                 out["Preprocessed (cached)"] = files[0]
+        if self.motion_corrected is None:
+            files = self.cache_files("mc")
+            if files:
+                out["Motion corrected (cached)"] = files[0]
         if self.averaged is None:
             files = self.cache_files("averaged")
             if files:
@@ -858,7 +924,16 @@ class FmriController:
         path = self._cached_labels().get(label)
         if path is None:
             raise ValueError("data: %s does not exist, expected one of %s" % (label, ", ".join(self.available_data())))
-        if label.startswith("Preprocessed"):
+        if label.startswith("Motion corrected"):
+            data, meta = self._cache_read(path)
+            self.motion_corrected = np.asarray(data)
+            self._mc_key = path.stem.split("_", 1)[1]
+            self.averaged = None
+            self.block_events = []
+            self.sem_shown = False
+            self.data_kind = MC_NAME
+            self.show_derived(self.motion_corrected, MC_NAME)
+        elif label.startswith("Preprocessed"):
             data, record = self._read_cached_preprocessed(path)
             self.preprocessed = data
             self._pp_key = path.stem.split("_", 1)[1]
@@ -874,15 +949,20 @@ class FmriController:
             self.averaged = self._read_cached_averaged(path)
             self.block_events = []
             self.data_kind = "Averaged"
+            self.sem_shown = False
             self.show_derived(self.averaged["data"], "Averaged")
-        self.set_status("%s: read from the cache" % label.split(" ")[0])
+        self.set_status("%s: read from the cache" % label.split(" (")[0])
 
     def available_data(self) -> List[str]:
         out = ["Raw"]
+        if self.motion_corrected is not None:
+            out.append(MC_NAME)
         if self.preprocessed is not None:
             out.append("Preprocessed")
         if self.averaged is not None:
             out.append("Averaged")
+            if self.averaged.get("sem") is not None:
+                out.append(SEM_NAME)
         out.extend(self._cached_labels())
         return out
 
@@ -895,11 +975,16 @@ class FmriController:
             self._use_cached(kind)
             self.on_change("data")
             return
-        self.data_kind = kind
+        self.sem_shown = kind == SEM_NAME
+        self.data_kind = "Averaged" if kind == SEM_NAME else kind
         if kind == "Raw":
             self.close_derived()
+        elif kind == MC_NAME:
+            self.show_derived(self.motion_corrected, MC_NAME)
         elif kind == "Preprocessed":
             self.show_derived(self.preprocessed, "Preprocessed")
+        elif kind == SEM_NAME:
+            self.show_derived(self.averaged["sem"], SEM_NAME)
         else:
             self.show_derived(self.averaged["data"], "Averaged")
         self.on_change("data")
@@ -909,6 +994,8 @@ class FmriController:
         raw, affine = self.raw_image()
         if self.data_kind == "Preprocessed" and self.preprocessed is not None:
             return self.preprocessed, affine
+        if self.data_kind == MC_NAME and self.motion_corrected is not None:
+            return self.motion_corrected, affine
         if self.data_kind == "Averaged" and self.averaged is not None:
             return self.averaged["data"], affine
         return raw, affine
@@ -1250,7 +1337,7 @@ class FmriController:
 
     def shift_seconds(self, tr: Optional[float] = None) -> float:
         """Seconds the onsets move earlier when Preprocess discarded volumes (Preprocessed data)."""
-        if self.data_kind != "Preprocessed" or not self.discarded:
+        if self.data_kind not in ("Preprocessed", MC_NAME) or not self.discarded:
             return 0.0
         tr = self.tr if tr is None else tr
         return float(self.discarded) * float(tr or 0.0)
@@ -1270,6 +1357,8 @@ class FmriController:
         n_vol = None
         if self.data_kind == "Preprocessed" and self.preprocessed is not None:
             n_vol = int(np.shape(self.preprocessed)[3])
+        elif self.data_kind == MC_NAME and self.motion_corrected is not None:
+            n_vol = int(np.shape(self.motion_corrected)[3])
         elif self.data_kind == "Averaged" and self.averaged is not None:
             n_vol = int(np.shape(self.averaged["data"])[3])
         elif self._series is not None:
@@ -1340,16 +1429,32 @@ class FmriController:
         folder = self.scan_cache_folder()
         did = self._data_id()
         key = self._proc_key("preprocessed", {"steps": steps, "tr": tr, "mask": self._mask_key()})
+        # the series right after motion correction (steps up to and including it) is kept as its own data
+        n_mc = names.index("motion") + 1 if "motion" in names else 0
+        mc_key = (self._proc_key("mc", {"steps": steps[:n_mc], "tr": tr, "mask": self._mask_key()})
+                  if n_mc else None)
         note0 = self._cache_note(folder)
 
-        def job(progress: Callable[[str, float], None], cancel: threading.Event) -> Tuple[Any, List[dict], str, str]:
+        def read_mc() -> Optional[np.ndarray]:
+            if folder is None or mc_key is None:
+                return None
+            nii = self._cache_paths(folder, did, mc_key)[0]
+            if nii.is_file() and nii.with_suffix(".json").is_file():
+                try:
+                    return np.asarray(self._cache_read(nii)[0])
+                except Exception as exc:  # noqa: BLE001 - recompute later
+                    logging.getLogger(__name__).warning("fmri cache read (mc): %s", exc)
+            return None
+
+        def job(progress: Callable[[str, float], None], cancel: threading.Event
+                ) -> Tuple[Any, List[dict], str, str, Optional[np.ndarray]]:
             if folder is not None:
                 nii = self._cache_paths(folder, did, key)[0]
                 if nii.is_file() and nii.with_suffix(".json").is_file():
                     try:
                         progress("reading cache", 0.5)
                         cdata, crec = self._read_cached_preprocessed(nii)
-                        return cdata, crec, "from the cache", key
+                        return cdata, crec, "from the cache", key, read_mc()
                     except Exception as exc:  # noqa: BLE001 - recompute
                         logging.getLogger(__name__).warning("fmri cache read: %s", exc)
 
@@ -1363,9 +1468,30 @@ class FmriController:
                 else:
                     progress("%s (%d/%d)" % (label_of.get(label, label), min(i + 1, n_steps), n_steps), frac)
 
-            out, record = preprocess.run_pipeline(data, tr, steps, voxel_size=vox,
-                                                  mask=preprocess.intensity_mask(data), motion=motion,
-                                                  progress=shown, cancel=cancel)
+            mask_arr = preprocess.intensity_mask(data)
+            mc: Optional[np.ndarray] = None
+            if n_mc:
+                def first(label: str, frac: float) -> None:
+                    if label != "done":
+                        shown(label, frac * n_mc / n_steps)
+
+                def second(label: str, frac: float) -> None:
+                    shown(label, (n_mc + frac * (n_steps - n_mc)) / n_steps)
+
+                cur, rec1 = preprocess.run_pipeline(data, tr, steps[:n_mc], voxel_size=vox, mask=mask_arr,
+                                                    motion=motion, progress=first, cancel=cancel)
+                mc = np.asarray(cur)
+                par = next((np.asarray(st["params"], dtype=float) for st in rec1 if st["name"] == "motion"), None)
+                if n_mc < n_steps:
+                    out, rec2 = preprocess.run_pipeline(cur, tr, steps[n_mc:], voxel_size=vox, mask=mask_arr,
+                                                        motion=par, progress=second, cancel=cancel)
+                else:
+                    out, rec2 = cur, []
+                    shown("done", 1.0)
+                record = list(rec1) + list(rec2)
+            else:
+                out, record = preprocess.run_pipeline(data, tr, steps, voxel_size=vox, mask=mask_arr,
+                                                      motion=motion, progress=shown, cancel=cancel)
             note = note0
             if folder is not None:
                 try:
@@ -1374,15 +1500,21 @@ class FmriController:
                                       {"record": record, "discarded": sum(int(st["n"]) for st in record
                                                                            if st["name"] == "discard"),
                                        "n_volumes": int(np.shape(out)[3])})
+                    if mc is not None and mc_key is not None:
+                        self._cache_write(folder, did, mc_key, mc, affine, tr,
+                                          {"record": record[:n_mc], "n_volumes": int(np.shape(mc)[3])})
                     note = "cached"
                 except Exception as exc:  # noqa: BLE001 - nothing breaks without the cache
                     note = "cache not written: %s" % exc
-            return out, record, note, key
+            return out, record, note, key, mc
 
-        def done(res: Tuple[Any, List[dict], str, str]) -> None:
-            out, record, note, ckey = res
+        def done(res: Tuple[Any, List[dict], str, str, Optional[np.ndarray]]) -> None:
+            out, record, note, ckey, mc = res
             self.preprocessed = np.asarray(out)
             self._pp_key = ckey
+            self.motion_corrected = mc
+            self._mc_key = mc_key if mc is not None else None
+            self.sem_shown = False
             self.pipeline_record = record
             self.discarded = sum(int(st["n"]) for st in record if st["name"] == "discard")
             self.averaged = None
@@ -1394,7 +1526,8 @@ class FmriController:
                 self.on_change("motion")
             self.data_kind = "Preprocessed"
             self.show_derived(self.preprocessed, "Preprocessed")
-            self._done_status("Preprocessed: %s%s" % (", ".join(n for n in names), " (%s)" % note if note else ""))
+            self._done_status("Preprocessed: %s%s" % (", ".join(n for n in names), " (%s)" % note if note else "")
+                              + ("; Motion corrected kept as its own data" if mc is not None else ""))
             self.on_change("data")
 
         return self.job("Preprocess", job, done)
@@ -1416,6 +1549,10 @@ class FmriController:
         data, shift = self._average_source()
         from_pp = self.preprocessed is not None and self.data_kind != "Raw"
         pp_key = self._pp_key if from_pp else None
+        source_name = "Preprocessed" if from_pp else "Raw"
+        if self.data_kind == MC_NAME and self.motion_corrected is not None:  # average the motion-corrected series
+            data, shift = self.motion_corrected, float(self.discarded) * float(self.tr or 0.0)
+            from_pp, pp_key, source_name = True, self._mc_key, MC_NAME
         cond = opts.get("condition")
         rows = [r for r in self.events if not cond or cond == "all" or str(r["trial_type"]) == cond]
         if not rows:
@@ -1428,7 +1565,7 @@ class FmriController:
         um = self.user_mask(np.shape(data))
         folder = self.scan_cache_folder()
         did = self._data_id()
-        key = self._proc_key("averaged", {"source": pp_key if from_pp else "raw", "cond": cond or "all",
+        key = self._proc_key("averaged", {"source": (pp_key if source_name != MC_NAME else "mc:%s" % pp_key) if from_pp else "raw", "cond": cond or "all",
                            "pre": pre, "post": post, "percent": percent, "tr": tr, "shift": shift,
                            "events": [[float(r["onset"]), float(r["duration"]), str(r["trial_type"])]
                                       for r in rows], "mask": self._mask_key()})
@@ -1451,15 +1588,23 @@ class FmriController:
             if um is not None:  # a chosen mask: voxels outside are NaN in the averaged image
                 avg = np.asarray(res["data"], dtype=float).copy()
                 avg[~um] = np.nan
-                res = dict(res, data=avg)
-            res = dict(res, pre=pre, post=post, condition=cond or "all", duration=duration, percent=percent)
+                sem_arr = res.get("sem")
+                if sem_arr is not None:
+                    sem_arr = np.asarray(sem_arr, dtype=float).copy()
+                    sem_arr[~um] = np.nan
+                res = dict(res, data=avg, sem=sem_arr)
+            res = dict(res, pre=pre, post=post, condition=cond or "all", duration=duration, percent=percent,
+                       source=source_name, onsets=[float(o) for o in onsets])
             note = note0
             if folder is not None:
                 try:
                     progress("writing cache", 0.95)
                     self._cache_write(folder, did, key, np.asarray(res["data"]), affine, tr,
-                                      {"result": {k: v for k, v in res.items() if k != "data"},
+                                      {"result": {k: v for k, v in res.items() if k not in ("data", "sem")},
                                        "n_events": res["n_events"]})
+                    if res.get("sem") is not None:
+                        sem_path = self._sem_path(self._cache_paths(folder, did, key)[0])
+                        np.save(str(sem_path), np.asarray(res["sem"], dtype=np.float32))
                     note = "cached"
                 except Exception as exc:  # noqa: BLE001 - nothing breaks without the cache
                     note = "cache not written: %s" % exc
@@ -1471,6 +1616,7 @@ class FmriController:
             self.averaged = res
             self.block_events = []
             self.data_kind = "Averaged"
+            self.sem_shown = False
             self.show_derived(res["data"], "Averaged")
             self._done_status("%d events averaged, %d skipped%s" % (res["n_events"], res["n_skipped"],
                                                                     " (%s)" % note if note else ""))
@@ -1628,6 +1774,93 @@ class FmriController:
             return np.asarray(data[sel].mean(axis=0), dtype=float), "cluster %d" % idx
         return self.timeseries(source, None, label)
 
+    def _plot_show(self, title: str, x: Sequence[float], entries: Sequence[dict],
+                   markers: Optional[Sequence[dict]] = None, **kw: Any) -> bool:
+        """plots.show with only the keywords the viewer's ``show`` takes (an older viewer has no markers)."""
+        show = getattr(getattr(self.api, "plots", None), "show", None)
+        if not callable(show):
+            return False
+        args = dict(kw)
+        if markers:
+            args["markers"] = list(markers)
+        accepted = _accepted_kwargs(show)
+        if accepted is not None:
+            args = {k: v for k, v in args.items() if k in accepted}
+        show(title, x, entries, **args)
+        return True
+
+    def set_marker_mode(self, mode: str) -> None:
+        if mode not in MARKER_MODES:
+            raise ValueError("markers: got %r, expected one of %s" % (mode, ", ".join(MARKER_MODES)))
+        self.marker_mode = mode
+
+    def averaged_region(self, source: str, label: Any = None) -> Optional[Dict[str, Any]]:
+        """Mean and SEM across EVENTS of the Averaged data at the crosshair, a cluster, a ROI or a label.
+
+        The crosshair uses the voxel SEM image; a region is averaged from the series the average was made
+        from (Preprocessed, Motion corrected or Raw) with epochs.region_epoch_average. None when the
+        series or the region is not available (older cache, external ROI)."""
+        a = self.averaged
+        if a is None:
+            return None
+        data = np.asarray(a["data"])
+        n_ev = int(a.get("n_events", 0))
+        if source == "crosshair":
+            x, y, z = self._ijk()
+            sem = a.get("sem")
+            return {"time": np.asarray(a["time"], dtype=float), "mean": np.asarray(data[x, y, z, :], dtype=float),
+                    "sem": None if sem is None else np.asarray(sem[x, y, z, :], dtype=float), "n_events": n_ev}
+        src = a.get("source", "Raw")
+        if src == "Preprocessed":
+            series = self.preprocessed
+        elif src == MC_NAME:
+            series = self.motion_corrected
+        else:
+            series = self.raw_image()[0]
+        onsets = a.get("onsets")
+        tr = float(a.get("tr") or self.tr or 0.0)
+        if series is None or onsets is None or tr <= 0:
+            return None
+        mask = self._region_mask(source, label, data.shape[:3])
+        if mask is None or not mask.any():
+            return None
+        res = epochs.region_epoch_average(series, mask, onsets, tr, pre=float(a["pre"]), post=float(a["post"]),
+                                          percent=bool(a.get("percent", False))).get(1)
+        if res is None:
+            return None
+        return {"time": np.asarray(res["time"], dtype=float), "mean": np.asarray(res["mean"], dtype=float),
+                "sem": np.asarray(res["sem"], dtype=float), "n_events": int(res["n_events"])}
+
+    def _region_mask(self, source: str, label: Any, shape: Sequence[int]) -> Optional[np.ndarray]:
+        """Boolean region of a cluster, ROI or label on the image grid (None when it cannot be rasterised)."""
+        shape = tuple(int(n) for n in shape)
+        try:
+            if source == "cluster":
+                if self.cluster_labels is None:
+                    return None
+                return np.asarray(self.cluster_labels) == (int(label) if label is not None else 1)
+            if source == "roi":
+                rois = self.api.rois.list()
+                if not rois:
+                    return None
+                roi = next((r for r in rois if label is not None and str(r.get("id")) == str(label)), rois[0])
+                import types
+                return self._roi_mask(roi, types.SimpleNamespace(shape=shape))
+            if source == "label":
+                layer = self.labels_sel[1] if self.labels_sel is not None and self.labels_sel[0] == "layer" else None
+                if layer is not None and hasattr(self.layers, "get_overlay_array") \
+                        and layer in {i for i, _n in self.label_layers()}:
+                    vol = self.layer_array(("layer", layer, self._layer_name(layer)), "labels", shape)
+                else:
+                    vol = self.current_labels(shape)
+                if vol is None:
+                    return None
+                ids = [int(label)] if label is not None else sorted(int(v) for v in np.unique(vol) if v)
+                return np.isin(vol, ids) if ids else None
+        except Exception as exc:  # noqa: BLE001 - no SEM rather than no plot
+            logger.warning("fmri region mask: %s", exc)
+        return None
+
     def show_time_plot(self, source: str = "crosshair", label: Any = None,
                        per_condition: bool = False) -> bool:
         """Data and fitted model (and each condition's fit) in the viewer's plot window, x = time (s)."""
@@ -1638,8 +1871,23 @@ class FmriController:
         if ts.shape[0] != n:
             raise ValueError("series: got %d volumes, expected %d (the data of the GLM run)" % (ts.shape[0], n))
         x = [float(v) for v in np.arange(n) * float(self.glm_tr)]
+        sem = None
+        n_events = None
+        averaged = self.data_kind == "Averaged" and self.averaged is not None
+        if averaged:  # mean +- SEM across events (not across voxels)
+            try:
+                reg = self.averaged_region(source, label)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("fmri averaged SEM: %s", exc)
+                reg = None
+            if reg is not None:
+                n_events = int(reg["n_events"])
+                if reg["sem"] is not None and len(reg["sem"]) == n and np.all(np.isfinite(reg["sem"])):
+                    sem = [float(v) for v in reg["sem"]]
+                if n_events:
+                    title = "%s (n=%d events)" % (title, n_events)
         entries = [{"value": 0, "name": "data", "colour": _rgb(_COLOURS[0]),
-                    "mean": [float(v) for v in ts], "sem": None},
+                    "mean": [float(v) for v in ts], "sem": sem},
                    {"value": 1, "name": "fitted model", "colour": _rgb(_COLOURS[1]),
                     "mean": [float(v) for v in glm.fitted(self.glm_result, ts=ts)], "sem": None}]
         if per_condition:
@@ -1653,7 +1901,8 @@ class FmriController:
         if not callable(show):
             self.set_status("viewer has no plots.show (needs brkraw-viewer 0.5.0b4+)")
             return False
-        show("GLM fit: %s" % title, x, entries)
+        markers = event_markers(self.glm_events_used, self.marker_mode, 0.0, with_line=averaged)
+        self._plot_show("GLM fit: %s" % title, x, entries, markers=markers)
         self.set_status("GLM time plot shown in the viewer")
         return True
 
@@ -1777,13 +2026,28 @@ class FmriController:
         vox = voxel_size_from_affine(affine)
         thr = float(opts.get("threshold", 3.1))
         two = bool(opts.get("two_sided", True))
-        min_size = int(opts.get("min_size", 1))
+        raw_min = opts.get("min_size", 1)
+        auto = isinstance(raw_min, str) and raw_min.strip().lower() == "auto"
+        min_size = 1 if auto else int(float(raw_min))
         conn = int(opts.get("connectivity", 26))
+        alpha = float(opts.get("alpha", 0.05))
+        n_sim = int(opts.get("n_sim", 1000))
         mask = self.cluster_mask(np.shape(vol))
         absval = "|%s|" % kind if two else kind
+        fit, fit_mask = self.glm_result, self.glm_mask
+        if auto and (fit is None or fit_mask is None):
+            raise ValueError("clusters: auto min size needs a finished GLM run (its residuals give the smoothness)")
 
-        def done(res: Tuple[np.ndarray, List[dict]]) -> None:
-            labels, table = res
+        def done(res: Tuple[np.ndarray, List[dict], Optional[Dict[str, Any]]]) -> None:
+            labels, table, extent = res
+            self.cluster_extent = extent
+            self.extent_text = ""
+            if extent is not None:
+                f = extent["fwhm_vox"]
+                self.extent_text = ("auto: k >= %d voxels (FWE p<%g, FWHM %.1f x %.1f x %.1f vox, %d sims)"
+                                    % (extent["k"], extent["alpha"], f[0], f[1], f[2], extent["n_sim"]))
+                for row in table:
+                    row["p_fwe"] = float(clusters.cluster_p(int(row["size"]), extent["max_sizes"]))
             self.cluster_selected = None
             if not table:
                 self.remove_layer(self.cluster_layer)
@@ -1795,7 +2059,8 @@ class FmriController:
                     v = v[mask]
                 v = v[np.isfinite(v)]
                 top = "%.3g" % float(v.max()) if v.size else "n/a"
-                self._done_status("no clusters: max %s in the mask is %s (threshold %g)" % (absval, top, thr))
+                self._done_status("no clusters: max %s in the mask is %s (threshold %g)" % (absval, top, thr)
+                                  + ("; " + self.extent_text if self.extent_text else ""))
                 self.on_change("clusters")
                 return
             self.remove_layer(self.cluster_layer)
@@ -1816,11 +2081,28 @@ class FmriController:
                 row["peak_xyz"] = tuple(float(v) for v in xyz[:3])
             self.cluster_layer = lid
             self.cluster_table = table
-            self._done_status("%d clusters (%s > %g, >= %d voxels)" % (len(table), absval, thr, min_size))
+            self._done_status("%d clusters (%s > %g, >= %d voxels)"
+                              % (len(table), absval, thr, extent["k"] if extent is not None else min_size)
+                              + ("; " + self.extent_text if self.extent_text else ""))
             self.on_change("clusters")
 
-        return self.submit(lambda: clusters.find_clusters(
-            vol, thr, two_sided=two, min_size=min_size, connectivity=conn, mask=mask, voxel_size=vox), done)
+        if not auto:
+            return self.submit(lambda: clusters.find_clusters(
+                vol, thr, two_sided=two, min_size=min_size, connectivity=conn, mask=mask,
+                voxel_size=vox) + (None,), done)
+
+        def job(progress: Callable[[str, float], None], cancel: threading.Event) -> Any:
+            progress("smoothness", 0.0)
+            fwhm = glm.residual_fwhm(fit, fit_mask, np.shape(fit_mask))
+            fwhm = np.clip(np.nan_to_num(np.asarray(fwhm, dtype=float), nan=1.0, posinf=20.0), 0.01, 20.0)
+            sim_mask = mask if mask is not None else np.ones(np.shape(vol), dtype=bool)
+            ext = clusters.extent_threshold(sim_mask, thr, fwhm_vox=fwhm, two_sided=two, connectivity=conn,
+                                            alpha=alpha, n_sim=n_sim, progress=progress, cancel=cancel)
+            labels, table = clusters.find_clusters(
+                vol, thr, two_sided=two, min_size=int(ext["k"]), connectivity=conn, mask=mask, voxel_size=vox)
+            return labels, table, ext
+
+        return self.job("Clusters", job, done)
 
     def select_cluster(self, idx: int, goto: str = "peak") -> Tuple[int, int, int]:
         """Move the crosshair to the peak (or, ``goto="centroid"``, the voxel of the cluster nearest its
@@ -1982,8 +2264,10 @@ class FmriController:
             time = res["time"]
             entries.append({"value": int(value), "name": name, "colour": tuple(int(c) for c in rgb), "color": "#%02x%02x%02x" % tuple(rgb), "rgb": tuple(rgb),
                             "mean": res["mean"], "sem": res["sem"], "n": res["n"]})
+        durs = sorted(float(r.get("duration") or 0.0) for r in events)
         self.window = {"title": "%s window average" % (cond if cond and cond != "all" else "all events"),
-                       "time": time, "entries": entries}
+                       "time": time, "entries": entries, "duration": durs[len(durs) // 2],
+                       "condition": cond if cond and cond != "all" else "all"}
         self.on_change("window")
         return self.window
 
@@ -1999,7 +2283,10 @@ class FmriController:
         entries = [{"value": e["value"], "name": e["name"], "colour": tuple(e["colour"]),
                     "mean": [float(v) for v in e["mean"]], "sem": [float(v) for v in e["sem"]]}
                    for e in self.window["entries"]]
-        show(self.window["title"], [float(v) for v in self.window["time"]], entries)
+        win_ev = [{"onset": 0.0, "duration": float(self.window.get("duration", 0.0)),
+                   "trial_type": str(self.window.get("condition", "all"))}]
+        markers = event_markers(win_ev, self.marker_mode, 0.0, with_line=True)
+        self._plot_show(self.window["title"], [float(v) for v in self.window["time"]], entries, markers=markers)
         self.set_status("window average shown in the viewer")
         return True
 
@@ -2050,18 +2337,27 @@ class FmriController:
         return self.job("Resting state", job, done)
 
     def rest_view_names(self) -> List[str]:
-        return ["Data"] + [self.REST_VIEW[k][0] for k in self.REST_VIEW if k in self.rest_results]
+        extra = [SEM_NAME] if self.averaged is not None and self.averaged.get("sem") is not None else []
+        return ["Data"] + extra + [self.REST_VIEW[k][0] for k in self.REST_VIEW if k in self.rest_results]
 
     def rest_view(self, name: str) -> None:
         """Show a resting-state map in the Viewer tab (``Data`` goes back to the shown data)."""
         if name == "Data":
+            self.sem_shown = False
             if self.data_kind == "Preprocessed" and self.preprocessed is not None:
                 self.show_derived(self.preprocessed, "Preprocessed")
+            elif self.data_kind == MC_NAME and self.motion_corrected is not None:
+                self.show_derived(self.motion_corrected, MC_NAME)
             elif self.data_kind == "Averaged" and self.averaged is not None:
                 self.show_derived(self.averaged["data"], "Averaged")
             else:
                 self.close_derived()
             self.set_status("viewer shows the data")
+            return
+        if name == SEM_NAME and self.averaged is not None and self.averaged.get("sem") is not None:
+            self.sem_shown = True
+            self.show_derived(self.averaged["sem"], SEM_NAME)
+            self.set_status("viewer shows the SEM of the averaged data")
             return
         for key, (label, _r, _l) in self.REST_VIEW.items():
             if label == name and key in self.rest_results:
@@ -2074,7 +2370,7 @@ class FmriController:
         """Motion parameters for FD: a loaded file, else those Preprocess estimated for this data."""
         if self.motion is not None:
             return self.motion
-        if self.preproc_motion is not None and self.data_kind == "Preprocessed":
+        if self.preproc_motion is not None and self.data_kind in ("Preprocessed", MC_NAME):
             return self.preproc_motion
         return None
 
@@ -2112,6 +2408,118 @@ class FmriController:
             self.on_change("qc")
 
         return self.job("QC", job, done)
+
+    # ---- motion parameters view
+    def motion_params(self) -> Optional[np.ndarray]:
+        """(t, 6) parameters to show: a loaded file, else the latest estimate (Preprocess or QC)."""
+        for par in (self.motion, self.estimated_motion, self.preproc_motion):
+            if par is not None:
+                return np.asarray(par, dtype=float)
+        return None
+
+    def motion_series(self, radius_mm: float = 5.0) -> Optional[Dict[str, Any]]:
+        """translations (mm), rotations (deg) with labels, FD (mm) and x (s, or volumes without a TR)."""
+        par = self.motion_params()
+        if par is None:
+            return None
+        out = dict(motion_mod.plot_data(par))
+        out["fd"] = np.asarray(qc.framewise_displacement(par, float(radius_mm)), dtype=float)
+        n = int(par.shape[0])
+        tr = float(self.tr) if self.tr else None
+        out["x"] = np.arange(n) * (tr if tr else 1.0)
+        out["x_label"] = "time (s)" if tr else "volume"
+        return out
+
+    def _motion_shift(self, n: int) -> float:
+        """Seconds to move onsets earlier for parameters of ``n`` volumes: the discarded volumes when the
+        parameters cover the run after discarding (Preprocess), 0 for a file that covers the whole run."""
+        if not self.discarded or not self.tr:
+            return 0.0
+        try:
+            n_raw = int(np.shape(self.raw_image()[0])[3])
+        except Exception:  # noqa: BLE001
+            return 0.0
+        return float(self.discarded) * float(self.tr) if n == n_raw - int(self.discarded) else 0.0
+
+    def show_motion_plot(self, radius_mm: float = 5.0) -> bool:
+        """Send the 6 motion parameters and FD to the viewer's plot window (markers from the paradigm)."""
+        ms = self.motion_series(radius_mm)
+        if ms is None:
+            msg = "motion: got none, expected a Preprocess motion correction or a loaded motion file"
+            self.set_status(msg)
+            raise ValueError(msg)
+        show = getattr(getattr(self.api, "plots", None), "show", None)
+        if not callable(show):
+            self.set_status("viewer has no plots.show (needs brkraw-viewer 0.5.0b4+)")
+            return False
+        x = [float(v) for v in ms["x"]]
+        entries = []
+        for i, lab in enumerate(ms["translation_labels"]):
+            entries.append({"value": i, "name": lab, "colour": _rgb(_COLOURS[i % len(_COLOURS)]),
+                            "mean": [float(v) for v in ms["translations"][:, i]], "sem": None})
+        for i, lab in enumerate(ms["rotation_labels"]):
+            entries.append({"value": 3 + i, "name": lab, "colour": _rgb(_COLOURS[(3 + i) % len(_COLOURS)]),
+                            "mean": [float(v) for v in ms["rotations"][:, i]], "sem": None})
+        markers: List[Dict[str, Any]] = []
+        if self.tr and self.events:
+            markers = event_markers(self.events, self.marker_mode, self._motion_shift(len(x)))
+        self._plot_show("Motion parameters", x, entries, markers=markers, window="motion",
+                        x_label=ms["x_label"], y_label="mm / deg")
+        fd_entry = [{"value": 0, "name": "FD (mm)", "colour": _rgb(_COLOURS[0]),
+                     "mean": [float(v) for v in ms["fd"]], "sem": None}]
+        self._plot_show("Framewise displacement", x, fd_entry, markers=markers, window="fd",
+                        x_label=ms["x_label"], y_label="FD (mm)")
+        self.set_status("motion parameters and FD shown in the viewer")
+        return True
+
+    # ---- QC report
+    def save_qc_report(self, fmt: str = "pdf") -> Optional[threading.Thread]:
+        """Write ``<scan>_qc.pdf`` (or .png) with qc.report to the output folder of Save results."""
+        fmt = str(fmt).lower().lstrip(".")
+        if fmt not in ("pdf", "png"):
+            raise ValueError("format: got %r, expected pdf or png" % fmt)
+        if self.external:
+            msg = "saving is disabled for an external image"
+            self.set_status(msg)
+            raise ValueError(msg)
+        res = self.qc_result
+        if res is None:
+            msg = "QC report: run QC first"
+            self.set_status(msg)
+            raise ValueError(msg)
+        try:
+            qc._import_mpl()
+        except ImportError:
+            self.set_status(REPORT_MSG)
+            return None
+        tr = self.need_tr()
+        data, _affine = self.image()
+        um = self.user_mask(np.shape(data))
+        mask = um if um is not None else preprocess.intensity_mask(data)
+        base = self.api.output_base(subdir=self._subdir())
+        path = outputs.result_path(base, "qc", ext="." + fmt)
+        if path.exists() and not self.confirm("%s exists.\nOverwrite?" % path):
+            self.set_status("QC report not written (file exists)")
+            return None
+        tsnr_map = next((v for n, _lb, v in res["maps"] if n == "tsnr"), None)
+        steps = [st["name"] for st in self.pipeline_record] if self.data_kind != "Raw" else []
+        import datetime
+        info = {"scan": Path(base).name, "date": datetime.date.today().isoformat(),
+                "preprocessing": ", ".join(steps) if steps else "none (%s data)" % self.data_kind}
+        motion, fd, dvars = res.get("motion"), res.get("fd"), res.get("dvars")
+
+        def job(progress: Callable[[str, float], None], cancel: threading.Event) -> Path:
+            progress("QC report", 0.2)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            qc.report(data, mask, tr, motion=motion, fd=fd, dvars=dvars, tsnr=tsnr_map,
+                      title="QC report: %s" % info["scan"], info=info, out_path=str(path))
+            return path
+
+        def done(p: Path) -> None:
+            self._done_status("QC report saved: %s" % p)
+            self.on_change("report")
+
+        return self.job("QC report", job, done)
 
     # ---- save
     def _subdir(self) -> Optional[str]:
@@ -2332,8 +2740,13 @@ class FmriViewerHook:
         mask_help.pack(side="left", **PAD)
         for w_ in (mask_box, mask_help):
             w_.bind("<Enter>", lambda e: status_var.set(mask_tip))
+        marker_var = tk.StringVar(value="bands")
+        ttk.Label(top, text="Plot markers").grid(row=4, column=0, sticky="w", **PAD)
+        marker_box = ttk.Combobox(top, textvariable=marker_var, values=MARKER_MODES, width=8, state="readonly")
+        marker_box.grid(row=4, column=1, sticky="w", **PAD)
+        marker_box.bind("<<ComboboxSelected>>", lambda e: guarded(lambda: ctl.set_marker_mode(marker_var.get())))
         ttk.Label(top, text="Data").grid(row=2, column=0, sticky="w", **PAD)
-        data_box = ttk.Combobox(top, textvariable=data_var, values=("Raw",), width=14, state="readonly")
+        data_box = ttk.Combobox(top, textvariable=data_var, values=("Raw",), width=18, state="readonly")
         data_box.grid(row=2, column=1, columnspan=2, sticky="w", **PAD)
         data_box.bind("<<ComboboxSelected>>", lambda e: guarded(lambda: ctl.select_data(data_var.get())))
         save_btn = ttk.Button(top, text="Save results", command=lambda: guarded(ctl.save))
@@ -2464,10 +2877,10 @@ class FmriViewerHook:
             ttk.Entry(f, textvariable=var, width=width).grid(row=r, column=c + 1, sticky="w", **PAD)
 
         def action(parent_: Any, row: int, text: str, command: Callable[[], Any],
-                   gate: Optional[Callable[[], bool]] = None, hint: Any = None) -> None:
+                   gate: Optional[Callable[[], bool]] = None, hint: Any = None, span: int = 1) -> None:
             """ONE action row: [progress bar (stretches) | step text | primary button | Cancel], buttons right."""
             f = ttk.Frame(parent_)
-            f.grid(row=row, column=0, sticky="ew", padx=4, pady=(4, 2))
+            f.grid(row=row, column=0, columnspan=span, sticky="ew", padx=4, pady=(4, 2))
             f.columnconfigure(0, weight=1)
             bar = ttk.Progressbar(f, maximum=100)
             bar.grid(row=0, column=0, sticky="ew", padx=(0, 4))
@@ -2767,7 +3180,8 @@ class FmriViewerHook:
         results_frame = ttk.Frame(rp)
         results_frame.columnconfigure(0, weight=1)
         cl_con, cl_map = tk.StringVar(value=""), tk.StringVar(value="z")
-        cl_min, cl_two = tk.StringVar(value="5"), tk.BooleanVar(value=True)
+        cl_min, cl_two = tk.StringVar(value="auto"), tk.BooleanVar(value=True)
+        cl_auto = tk.StringVar(value="")
         cl_conn, cl_adv = tk.StringVar(value="26"), tk.BooleanVar(value=False)
 
         mpf = frame(results_frame, "Map", 0)
@@ -2816,6 +3230,8 @@ class FmriViewerHook:
         clf = frame(results_frame, "Clusters", 2)
         ttk.Label(clf, text="min size (voxels)").grid(row=0, column=0, sticky="w", **PAD)
         ttk.Entry(clf, textvariable=cl_min, width=6).grid(row=0, column=1, sticky="w", **PAD)
+        ttk.Label(clf, text="auto = cluster-extent threshold (FWE)", foreground=GREY).grid(
+            row=0, column=3, sticky="w", **PAD)
         adv = ttk.Frame(clf)
         adv.grid(row=1, column=0, columnspan=4, sticky="w")
         ttk.Label(adv, text="connectivity").grid(row=0, column=0, sticky="w", **PAD)
@@ -2830,18 +3246,22 @@ class FmriViewerHook:
 
         ttk.Checkbutton(clf, text="advanced", variable=cl_adv, command=toggle_adv).grid(
             row=0, column=2, sticky="w", **PAD)
+        cl_sims = tk.StringVar(value="1000")
+        ttk.Label(adv, text="simulations").grid(row=0, column=2, sticky="w", **PAD)
+        ttk.Entry(adv, textvariable=cl_sims, width=6).grid(row=0, column=3, sticky="w", **PAD)
         toggle_adv()
 
         def find_clusters_gui() -> Any:
+            txt = cl_min.get().strip().lower()
             return ctl.make_clusters({
                 "contrast": cl_con.get() or None, "map": cl_map.get(), "threshold": num(g["thr"], 3.1),
-                "two_sided": cl_two.get(), "min_size": int(num(cl_min, 1)),
-                "connectivity": int(num(cl_conn, 26))})
+                "two_sided": cl_two.get(), "min_size": "auto" if txt in ("", "auto") else int(num(cl_min, 1)),
+                "connectivity": int(num(cl_conn, 26)), "n_sim": int(num(cl_sims, 1000))})
 
-        ttk.Button(clf, text="Find clusters", command=lambda: guarded(find_clusters_gui)).grid(
-            row=0, column=3, sticky="e", **PAD)
+        action(clf, 2, "Find clusters", lambda: guarded(find_clusters_gui),
+               lambda: bool(ctl.glm_maps), hint=cl_auto, span=4)
         ccols = (("n", "#", 36), ("sign", "sign", 40), ("size", "voxels", 60), ("mm3", "mm3", 60),
-                 ("peak", "peak value", 70), ("pos", "peak position (mm)", 130))
+                 ("peak", "peak value", 70), ("pfwe", "p (FWE)", 60), ("pos", "peak position (mm)", 130))
         ctree = ttk.Treeview(clf, columns=[c[0] for c in ccols], show="headings", height=6,
                              selectmode="browse")
         sort_state: Dict[str, bool] = {}
@@ -2863,7 +3283,7 @@ class FmriViewerHook:
         for col, text_, w in ccols:
             ctree.heading(col, text=text_, command=lambda c=col: sort_by(c))
             ctree.column(col, width=w, anchor="w")
-        ctree.grid(row=2, column=0, columnspan=4, sticky="ew", **PAD)
+        ctree.grid(row=4, column=0, columnspan=4, sticky="ew", **PAD)
 
         # time plot
         tpf = frame(results_frame, "Time plot (data and fitted model, in the viewer's plot window)", 3)
@@ -2930,7 +3350,7 @@ class FmriViewerHook:
         ctree.bind("<<TreeviewSelect>>", lambda e: guarded(on_cluster_row))
         ttk.Button(clf, text="Plot time course", command=lambda: guarded(lambda: ctl.show_time_plot(
             "cluster", int(ctree.selection()[0]) if ctree.selection() else 1, bool(tp_cond.get())))).grid(
-            row=3, column=3, sticky="e", **PAD)
+            row=5, column=3, sticky="e", **PAD)
 
         def show_results(on: bool) -> None:
             if on:
@@ -3026,6 +3446,32 @@ class FmriViewerHook:
             filedialog.askopenfilename, ctl.load_motion))).grid(row=0, column=3, sticky="e", **PAD)
         action(qf, 2, "Run QC", lambda: guarded(lambda: ctl.run_qc(
             {"radius_mm": num(radius, 5.0), "motion_correct": bool(mc_qc.get())})))
+        mof = frame(qf, "Motion parameters", 3)
+        mof.columnconfigure(0, weight=1)
+        mtc = tk.Canvas(mof, width=200, height=90, background="white")
+        mtc.grid(row=0, column=0, sticky="ew")
+        mrc = tk.Canvas(mof, width=200, height=90, background="white")
+        mrc.grid(row=1, column=0, sticky="ew")
+        mfc = tk.Canvas(mof, width=200, height=90, background="white")
+        mfc.grid(row=2, column=0, sticky="ew")
+        ttk.Button(mof, text="Plot in viewer", command=lambda: guarded(lambda: ctl.show_motion_plot(
+            num(radius, 5.0)))).grid(row=3, column=0, sticky="e", **PAD)
+
+        def draw_motion(_e: Any = None) -> None:
+            ms = ctl.motion_series(num(radius, 5.0))
+            if ms is None:
+                for cv_, t_ in ((mtc, "translations (mm)"), (mrc, "rotations (deg)"), (mfc, "FD (mm)")):
+                    _line_plot(cv_, [], "%s: run Motion correction or load motion" % t_)
+                return
+            x_ = ms["x"]
+            _line_plot(mtc, [(x_, ms["translations"][:, i], None, _COLOURS[i]) for i in range(3)],
+                       "translations (mm): " + ", ".join(ms["translation_labels"]))
+            _line_plot(mrc, [(x_, ms["rotations"][:, i], None, _COLOURS[i]) for i in range(3)],
+                       "rotations (deg): " + ", ".join(ms["rotation_labels"]))
+            _line_plot(mfc, [(x_, ms["fd"], None, _COLOURS[0])], "FD (mm)")
+
+        for cv_ in (mtc, mrc, mfc):
+            cv_.bind("<Configure>", draw_motion)
         qrf = frame(qf, "Results", 4)
         qrf.columnconfigure(0, weight=1)
         fdc = tk.Canvas(qrf, width=200, height=110, background="white")
@@ -3034,8 +3480,14 @@ class FmriViewerHook:
         dvc.grid(row=1, column=0, sticky="ew")
         qtext = tk.Text(qrf, height=6, width=20)
         qtext.grid(row=2, column=0, sticky="ew")
-        ttk.Button(qrf, text="Carpet", command=lambda: guarded(lambda: show_carpet())).grid(
-            row=3, column=0, sticky="e", **PAD)
+        rep_fmt = tk.StringVar(value="pdf")
+        repf = ttk.Frame(qrf)
+        repf.grid(row=3, column=0, sticky="e")
+        ttk.Button(repf, text="Carpet", command=lambda: guarded(lambda: show_carpet())).pack(side="left", **PAD)
+        ttk.Combobox(repf, textvariable=rep_fmt, values=("pdf", "png"), width=5, state="readonly").pack(
+            side="left", **PAD)
+        ttk.Button(repf, text="Save report...", command=lambda: guarded(
+            lambda: ctl.save_qc_report(rep_fmt.get()))).pack(side="left", **PAD)
 
         def draw_qc_plots(_e: Any = None) -> None:
             r = ctl.qc_result
@@ -3129,7 +3581,8 @@ class FmriViewerHook:
             "contrasts_box": ctext, "contrasts_text": ct_get, "cluster_tree": ctree, "results_tab": rp,
             "results_hint": res_hint_label, "results_hint_text": res_hint, "results_body": results_frame, "contrast": cl_con, "map": cl_map,
             "tp_source": tp_src, "tp_number": tp_idx, "tp_box": tp_box, "find_clusters": find_clusters_gui,
-            "run_glm": run_glm_gui, "notebook": nb, "min_size": cl_min}
+            "run_glm": run_glm_gui, "notebook": nb, "min_size": cl_min, "cluster_auto": cl_auto,
+            "marker_mode": marker_var, "data_var": data_var, "report_format": rep_fmt}
         root.fmri_glm_opts = glm_opts  # type: ignore[attr-defined]
 
         # ---- wiring
@@ -3151,7 +3604,7 @@ class FmriViewerHook:
         def refresh_data() -> None:
             kinds = ctl.available_data()
             data_box.configure(values=tuple(kinds))
-            data_var.set(ctl.data_kind)
+            data_var.set(SEM_NAME if ctl.sem_shown else ctl.data_kind)
             for var, prefix in on_labels:
                 var.set("%s on: %s" % (prefix, ctl.data_kind))
             if ctl.discarded:
@@ -3216,10 +3669,13 @@ class FmriViewerHook:
                 ctree.delete(*ctree.get_children())
                 for r in ctl.cluster_table:
                     pos = r.get("peak_xyz") or r["peak_ijk"]
+                    pf = r.get("p_fwe")
                     ctree.insert("", "end", iid=str(r["label"]), values=(
                         r["label"], "+" if r["sign"] > 0 else "-", r["size"],
                         "%.1f" % r.get("volume_mm3", 0.0), "%.3g" % r["peak"],
+                        "-" if pf is None else "%.3f" % pf,
                         "%.1f, %.1f, %.1f" % tuple(pos)))
+                cl_auto.set(ctl.extent_text)
                 refresh_ids()
             if what == "rest":
                 view_box.configure(values=tuple(ctl.rest_view_names()))
@@ -3231,6 +3687,8 @@ class FmriViewerHook:
             if what in ("invalidated", "data"):
                 view_var.set("Data")
                 view_box.configure(values=tuple(ctl.rest_view_names()))
+            if what in ("motion", "qc", "data"):
+                draw_motion()
             if what == "qc":
                 draw_qc()
             if what in ("events", "data", "tr", "source"):
