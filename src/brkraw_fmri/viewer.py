@@ -527,6 +527,8 @@ class FmriController:
         self.cluster_selected: Optional[int] = None
         self.glm_names: List[str] = []
         self._map_threshold = 0.0
+        self.range_auto = True
+        self.range_window: Optional[Tuple[float, float]] = None
         self.map_layers: Dict[str, str] = {}
         self.rest_results: Dict[str, Result] = {}
         self.derived_layer: Optional[str] = None
@@ -2006,7 +2008,9 @@ class FmriController:
             if want is None:
                 want = [first + ":t"] if first is not None and first + ":t" in res["maps"] else []
             self.update_layers(list(want), threshold=float(opts.get("threshold", 0.0) or 0.0),
-                               cmap=str(opts.get("cmap", "hot")), alpha=float(opts.get("alpha", 0.7)))
+                               cmap=str(opts.get("cmap", "hot")), alpha=float(opts.get("alpha", 0.7)),
+                               range_auto=bool(opts.get("range_auto", True)),
+                               range_min=opts.get("range_min"), range_max=opts.get("range_max"))
             self._done_status("GLM done: %d maps computed, %d shown as layers"
                               % (len(res["maps"]), len(self.map_layers)))
             self.on_change("results")
@@ -2020,10 +2024,69 @@ class FmriController:
             out += [c + ":" + k for k in glm.MAP_KINDS if c + ":" + k in self.glm_maps]
         return out + [k for k in glm.MODEL_MAPS if k in self.glm_maps]
 
+    def _display_volume(self, key: str, threshold: float) -> np.ndarray:
+        """A GLM map as drawn: NaN where |z| is below the threshold or outside the mask (t and z maps)."""
+        c, kind = key.split(":", 1)
+        vol = np.array(self.glm_maps[key], dtype=np.float32)
+        if threshold > 0 and kind in ("t", "z") and (c + ":z") in self.glm_maps:
+            # NaN draws transparent in the viewer (0 would be coloured)
+            hide = np.abs(self.glm_maps[c + ":z"]) < threshold
+            if self.glm_mask is not None and np.shape(self.glm_mask) == vol.shape:
+                hide = hide | ~np.asarray(self.glm_mask, dtype=bool)
+            vol[hide] = np.nan
+        return vol
+
+    @staticmethod
+    def check_range(vmin: Any, vmax: Any) -> Tuple[float, float]:
+        """(min, max) as floats; ValueError unless both are finite and min < max."""
+        try:
+            lo, hi = float(vmin), float(vmax)
+        except (TypeError, ValueError):
+            raise ValueError("range: got min %r and max %r, expected two numbers" % (vmin, vmax))
+        if not (np.isfinite(lo) and np.isfinite(hi)):
+            raise ValueError("range: got min %g and max %g, expected finite values" % (lo, hi))
+        if not lo < hi:
+            raise ValueError("range: got min %g and max %g, expected min < max" % (lo, hi))
+        return lo, hi
+
+    def _shown_values(self, keys: Optional[Sequence[str]], threshold: Optional[float]) -> np.ndarray:
+        keys = [k for k in (keys if keys is not None else list(self.map_layers)) if k in self.glm_maps]
+        thr = self._map_threshold if threshold is None else threshold
+        parts = []
+        for k in keys:
+            v = self._display_volume(k, thr).ravel()
+            parts.append(v[np.isfinite(v)])
+        if not parts or sum(p.size for p in parts) == 0:
+            raise ValueError("range: got no shown map values, expected at least one shown GLM map")
+        return np.concatenate(parts)
+
+    def symmetric_range(self, keys: Optional[Sequence[str]] = None,
+                        threshold: Optional[float] = None) -> Tuple[float, float]:
+        """(-m, m) with m the largest |value| of the shown maps."""
+        m = float(np.max(np.abs(self._shown_values(keys, threshold))))
+        if m <= 0:
+            raise ValueError("range: got all-zero maps, expected some non-zero values")
+        return -m, m
+
+    def data_range(self, keys: Optional[Sequence[str]] = None,
+                   threshold: Optional[float] = None) -> Tuple[float, float]:
+        """(1st, 99th percentile) of the non-NaN voxels of the shown maps."""
+        lo, hi = np.percentile(self._shown_values(keys, threshold), [1, 99])
+        return float(lo), float(hi)
+
     def update_layers(self, selected: Sequence[str], threshold: float = 0.0, cmap: str = "hot",
-                      alpha: float = 0.7) -> None:
+                      alpha: float = 0.7, range_auto: bool = True, range_min: Any = None,
+                      range_max: Any = None) -> None:
         """Show exactly the ``selected`` GLM maps as layers (no refit): adds the new ones, removes the
-        unchecked ones, replaces those whose threshold changed."""
+        unchecked ones, replaces those whose threshold changed; the colour map and the display range
+        (``range_auto`` off: window=(min, max) on every shown layer) change in place."""
+        window: Optional[Tuple[float, float]] = None
+        if not range_auto:
+            try:
+                window = self.check_range(range_min, range_max)
+            except ValueError as exc:
+                self.set_status(str(exc))
+                return
         selected = [k for k in selected if k in self.glm_maps]
         affine = self._affine if self._affine is not None else self.raw_image()[1]
         changed = threshold != self._map_threshold
@@ -2031,20 +2094,20 @@ class FmriController:
             if key not in selected or (changed and key.split(":", 1)[1] in ("t", "z")):
                 self.remove_layer(self.map_layers.pop(key))
         self._map_threshold = threshold
+        self.range_auto, self.range_window = bool(range_auto), window
+        set_overlay = getattr(self.layers, "set_overlay", None)
         for key in selected:
             if key in self.map_layers:
+                if callable(set_overlay):  # in place: no refit, no re-add
+                    set_overlay(self.map_layers[key], cmap=cmap, window=window)
                 continue
             c, kind = key.split(":", 1)
-            vol = np.array(self.glm_maps[key], dtype=np.float32)
-            if threshold > 0 and kind in ("t", "z") and (c + ":z") in self.glm_maps:
-                # NaN draws transparent in the viewer (0 would be coloured)
-                hide = np.abs(self.glm_maps[c + ":z"]) < threshold
-                if self.glm_mask is not None and np.shape(self.glm_mask) == vol.shape:
-                    hide = hide | ~np.asarray(self.glm_mask, dtype=bool)
-                vol[hide] = np.nan
+            vol = self._display_volume(key, threshold)
             name = "GLM %s: %s" % (kind, c) if c != "model" else "GLM %s" % kind
-            self.map_layers[key] = self.add_tagged(vol, affine, name=name, kind="image", cmap=cmap,
-                                                   alpha=alpha)
+            fields: Dict[str, Any] = {"name": name, "kind": "image", "cmap": cmap, "alpha": alpha}
+            if window is not None:
+                fields["window"] = window
+            self.map_layers[key] = self.add_tagged(vol, affine, **fields)
         self.on_change("layers")
 
     def glm_series(self, source: str, label: Any = None) -> Tuple[np.ndarray, str]:
@@ -3450,9 +3513,10 @@ class FmriViewerHook:
         hf = frame(gf, "HRF and design", 2)
         g = {k: tk.StringVar(value=v) for k, v in dict(
             hrf="double-gamma", peak="6", under="16", ratio="0.1667", der="none", drift="128",
-            thr="3.1", cmap="hot").items()}
+            thr="3.1", cmap="hot", rmin="-5", rmax="5").items()}
         g["hrf"].set(HRF_DOUBLE_GAMMA)
         g_ar1 = tk.BooleanVar(value=False)
+        g_rauto = tk.BooleanVar(value=True)
         ttk.Label(hf, text="HRF model").grid(row=0, column=0, sticky="w", **PAD)
         ttk.Combobox(hf, textvariable=g["hrf"], values=HRF_CHOICES, width=22,
                      state="readonly").grid(row=0, column=1, columnspan=2, sticky="w", **PAD)
@@ -3547,6 +3611,8 @@ class FmriViewerHook:
             return {"hrf": hrf_option(g["hrf"].get()), "peak": peak, "undershoot": under, "ratio": ratio,
                     "derivatives": "none" if block else g["der"].get(), "drift_cutoff": num(g["drift"], 128.0),
                     "ar1": g_ar1.get(), "threshold": num(g["thr"], 0.0), "cmap": g["cmap"].get(),
+                    "range_auto": g_rauto.get(), "range_min": num(g["rmin"], float("nan")),
+                    "range_max": num(g["rmax"], float("nan")),
                     "contrasts": cons, "tr": ctl.tr, "layers": layers}
 
         def refresh_model(*_a: Any) -> None:
@@ -3622,10 +3688,30 @@ class FmriViewerHook:
 
         def apply_layers() -> None:
             o = glm_opts()
-            ctl.update_layers(chosen_layers(), o["threshold"], o["cmap"], 0.7)
+            ctl.update_layers(chosen_layers(), o["threshold"], o["cmap"], 0.7, o["range_auto"],
+                              o["range_min"], o["range_max"])
 
+        def set_range(fn: Callable[..., Tuple[float, float]]) -> None:
+            lo, hi = fn(chosen_layers(), num(g["thr"], 0.0))
+            g["rmin"].set("%.4g" % lo)
+            g["rmax"].set("%.4g" % hi)
+            g_rauto.set(False)
+            apply_layers()
+
+        ttk.Label(lyf, text="Range").grid(row=2, column=0, sticky="w", **PAD)
+        ttk.Label(lyf, text="Min").grid(row=2, column=1, sticky="e", **PAD)
+        ttk.Entry(lyf, textvariable=g["rmin"], width=7).grid(row=2, column=2, sticky="w", **PAD)
+        ttk.Label(lyf, text="Max").grid(row=3, column=1, sticky="e", **PAD)
+        ttk.Entry(lyf, textvariable=g["rmax"], width=7).grid(row=3, column=2, sticky="w", **PAD)
+        ttk.Checkbutton(lyf, text="Auto", variable=g_rauto,
+                        command=lambda: guarded(apply_layers)).grid(row=2, column=3, sticky="w", **PAD)
+        ttk.Button(lyf, text="Symmetric", command=lambda: guarded(lambda: set_range(ctl.symmetric_range))
+                   ).grid(row=3, column=0, sticky="w", **PAD)
+        ttk.Button(lyf, text="From data", command=lambda: guarded(lambda: set_range(ctl.data_range))
+                   ).grid(row=3, column=3, sticky="w", **PAD)
         ttk.Button(lyf, text="Update layers", command=lambda: guarded(apply_layers)).grid(
             row=1, column=3, sticky="e", **PAD)
+        g["cmap"].trace_add("write", lambda *_a: guarded(apply_layers) if layer_vars else None)
 
         def build_layer_boxes() -> None:
             for w in layer_box.winfo_children():

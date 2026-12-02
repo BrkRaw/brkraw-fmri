@@ -1540,3 +1540,54 @@ def test_rerun_glm_on_preprocessed_keeps_clusters_and_uses_full_series(tmp_path)
     assert len(entries[0]["mean"]) == n_pp
     assert np.allclose(entries[0]["mean"], expect)
     assert np.allclose(entries[1]["mean"], viewer.glm.fitted(ctl.glm_result, ts=expect))
+
+
+def _range_ctl(tmp_path):
+    ctl = derived_ctl(tmp_path)
+    ctl.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})
+    ctl.wait()
+    lay = ctl.app.viewer_api.layers
+    lay.set_calls = []
+
+    def set_overlay(lid, **fields):
+        lay.set_calls.append((lid, fields))
+        lay.overlays[lid][2].update(fields)
+
+    lay.set_overlay = set_overlay
+    return ctl, lay
+
+
+def test_range_off_sets_and_auto_clears_window_in_place(tmp_path):
+    ctl, lay = _range_ctl(tmp_path)
+    ctl.update_layers(["stim:t"], range_auto=False, range_min=-4, range_max=6)
+    (lid,) = ctl.map_layers.values()
+    assert lay.overlays[lid][2]["window"] == (-4.0, 6.0)
+    n = lay.n
+    ctl.update_layers(["stim:t"], cmap="jet", range_auto=False, range_min=-2, range_max=2)
+    assert lay.n == n and list(ctl.map_layers.values()) == [lid]  # same layer id, nothing re-added
+    assert lay.set_calls[-1] == (lid, {"cmap": "jet", "window": (-2.0, 2.0)})
+    ctl.update_layers(["stim:t"], cmap="jet")
+    assert lay.set_calls[-1][1]["window"] is None and lay.n == n
+
+
+def test_invalid_range_is_refused(tmp_path):
+    ctl, lay = _range_ctl(tmp_path)
+    ctl.update_layers(["stim:t"])
+    before = dict(ctl.map_layers)
+    for lo, hi in ((3, 3), (5, 1), (float("nan"), 1), (0, float("inf")), ("a", 1)):
+        ctl.update_layers(["stim:t", "stim:z"], range_auto=False, range_min=lo, range_max=hi)
+        assert "range:" in ctl.status and ctl.map_layers == before
+    assert lay.set_calls == []
+
+
+def test_symmetric_and_from_data_on_a_toy_map(tmp_path):
+    ctl, lay = _range_ctl(tmp_path)
+    vol = np.zeros(np.shape(ctl.glm_maps["stim:t"]), dtype=np.float32)
+    vol.ravel()[:101] = np.arange(-20, 81)  # 1st and 99th percentile of -20..80, plus zeros elsewhere
+    vol.ravel()[101:] = np.nan
+    ctl.glm_maps["stim:t"] = vol
+    ctl.update_layers(["stim:t"])
+    assert ctl.symmetric_range() == (-80.0, 80.0)
+    lo, hi = ctl.data_range()
+    assert lo == pytest.approx(np.percentile(np.arange(-20, 81), 1))
+    assert hi == pytest.approx(np.percentile(np.arange(-20, 81), 99))
