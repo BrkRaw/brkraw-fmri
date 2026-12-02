@@ -459,9 +459,7 @@ class FmriController:
                              % (kind, ", ".join(self.available_data())))
         self.data_kind = kind
         if kind == "Raw":
-            close = getattr(self.api, "close_derived", None)
-            if callable(close):
-                close()
+            self.close_derived()
         elif kind == "Preprocessed":
             self.show_derived(self.preprocessed, "Preprocessed")
         else:
@@ -662,6 +660,16 @@ class FmriController:
         self.cluster_layer = None
         self.derived_layer = None
         self.layer_tags = {}
+
+    def close_derived(self) -> None:
+        """Close the viewer's derived image; the events this fires are our own, not a foreign change."""
+        close = getattr(self.api, "close_derived", None)
+        if callable(close):
+            self._own_show = True
+            try:
+                close()
+            finally:
+                self._own_show = False
 
     def show_derived(self, data: np.ndarray, name: str) -> bool:
         """Show ``data`` in the Viewer tab (viewer_api.show_derived); older viewers get a layer."""
@@ -1383,9 +1391,12 @@ class FmriController:
     def rest_view(self, name: str) -> None:
         """Show a resting-state map in the Viewer tab (``Data`` goes back to the shown data)."""
         if name == "Data":
-            close = getattr(self.api, "close_derived", None)
-            if callable(close):
-                close()
+            if self.data_kind == "Preprocessed" and self.preprocessed is not None:
+                self.show_derived(self.preprocessed, "Preprocessed")
+            elif self.data_kind == "Averaged" and self.averaged is not None:
+                self.show_derived(self.averaged["data"], "Averaged")
+            else:
+                self.close_derived()
             self.set_status("viewer shows the data")
             return
         for key, (label, _r, _l) in self.REST_VIEW.items():

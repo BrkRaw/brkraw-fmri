@@ -1161,3 +1161,18 @@ def test_own_show_derived_keeps_data_foreign_invalidation_discards(tmp_path):
     assert ctl.data_kind == "Preprocessed" and ctl.preprocessed is not None
     ctl.app.viewer_api.events.emit("viewer_invalidated")
     assert ctl.data_kind == "Raw" and ctl.preprocessed is None
+
+
+def test_raw_and_back_keeps_data_and_rest_data_view_shows_preprocessed(tmp_path):
+    ctl = derived_ctl(tmp_path)
+    ctl.run_preprocess({"discard": 2, "detrend": 1})
+    ctl.wait()
+    ctl.select_data("Raw")
+    assert ctl.preprocessed is not None and ctl.data_kind == "Raw"
+    ctl.select_data("Preprocessed")
+    assert ctl.preprocessed is not None and ctl.data_kind == "Preprocessed"
+    api = ctl.app.viewer_api
+    n = len(api.derived)
+    ctl.rest_view("Data")
+    assert len(api.derived) == n + 1 and api.derived[-1][0] == "Preprocessed"
+    assert ctl.preprocessed is not None
