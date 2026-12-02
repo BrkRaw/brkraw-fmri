@@ -1159,6 +1159,29 @@ class FmriController:
 
     def _done_status(self, text: str) -> None:
         self.set_status(text)
+        self.log(text)
+
+    def log(self, text: str, level: str = "info") -> None:
+        """Write ``text`` to the viewer's log window (``api.log``), else to the Python logger."""
+        fn = getattr(getattr(self.app, "viewer_api", None), "log", None)
+        if callable(fn):
+            try:
+                fn(text, level)
+                return
+            except Exception as exc:  # noqa: BLE001 - logging never breaks an action
+                logger.debug("viewer log failed: %s", exc)
+        logging.getLogger("brkraw_fmri").log(
+            {"error": logging.ERROR, "warning": logging.WARNING}.get(level, logging.INFO), "%s", text)
+
+    def open_log(self) -> bool:
+        fn = getattr(getattr(self.app, "viewer_api", None), "open_log", None)
+        if callable(fn):
+            fn()
+            return True
+        return False
+
+    def has_log_window(self) -> bool:
+        return callable(getattr(getattr(self.app, "viewer_api", None), "open_log", None))
 
     def set_status(self, text: str) -> None:
         self.status = text
@@ -1186,6 +1209,7 @@ class FmriController:
     def _default_failed(self, exc: BaseException) -> None:
         logger.warning("fMRI job failed: %s", exc)
         self.set_status("error: %s" % exc)
+        self.log("error: %s" % exc, "error")
 
     def pump(self) -> int:
         """Apply queued results; call on the Tk main thread. Returns the number applied."""
@@ -3121,8 +3145,23 @@ class FmriViewerHook:
                     "label: empty = every non-zero voxel of the layer, a number = only that label value.")
         mask_help = ttk.Label(mk, text="(?)")
         mask_help.pack(side="left", **PAD)
-        for w_ in (mask_box, mask_help):
-            w_.bind("<Enter>", lambda e: status_var.set(mask_tip))
+        tip_win: List[Any] = []
+
+        def tip_show(e: Any) -> None:
+            tip_hide()
+            w = tk.Toplevel(mask_help)
+            w.wm_overrideredirect(True)
+            w.wm_geometry("+%d+%d" % (e.x_root + 12, e.y_root + 12))
+            ttk.Label(w, text=mask_tip, wraplength=360, justify="left", relief="solid", padding=4).pack()
+            tip_win.append(w)
+
+        def tip_hide(_e: Any = None) -> None:
+            while tip_win:
+                tip_win.pop().destroy()
+
+        mask_help.bind("<Enter>", tip_show)
+        mask_help.bind("<Leave>", tip_hide)
+        mask_help.tooltip_text = mask_tip  # type: ignore[attr-defined]
         marker_var = tk.StringVar(value="bands")
         ttk.Label(mk, text="Plot markers").pack(side="left", **PAD)
         marker_box = ttk.Combobox(mk, textvariable=marker_var, values=MARKER_MODES, width=8, state="readonly")
@@ -3134,13 +3173,30 @@ class FmriViewerHook:
         data_box.bind("<<ComboboxSelected>>", lambda e: guarded(lambda: ctl.select_data(data_var.get())))
         save_btn = ttk.Button(top, text="Save results", command=lambda: guarded(ctl.save))
         save_btn.grid(row=2, column=3, columnspan=2, sticky="w", **PAD)
-        ttk.Label(root, textvariable=status_var, wraplength=520, anchor="w", justify="left").pack(
-            fill="x", padx=6)
+        # bottom bar (fixed, shared by every sub-tab): packed before the notebook so it keeps the bottom edge
+        bottom = ttk.Frame(root)
+        bottom.pack(side="bottom", fill="x", padx=4, pady=(2, 4))
+        bottom.columnconfigure(0, weight=1)
+        shared_bar = ttk.Progressbar(bottom, maximum=100)
+        shared_bar.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        ttk.Label(bottom, textvariable=status_var, width=30, anchor="w").grid(row=0, column=1, sticky="w", padx=4)
+        shared_run = ttk.Button(bottom, text="Run")
+        shared_run.grid(row=0, column=2, sticky="e", padx=2)
+        shared_cancel = ttk.Button(bottom, text="Cancel", width=8, command=ctl.cancel)
+        shared_cancel.grid(row=0, column=3, sticky="e", padx=2)
+        shared_cancel.state(["disabled"])
+        log_btn = ttk.Button(bottom, text="Log", width=6, command=lambda: ctl.open_log())
+        log_btn.grid(row=0, column=4, sticky="e", padx=(2, 0))
+        hint_var = tk.StringVar(value="")
+        ttk.Label(bottom, textvariable=hint_var, foreground=GREY, wraplength=520, justify="left").grid(
+            row=1, column=0, columnspan=5, sticky="w")
+        if not ctl.has_log_window():
+            log_btn.grid_remove()
         nb = ttk.Notebook(root)
         nb.pack(fill="both", expand=True, padx=2, pady=2)
+        tab_actions: Dict[str, Dict[str, Any]] = {}
 
         run_buttons: List[Tuple[Any, Optional[Callable[[], bool]]]] = []
-        prog_widgets: List[Tuple[Any, Any, Any]] = []
         input_boxes: Dict[str, Tuple[Any, Any]] = {}
         seed_boxes: List[Any] = []
 
@@ -3187,6 +3243,9 @@ class FmriViewerHook:
                     return
                 ctl.set_mask(mask_var.get(), mask_value())
                 status_var.set("mask: %s" % ctl.mask_text())
+                ctl.log("Mask set to %s: GLM, Resting state and QC run only inside it; maps are 0 outside "
+                        "(NaN in layers)%s" % (ctl.mask_text(), "; label %s only" % ctl.mask_value
+                                               if ctl.mask_value is not None else ""))
             guarded(go)
 
         def on_labels_chosen(_e: Any = None) -> None:
@@ -3196,11 +3255,20 @@ class FmriViewerHook:
                     guarded_browse("labels")
                     return
                 ctl.set_labels(labels_var.get())
+                ctl.log("Labels set to %s: used to name regions in plots and tables" % ctl.labels_text())
             guarded(go)
 
         mask_box.bind("<<ComboboxSelected>>", on_mask_chosen)
         labels_box.bind("<<ComboboxSelected>>", on_labels_chosen)
-        mask_val.trace_add("write", lambda *_a: setattr(ctl, "mask_value", _safe_int(mask_val.get())))
+        def on_mask_label(*_a: Any) -> None:
+            setattr(ctl, "mask_value", _safe_int(mask_val.get()))
+            if mask_box.winfo_exists() and ctl.mask_sel is not None:
+                ctl.log("Mask label %s: %s" % (
+                    mask_val.get().strip() or "(empty)",
+                    "only that label value is inside the mask" if mask_val.get().strip()
+                    else "every non-zero voxel of the layer is inside the mask"))
+
+        mask_val.trace_add("write", on_mask_label)
 
         def guarded(fn: Callable[[], Any]) -> None:
             try:
@@ -3214,6 +3282,7 @@ class FmriViewerHook:
                 logger.warning("fMRI action failed: %s", exc)
                 plain = str(exc) in (TR_MSG, EVENTS_MSG, REST_MSG)
                 status_var.set(str(exc) if plain else "error: %s" % exc)
+                ctl.log(str(exc) if plain else "error: %s" % exc, "error")
 
         def guarded_browse(kind: str) -> None:
             try:
@@ -3221,17 +3290,42 @@ class FmriViewerHook:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("fMRI action failed: %s", exc)
                 status_var.set("error: %s" % exc)
+                ctl.log("error: %s" % exc, "error")
 
         def _ask(dialog: Callable[..., str], action_: Callable[[str], Any]) -> None:
             path = dialog(parent=root)
             if path:
                 action_(path)
 
+        def wheel_bind(canvas: Any) -> None:
+            def on_wheel(e: Any) -> str:
+                if getattr(e, "num", 0) == 4:
+                    d = -1
+                elif getattr(e, "num", 0) == 5:
+                    d = 1
+                else:
+                    d = -1 if e.delta > 0 else 1
+                    if abs(e.delta) >= 120:
+                        d *= abs(e.delta) // 120
+                canvas.yview_scroll(d, "units")
+                return "break"
+
+            def enter(_e: Any) -> None:
+                for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                    canvas.bind_all(seq, on_wheel)
+
+            def leave(_e: Any) -> None:
+                for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                    canvas.unbind_all(seq)
+
+            canvas.bind("<Enter>", enter)
+            canvas.bind("<Leave>", leave)
+
         def scrolled(title: str) -> Any:
-            """A sub-tab whose content scrolls vertically (never horizontally)."""
+            """A sub-tab whose content scrolls vertically (never horizontally); only this area scrolls."""
             outer = ttk.Frame(nb)
             nb.add(outer, text=title)
-            canvas = tk.Canvas(outer, highlightthickness=0, width=480, height=420)
+            canvas = tk.Canvas(outer, highlightthickness=0, width=480, height=200)
             vbar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
             inner = ttk.Frame(canvas)
             win = canvas.create_window((0, 0), window=inner, anchor="nw")
@@ -3240,15 +3334,15 @@ class FmriViewerHook:
             canvas.configure(yscrollcommand=vbar.set)
             vbar.pack(side="right", fill="y")
             canvas.pack(side="left", fill="both", expand=True)
+            wheel_bind(canvas)
             inner.columnconfigure(0, weight=1)
+            inner.tab_outer = outer  # type: ignore[attr-defined]
+            inner.tab_canvas = canvas  # type: ignore[attr-defined]
+            inner.tab_scrollbar = vbar  # type: ignore[attr-defined]
             return inner
 
         def page(title: str) -> Any:
-            """A sub-tab that must fit the window without scrolling."""
-            outer = ttk.Frame(nb)
-            nb.add(outer, text=title)
-            outer.columnconfigure(0, weight=1)
-            return outer
+            return scrolled(title)
 
         def frame(parent_: Any, title: str, row: int) -> Any:
             f = ttk.LabelFrame(parent_, text=title, padding=4)
@@ -3261,24 +3355,13 @@ class FmriViewerHook:
 
         def action(parent_: Any, row: int, text: str, command: Callable[[], Any],
                    gate: Optional[Callable[[], bool]] = None, hint: Any = None, span: int = 1) -> None:
-            """ONE action row: [progress bar (stretches) | step text | primary button | Cancel], buttons right."""
-            f = ttk.Frame(parent_)
-            f.grid(row=row, column=0, columnspan=span, sticky="ew", padx=4, pady=(4, 2))
-            f.columnconfigure(0, weight=1)
-            bar = ttk.Progressbar(f, maximum=100)
-            bar.grid(row=0, column=0, sticky="ew", padx=(0, 4))
-            var = tk.StringVar(value="")
-            ttk.Label(f, textvariable=var, width=26, anchor="w").grid(row=0, column=1, sticky="w", padx=4)
-            b = ttk.Button(f, text=text, command=command)
-            b.grid(row=0, column=2, sticky="e", padx=2)
-            cancel = ttk.Button(f, text="Cancel", width=8, command=ctl.cancel)
-            cancel.grid(row=0, column=3, sticky="e", padx=(2, 0))
-            cancel.state(["disabled"])
-            run_buttons.append((b, gate))
-            prog_widgets.append((bar, var, cancel))
-            if hint is not None:
-                ttk.Label(f, textvariable=hint, foreground=GREY, wraplength=440, justify="left").grid(
-                    row=1, column=0, columnspan=4, sticky="w")
+            """Register the sub-tab's Run action: it drives the shared bottom bar while the tab is selected."""
+            owner = getattr(parent_, "tab_outer", None)
+            if owner is None:
+                owner = parent_
+                while owner is not None and owner.master is not nb:
+                    owner = owner.master
+            tab_actions[str(owner)] = {"text": text, "command": command, "gate": gate, "hint": hint}
 
         def input_box(parent_: Any, action: str, row: int = 0) -> None:
             """The "data" drop-down of one action: only the data that exist and the action accepts."""
@@ -3361,8 +3444,6 @@ class FmriViewerHook:
         pp_hint = tk.StringVar(value="Preprocessing applies to task and resting-state runs alike.")
         action(ppf, 1, "Run", lambda: guarded(lambda: ctl.run_preprocess(pp_opts())), hint=pp_hint)
         pp_res = tk.StringVar(value="")
-        rf0 = frame(ppf, "Result", 2)
-        ttk.Label(rf0, textvariable=pp_res, wraplength=440, justify="left").grid(row=0, column=0, sticky="w")
 
         # ---- Brain mask (niseg Python API; disabled when niseg is not installed)
         nsf = scrolled("Brain mask")
@@ -3446,8 +3527,6 @@ class FmriViewerHook:
         refresh_niseg()
         action(nsf, 1, "Run", lambda: guarded(lambda: ctl.run_niseg(ns_opts())),
                gate=lambda: ns_ok and bool(ns["model"].get()))
-        rfn = frame(nsf, "Result", 2)
-        ttk.Label(rfn, textvariable=ns_res, wraplength=440, justify="left").grid(row=0, column=0, sticky="w")
 
         def refresh_niseg_result() -> None:
             rec = ctl.niseg_record
@@ -3508,9 +3587,7 @@ class FmriViewerHook:
 
         avg_hint = tk.StringVar(value="")
         action(af, 2, "Run", lambda: guarded(lambda: ctl.run_average(avg_opts())), has_events, hint=avg_hint)
-        arf = frame(af, "Result", 3)
         avg_var = tk.StringVar(value="")
-        ttk.Label(arf, textvariable=avg_var, wraplength=440, justify="left").grid(row=0, column=0, sticky="w")
         input_box(af, "average", 0)
 
         # ---- GLM
@@ -3765,8 +3842,8 @@ class FmriViewerHook:
                 "two_sided": cl_two.get(), "min_size": "auto" if txt in ("", "auto") else int(num(cl_min, 1)),
                 "connectivity": int(num(cl_conn, 26)), "n_sim": int(num(cl_sims, 1000))})
 
-        action(clf, 2, "Find clusters", lambda: guarded(find_clusters_gui),
-               lambda: bool(ctl.glm_maps), hint=cl_auto, span=4)
+        action(rp, 2, "Find clusters", lambda: guarded(find_clusters_gui),
+               lambda: bool(ctl.glm_maps), hint=cl_auto)
         ccols = (("n", "#", 36), ("sign", "sign", 40), ("size", "voxels", 60), ("mm3", "mm3", 60),
                  ("peak", "peak value", 70), ("pfwe", "p (FWE)", 60), ("pos", "peak position (mm)", 130))
         ctree = ttk.Treeview(clf, columns=[c[0] for c in ccols], show="headings", height=6,
@@ -4079,19 +4156,33 @@ class FmriViewerHook:
         for var_ in (pp["cutoff"], pp["unit"], pp["filt"], pp["low"], g["drift"]):
             var_.trace_add("write", refresh_hp)
 
+        def tab_scroll(title: str) -> Tuple[Any, Any]:
+            """(canvas, scrollbar) of the sub-tab ``title`` (for tests)."""
+            for t in nb.tabs():
+                if nb.tab(t, "text") == title:
+                    for w in nb.nametowidget(t).winfo_children():
+                        if w.winfo_class() == "Canvas":
+                            canvas = w
+                        elif w.winfo_class() == "TScrollbar":
+                            bar = w
+                    return canvas, bar
+            raise KeyError(title)
+
         root.fmri_vars = {  # type: ignore[attr-defined]  # exposed for tests
             "avg_hint": avg_hint, "avg_result": avg_var, "glm_hint": glm_hint, "pp_hint": pp_hint,
             "pp_cutoff_conv": pp_conv, "pp_warning": pp_warn, "drift_conv": g_conv,
             "drift_hint": g_drift_hint, "status": status_var, "hrf": g["hrf"], "derivatives": g["der"],
             "cmap": g["cmap"], "pp": pp, "glm": g, "input_boxes": input_boxes,
             "hrf_fields": hrf_fields, "reset_button": reset_btn, "derivatives_box": der_box,
-            "contrasts_box": ctext, "contrasts_text": ct_get, "cluster_tree": ctree, "results_tab": rp,
+            "contrasts_box": ctext, "contrasts_text": ct_get, "cluster_tree": ctree, "results_tab": rp.tab_outer, "mask_tooltip": mask_help, "shared_bar": shared_bar,
+            "shared_run": shared_run, "shared_cancel": shared_cancel, "log_button": log_btn,
+            "bottom_bar": bottom, "hint": hint_var, "tab_row_widget": nb, "tab_scroll": tab_scroll,
             "results_hint": res_hint_label, "results_hint_text": res_hint, "results_body": results_frame, "contrast": cl_con, "map": cl_map,
             "tp_source": tp_src, "tp_number": tp_idx, "tp_box": tp_box, "find_clusters": find_clusters_gui,
             "run_glm": run_glm_gui, "notebook": nb, "min_size": cl_min, "cluster_auto": cl_auto,
             "niseg": ns, "niseg_note": ns_note, "niseg_result": ns_res, "niseg_opts": ns_opts,
             "niseg_model_box": ns_model_box, "niseg_device_box": ns_device_box, "niseg_refresh_match": refresh_niseg_match, "pp_opts": pp_opts, "mask_box": mask_box, "marker_box": marker_box,
-            "marker_mode": marker_var, "data_var": data_var, "report_format": rep_fmt}
+            "marker_mode": marker_var, "tr_var": tr_var, "data_var": data_var, "report_format": rep_fmt}
         root.fmri_glm_opts = glm_opts  # type: ignore[attr-defined]
 
         # ---- wiring
@@ -4101,13 +4192,22 @@ class FmriViewerHook:
             avg_hint.set("Average needs events (Paradigm, task analysis only)." if no_ev else "")
             glm_hint.set("GLM needs events (Paradigm, task analysis only)." if not glm_has_events() else "")
             label, frac = ctl.progress
-            for bar, var, cancel in prog_widgets:
-                bar.configure(value=100.0 * frac if running else 0.0)
-                var.set(label if running else "")
-                cancel.state(["!disabled"] if running else ["disabled"])
-            for b, gate in run_buttons:
+            shared_bar.configure(value=100.0 * frac if running else 0.0)
+            shared_cancel.state(["!disabled"] if running else ["disabled"])
+            act = tab_actions.get(nb.select()) if nb.tabs() else None
+            if act is None:
+                shared_run.configure(text="Run", command=lambda: None)
+                shared_run.state(["disabled"])
+                hint_var.set("")
+            else:
+                shared_run.configure(text=act["text"], command=act["command"])
+                gate = act["gate"]
                 ok = not running and (gate is None or gate())
-                b.state(["!disabled"] if ok else ["disabled"])
+                shared_run.state(["!disabled"] if ok else ["disabled"])
+                hv = act["hint"]
+                hint_var.set(hv.get() if hv is not None else "")
+            if running and label:
+                status_var.set(label)
 
         def refresh_data() -> None:
             kinds = ctl.available_data()
@@ -4133,6 +4233,7 @@ class FmriViewerHook:
             refresh_hp(status=False)
 
         def on_tab_changed(_e: Any = None) -> None:
+            refresh_progress()
             try:
                 text = nb.tab(nb.select(), "text")
             except tk.TclError:
@@ -4172,7 +4273,7 @@ class FmriViewerHook:
                     cl_con.set(names_[0])
                 show_results(bool(ctl.glm_maps))
                 if what == "results" and ctl.glm_maps:
-                    nb.select(rp)
+                    nb.select(rp.tab_outer)
                 refresh_model()
             if what in ("invalidated", "data") and not ctl.glm_maps:
                 show_results(False)
