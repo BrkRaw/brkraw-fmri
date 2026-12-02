@@ -358,6 +358,104 @@ LABELS_NONE = "none"
 MISSING = "(missing)"
 
 
+# ---- file cache of Preprocessed / Averaged data (int16 with linear scaling)
+CACHE_NAME = "fmri"
+CACHE_VERSION = 1
+
+
+def int16_encode(data: np.ndarray) -> Tuple[np.ndarray, float, float]:
+    """(stored int16, slope, inter): value = stored * slope + inter; NaN is stored as -32768."""
+    x = np.asarray(data, dtype=np.float64)
+    finite = np.isfinite(x)
+    if finite.any():
+        lo, hi = float(x[finite].min()), float(x[finite].max())
+    else:
+        lo = hi = 0.0
+    slope = (hi - lo) / 65534.0 if hi > lo else 1.0
+    slope = float(np.float32(slope))  # the NIfTI header holds float32: encode with what is stored
+    if slope <= 0.0:
+        slope = 1.0
+    inter = float(np.float32(lo + 32767.0 * slope))
+    stored = np.full(x.shape, -32768, dtype=np.int16)
+    q = np.rint((x[finite] - inter) / slope)
+    stored[finite] = np.clip(q, -32767, 32767).astype(np.int16)
+    return stored, slope, inter
+
+
+def int16_decode(stored: np.ndarray, slope: float, inter: float) -> np.ndarray:
+    """float32 values back from :func:`int16_encode`; -32768 becomes NaN."""
+    s = np.asarray(stored)
+    out = s.astype(np.float64) * float(slope) + float(inter)
+    out[s == -32768] = np.nan
+    return out.astype(np.float32)
+
+
+def write_int16_nifti(path: Any, data: np.ndarray, affine: Any, tr: Optional[float] = None) -> None:
+    """Write a 3D/4D array as an uncompressed int16 NIfTI with scl_slope / scl_inter (atomic)."""
+    import os
+
+    import nibabel as nib
+
+    arr = np.asarray(data)
+    stored, slope, inter = int16_encode(arr)
+    hdr = nib.Nifti1Header()
+    hdr.set_data_dtype(np.int16)
+    hdr.set_data_shape(arr.shape)
+    aff = np.asarray(affine, dtype=float)
+    hdr.set_qform(aff, code=1)
+    hdr.set_sform(aff, code=1)
+    zooms = list(hdr.get_zooms())
+    if len(zooms) > 3 and tr is not None and float(tr) > 0:
+        zooms[3] = float(tr)
+        hdr.set_zooms(zooms)
+    hdr.set_slope_inter(slope, inter)
+    hdr.set_data_offset(352)
+    target = Path(str(path))
+    tmp = target.with_name(target.name + ".part")
+    try:
+        with open(tmp, "wb") as fh:
+            hdr.write_to(fh)
+            pad = 352 - fh.tell()
+            if pad > 0:
+                fh.write(b"\x00" * pad)
+            fh.write(np.asfortranarray(stored).astype("<i2", copy=False).tobytes(order="F"))
+        os.replace(tmp, target)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def read_int16_nifti(path: Any) -> Tuple[np.ndarray, np.ndarray]:
+    """(float32 array, affine) of a file written by :func:`write_int16_nifti`."""
+    import nibabel as nib
+
+    img = nib.load(str(path))
+    slope, inter = img.dataobj.slope, img.dataobj.inter  # a loaded image's header no longer holds them
+    slope = 1.0 if slope is None or not np.isfinite(slope) else float(slope)
+    inter = 0.0 if inter is None or not np.isfinite(inter) else float(inter)
+    raw = np.asarray(img.dataobj.get_unscaled())
+    return int16_decode(raw, slope, inter), np.asarray(img.affine, dtype=float)
+
+
+def _jsonable(obj: Any) -> Any:
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, np.generic):
+        return obj.item()
+    if isinstance(obj, Path):
+        return str(obj)
+    raise TypeError("not JSON serialisable: %s" % type(obj).__name__)
+
+
+def params_hash(params: Any) -> str:
+    """Short stable hash of step parameters (and TR): the cache key part that changes with them."""
+    import hashlib
+    import json
+
+    text = json.dumps(params, sort_keys=True, default=_jsonable)
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
+
+
 class FmriController:
     """Everything the tab does, independent of Tk (``app`` supplies ``viewer_api``)."""
 
@@ -388,6 +486,7 @@ class FmriController:
         self.block_events: List[Row] = []
         self.discarded = 0
         self.preproc_motion: Optional[np.ndarray] = None
+        self._pp_key: Optional[str] = None  # cache key of the Preprocessed data in memory
         # long actions
         self.running: Optional[str] = None
         self.progress: Tuple[str, float] = ("", 0.0)
@@ -609,6 +708,7 @@ class FmriController:
         self.block_events = []
         self.discarded = 0
         self.preproc_motion = None
+        self._pp_key = None
         self.data_kind = "Raw"
         self.remove_tab_layers()
         # results belong to one image: no cache across scans (saved files stay on disk)
@@ -624,12 +724,145 @@ class FmriController:
         if had:
             self.set_status("another image: Preprocessed/Averaged data and results discarded, Data is Raw")
 
+    # ---- file cache (Preprocessed / Averaged of each scan; int16 NIfTI, see int16_encode)
+    def cache_available(self) -> bool:
+        return callable(getattr(getattr(self.app, "viewer_api", None), "cache_dir", None))
+
+    def _dataset_id(self) -> str:
+        """Text that names the opened dataset (its path), or "" when the viewer does not tell."""
+        api = self.api
+        path = getattr(api, "dataset_path", None)
+        if path is None:
+            obj: Any = api
+            for attr in ("_ctl", "state", "dataset", "path"):
+                obj = getattr(obj, attr, None)
+                if obj is None:
+                    break
+            path = obj
+        return str(path) if path is not None else ""
+
+    def scan_cache_folder(self) -> Optional[Path]:
+        """Cache folder of the shown scan (``cache_dir("fmri") / <dataset-hash> / scan<id>_reco<id>``).
+
+        None when the viewer has no ``cache_dir`` (older viewer) or it fails: the tab then works without a cache.
+        """
+        fn = getattr(getattr(self.app, "viewer_api", None), "cache_dir", None)
+        if not callable(fn):
+            return None
+        try:
+            root = Path(fn(CACHE_NAME))
+            api = self.api
+            if self.external:
+                ident = "external:%s" % (self.nifti_path or getattr(api, "scan_id", ""))
+                leaf = "external"
+            else:
+                ident = self._dataset_id()
+                leaf = "scan%s_reco%s" % (getattr(api, "scan_id", None), getattr(api, "reco_id", None))
+            return root / params_hash({"dataset": ident}) / leaf
+        except Exception as exc:  # noqa: BLE001 - never break the tab for the cache
+            logging.getLogger(__name__).warning("fmri cache folder: %s", exc)
+            return None
+
+    def _mask_key(self) -> Any:
+        return [list(self.mask_sel) if self.mask_sel else None, self.mask_value,
+                str(self.mask_path) if self.mask_path else None]
+
+    def cache_files(self, kind: str, folder: Optional[Path] = None) -> List[Path]:
+        """Cached NIfTI files of ``kind`` ("preprocessed" / "averaged") of the shown scan, newest first."""
+        folder = folder if folder is not None else self.scan_cache_folder()
+        if folder is None or not folder.is_dir():
+            return []
+        files = [f for f in folder.glob("%s_*.nii" % kind) if f.with_suffix(".json").is_file()]
+        return sorted(files, key=lambda f: f.stat().st_mtime, reverse=True)
+
+    @staticmethod
+    def _cache_paths(folder: Path, kind: str, key: str) -> Tuple[Path, Path]:
+        return folder / ("%s_%s.nii" % (kind, key)), folder / ("%s_%s.json" % (kind, key))
+
+    @staticmethod
+    def _cache_write(folder: Path, kind: str, key: str, data: np.ndarray, affine: Any, tr: float,
+                     meta: Dict[str, Any]) -> None:
+        import json
+
+        folder.mkdir(parents=True, exist_ok=True)
+        nii, js = FmriController._cache_paths(folder, kind, key)
+        write_int16_nifti(nii, data, affine, tr)
+        tmp = js.with_name(js.name + ".part")
+        tmp.write_text(json.dumps(dict(meta, version=CACHE_VERSION, kind=kind, key=key, tr=tr),
+                                  default=_jsonable, indent=1))
+        tmp.replace(js)
+
+    @staticmethod
+    def _cache_read(nii: Path) -> Tuple[np.ndarray, Dict[str, Any]]:
+        import json
+
+        data, _affine = read_int16_nifti(nii)
+        meta = json.loads(nii.with_suffix(".json").read_text())
+        return data, meta
+
+    def _cache_note(self, folder: Optional[Path]) -> str:
+        if folder is None:
+            return "no cache: this viewer has no cache folder" if not self.cache_available() else "no cache"
+        return ""
+
+    def _read_cached_preprocessed(self, nii: Path) -> Tuple[np.ndarray, List[dict]]:
+        data, meta = self._cache_read(nii)
+        record = list(meta.get("record", []))
+        for st in record:
+            if st.get("name") == "motion" and st.get("params") is not None:
+                st["params"] = np.asarray(st["params"], dtype=float)
+        return data, record
+
+    def _read_cached_averaged(self, nii: Path) -> Dict[str, Any]:
+        data, meta = self._cache_read(nii)
+        res = dict(meta.get("result", {}))
+        res["data"] = data
+        if "time" in res:
+            res["time"] = np.asarray(res["time"], dtype=float)
+        return res
+
+    def _cached_labels(self) -> Dict[str, Path]:
+        out: Dict[str, Path] = {}
+        if self.preprocessed is None:
+            files = self.cache_files("preprocessed")
+            if files:
+                out["Preprocessed (cached)"] = files[0]
+        if self.averaged is None:
+            files = self.cache_files("averaged")
+            if files:
+                out["Averaged (cached)"] = files[0]
+        return out
+
+    def _use_cached(self, label: str) -> None:
+        path = self._cached_labels().get(label)
+        if path is None:
+            raise ValueError("data: %s does not exist, expected one of %s" % (label, ", ".join(self.available_data())))
+        if label.startswith("Preprocessed"):
+            data, record = self._read_cached_preprocessed(path)
+            self.preprocessed = data
+            self._pp_key = path.stem.split(_, 1)[1]
+            self.pipeline_record = record
+            self.discarded = sum(int(st["n"]) for st in record if st["name"] == "discard")
+            self.averaged = None
+            self.block_events = []
+            self.preproc_motion = next((np.asarray(st["params"], dtype=float) for st in record
+                                        if st["name"] == "motion"), None)
+            self.data_kind = "Preprocessed"
+            self.show_derived(self.preprocessed, "Preprocessed")
+        else:
+            self.averaged = self._read_cached_averaged(path)
+            self.block_events = []
+            self.data_kind = "Averaged"
+            self.show_derived(self.averaged["data"], "Averaged")
+        self.set_status("%s: read from the cache" % label.split(" ")[0])
+
     def available_data(self) -> List[str]:
         out = ["Raw"]
         if self.preprocessed is not None:
             out.append("Preprocessed")
         if self.averaged is not None:
             out.append("Averaged")
+        out.extend(self._cached_labels())
         return out
 
     def select_data(self, kind: str) -> None:
@@ -637,6 +870,10 @@ class FmriController:
         if kind not in self.available_data():
             raise ValueError("data: %s does not exist yet, expected one of %s"
                              % (kind, ", ".join(self.available_data())))
+        if kind.endswith("(cached)"):
+            self._use_cached(kind)
+            self.on_change("data")
+            return
         self.data_kind = kind
         if kind == "Raw":
             self.close_derived()
@@ -1079,8 +1316,21 @@ class FmriController:
                     "highpass": "high-pass filter", "bandpass": "band-pass filter",
                     "regress": "nuisance regression", "smooth": "smoothing"}
         n_left = n_vol - sum(int(st["n"]) for st in steps if st["name"] == "discard")  # discard runs first
+        folder = self.scan_cache_folder()
+        key = params_hash({"kind": "preprocessed", "steps": steps, "tr": tr, "mask": self._mask_key()})
+        note0 = self._cache_note(folder)
 
-        def job(progress: Callable[[str, float], None], cancel: threading.Event) -> Tuple[Any, List[dict]]:
+        def job(progress: Callable[[str, float], None], cancel: threading.Event) -> Tuple[Any, List[dict], str, str]:
+            if folder is not None:
+                nii = self._cache_paths(folder, "preprocessed", key)[0]
+                if nii.is_file() and nii.with_suffix(".json").is_file():
+                    try:
+                        progress("reading cache", 0.5)
+                        cdata, crec = self._read_cached_preprocessed(nii)
+                        return cdata, crec, "from the cache", key
+                    except Exception as exc:  # noqa: BLE001 - recompute
+                        logging.getLogger(__name__).warning("fmri cache read: %s", exc)
+
             def shown(label: str, frac: float) -> None:
                 i = min(int(frac * n_steps), n_steps - 1)
                 if label == "motion":
@@ -1091,13 +1341,26 @@ class FmriController:
                 else:
                     progress("%s (%d/%d)" % (label_of.get(label, label), min(i + 1, n_steps), n_steps), frac)
 
-            return preprocess.run_pipeline(data, tr, steps, voxel_size=vox,
-                                           mask=preprocess.intensity_mask(data), motion=motion,
-                                           progress=shown, cancel=cancel)
+            out, record = preprocess.run_pipeline(data, tr, steps, voxel_size=vox,
+                                                  mask=preprocess.intensity_mask(data), motion=motion,
+                                                  progress=shown, cancel=cancel)
+            note = note0
+            if folder is not None:
+                try:
+                    progress("writing cache", 0.95)
+                    self._cache_write(folder, "preprocessed", key, np.asarray(out), affine, tr,
+                                      {"record": record, "discarded": sum(int(st["n"]) for st in record
+                                                                           if st["name"] == "discard"),
+                                       "n_volumes": int(np.shape(out)[3])})
+                    note = "cached"
+                except Exception as exc:  # noqa: BLE001 - nothing breaks without the cache
+                    note = "cache not written: %s" % exc
+            return out, record, note, key
 
-        def done(res: Tuple[Any, List[dict]]) -> None:
-            out, record = res
+        def done(res: Tuple[Any, List[dict], str, str]) -> None:
+            out, record, note, ckey = res
             self.preprocessed = np.asarray(out)
+            self._pp_key = ckey
             self.pipeline_record = record
             self.discarded = sum(int(st["n"]) for st in record if st["name"] == "discard")
             self.averaged = None
@@ -1109,7 +1372,7 @@ class FmriController:
                 self.on_change("motion")
             self.data_kind = "Preprocessed"
             self.show_derived(self.preprocessed, "Preprocessed")
-            self._done_status("Preprocessed: %s" % ", ".join(n for n in names))
+            self._done_status("Preprocessed: %s%s" % (", ".join(n for n in names), " (%s)" % note if note else ""))
             self.on_change("data")
 
         return self.job("Preprocess", job, done)
@@ -1124,11 +1387,13 @@ class FmriController:
     def run_average(self, opts: Dict[str, Any]) -> threading.Thread:
         """Image-level epoch average of the chosen data; the averaged 4D is shown with show_derived."""
         tr = self.need_tr(opts)
-        self.raw_image()
+        affine = self.raw_image()[1]
         if not self.events:
             self.set_status(EVENTS_MSG)
             raise ValueError(EVENTS_MSG)
         data, shift = self._average_source()
+        from_pp = self.preprocessed is not None and self.data_kind != "Raw"
+        pp_key = self._pp_key if from_pp else None
         cond = opts.get("condition")
         rows = [r for r in self.events if not cond or cond == "all" or str(r["trial_type"]) == cond]
         if not rows:
@@ -1139,8 +1404,23 @@ class FmriController:
         durations = sorted(float(r["duration"]) for r in rows)
         duration = durations[len(durations) // 2]
         um = self.user_mask(np.shape(data))
+        folder = self.scan_cache_folder()
+        key = params_hash({"kind": "averaged", "source": pp_key if from_pp else "raw", "cond": cond or "all",
+                           "pre": pre, "post": post, "percent": percent, "tr": tr, "shift": shift,
+                           "events": [[float(r["onset"]), float(r["duration"]), str(r["trial_type"])]
+                                      for r in rows], "mask": self._mask_key()})
+        note0 = self._cache_note(folder)
 
         def job(progress: Callable[[str, float], None], cancel: threading.Event) -> Dict[str, Any]:
+            if folder is not None:
+                nii = self._cache_paths(folder, "averaged", key)[0]
+                if nii.is_file() and nii.with_suffix(".json").is_file():
+                    try:
+                        progress("reading cache", 0.5)
+                        cres = self._read_cached_averaged(nii)
+                        return dict(cres, _note="from the cache")
+                    except Exception as exc:  # noqa: BLE001 - recompute
+                        logging.getLogger(__name__).warning("fmri cache read: %s", exc)
             res = epochs.image_epoch_average(data, onsets, tr, pre=pre, post=post, percent=percent,
                                              progress=progress, cancel=cancel)
             if res["n_events"] == 0:
@@ -1149,15 +1429,28 @@ class FmriController:
                 avg = np.asarray(res["data"], dtype=float).copy()
                 avg[~um] = np.nan
                 res = dict(res, data=avg)
-            return res
+            res = dict(res, pre=pre, post=post, condition=cond or "all", duration=duration, percent=percent)
+            note = note0
+            if folder is not None:
+                try:
+                    progress("writing cache", 0.95)
+                    self._cache_write(folder, "averaged", key, np.asarray(res["data"]), affine, tr,
+                                      {"result": {k: v for k, v in res.items() if k != "data"},
+                                       "n_events": res["n_events"]})
+                    note = "cached"
+                except Exception as exc:  # noqa: BLE001 - nothing breaks without the cache
+                    note = "cache not written: %s" % exc
+            return dict(res, _note=note)
 
         def done(res: Dict[str, Any]) -> None:
-            res = dict(res, pre=pre, post=post, condition=cond or "all", duration=duration, percent=percent)
+            res = dict(res)
+            note = res.pop("_note", "")
             self.averaged = res
             self.block_events = []
             self.data_kind = "Averaged"
             self.show_derived(res["data"], "Averaged")
-            self._done_status("%d events averaged, %d skipped" % (res["n_events"], res["n_skipped"]))
+            self._done_status("%d events averaged, %d skipped%s" % (res["n_events"], res["n_skipped"],
+                                                                    " (%s)" % note if note else ""))
             self.on_change("data")
 
         return self.job("Average", job, done)
@@ -1801,7 +2094,7 @@ def _line_plot(canvas: Any, series: Sequence[Tuple[np.ndarray, np.ndarray, Optio
     canvas.delete("all")
     w = int(canvas.winfo_reqwidth()) if not canvas.winfo_width() > 1 else int(canvas.winfo_width())
     h = int(canvas.winfo_reqheight()) if not canvas.winfo_height() > 1 else int(canvas.winfo_height())
-    m = 28
+    ml, mr, mt, mb = 46, 10, 20, 22  # y labels left of the plot area, x labels under it
     xs = [np.asarray(s[0], float) for s in series if len(s[0])]
     if not xs:
         canvas.create_text(w // 2, h // 2, text=title or "no data")
@@ -1824,20 +2117,20 @@ def _line_plot(canvas: Any, series: Sequence[Tuple[np.ndarray, np.ndarray, Optio
         y1 = y0 + 1.0
 
     def px(x: float) -> float:
-        return m + (x - x0) / (x1 - x0) * (w - 2 * m)
+        return ml + (x - x0) / (x1 - x0) * max(w - ml - mr, 1)
 
     def py(y: float) -> float:
-        return h - m - (y - y0) / (y1 - y0) * (h - 2 * m)
+        return h - mb - (y - y0) / (y1 - y0) * max(h - mt - mb, 1)
 
-    canvas.create_rectangle(m, m, w - m, h - m, outline="#888")
-    canvas.create_text(w // 2, 10, text=title)
-    canvas.create_text(m, h - 10, text="%.3g" % x0, anchor="w")
-    canvas.create_text(w - m, h - 10, text="%.3g" % x1, anchor="e")
-    canvas.create_text(4, h - m, text="%.3g" % y0, anchor="sw")
-    canvas.create_text(4, m, text="%.3g" % y1, anchor="nw")
+    canvas.create_rectangle(ml, mt, w - mr, h - mb, outline="#888")
+    canvas.create_text(w // 2, 9, text=title)
+    canvas.create_text(ml, h - mb + 3, text="%.3g" % x0, anchor="nw")
+    canvas.create_text(w - mr, h - mb + 3, text="%.3g" % x1, anchor="ne")
+    canvas.create_text(ml - 4, h - mb, text="%.3g" % y0, anchor="se")
+    canvas.create_text(ml - 4, mt, text="%.3g" % y1, anchor="ne")
     for xm in marks:
         if x0 <= xm <= x1:
-            canvas.create_line(px(xm), m, px(xm), h - m, fill="#d33", dash=(2, 2))
+            canvas.create_line(px(xm), mt, px(xm), h - mb, fill="#d33", dash=(2, 2))
     for x, y, band, colour in series:
         x = np.asarray(x, float)
         y = np.asarray(y, float)
@@ -2035,26 +2328,24 @@ class FmriViewerHook:
 
         def action(parent_: Any, row: int, text: str, command: Callable[[], Any],
                    gate: Optional[Callable[[], bool]] = None, hint: Any = None) -> None:
-            """Primary button (right-aligned, same place on every sub-tab) and its progress line."""
+            """ONE action row: [progress bar (stretches) | step text | primary button | Cancel], buttons right."""
             f = ttk.Frame(parent_)
-            f.grid(row=row, column=0, sticky="ew", padx=4, pady=(4, 0))
+            f.grid(row=row, column=0, sticky="ew", padx=4, pady=(4, 2))
             f.columnconfigure(0, weight=1)
-            b = ttk.Button(f, text=text, command=command)
-            b.grid(row=0, column=1, sticky="e")
-            run_buttons.append((b, gate))
-            if hint is not None:
-                ttk.Label(f, textvariable=hint, foreground=GREY, wraplength=440, justify="right").grid(
-                    row=1, column=0, columnspan=2, sticky="e")
-            p = ttk.Frame(parent_)
-            p.grid(row=row + 1, column=0, sticky="ew", padx=4, pady=(0, 2))
-            bar = ttk.Progressbar(p, maximum=100, length=140)
-            bar.pack(side="left")
+            bar = ttk.Progressbar(f, maximum=100)
+            bar.grid(row=0, column=0, sticky="ew", padx=(0, 4))
             var = tk.StringVar(value="")
-            ttk.Label(p, textvariable=var, width=32, anchor="w").pack(side="left", padx=4)
-            cancel = ttk.Button(p, text="Cancel", width=8, command=ctl.cancel)
-            cancel.pack(side="right")
+            ttk.Label(f, textvariable=var, width=26, anchor="w").grid(row=0, column=1, sticky="w", padx=4)
+            b = ttk.Button(f, text=text, command=command)
+            b.grid(row=0, column=2, sticky="e", padx=2)
+            cancel = ttk.Button(f, text="Cancel", width=8, command=ctl.cancel)
+            cancel.grid(row=0, column=3, sticky="e", padx=(2, 0))
             cancel.state(["disabled"])
+            run_buttons.append((b, gate))
             prog_widgets.append((bar, var, cancel))
+            if hint is not None:
+                ttk.Label(f, textvariable=hint, foreground=GREY, wraplength=440, justify="left").grid(
+                    row=1, column=0, columnspan=4, sticky="w")
 
         def on_label(parent_: Any, prefix: str) -> None:
             var = tk.StringVar(value="%s on: Raw" % prefix)
@@ -2192,7 +2483,7 @@ class FmriViewerHook:
         gf = scrolled("GLM")
         on_label(gf, "GLM")
         mf = frame(gf, "Model", 1)
-        mtext = tk.Text(mf, height=7, width=60, wrap="word", state="disabled")
+        mtext = tk.Text(mf, height=7, width=20, wrap="word", state="disabled")
         mtext.grid(row=0, column=0, sticky="ew")
         mf.columnconfigure(0, weight=1)
         hf = frame(gf, "HRF and design", 2)
@@ -2242,10 +2533,19 @@ class FmriViewerHook:
             row=8, column=0, columnspan=4, sticky="w", **PAD)
         ttk.Label(hf, text="Contrasts (one per line: name: v1 v2 ...)").grid(
             row=5, column=0, columnspan=4, sticky="w", **PAD)
-        ctext = tk.Text(hf, height=3, width=40)
+        ctext = tk.Text(hf, height=3, width=20)
         ctext.grid(row=6, column=0, columnspan=4, sticky="ew", **PAD)
-        hrf_canvas = tk.Canvas(hf, width=300, height=80, background="white")
-        hrf_canvas.grid(row=7, column=0, columnspan=4, sticky="w", **PAD)
+        hrf_canvas = tk.Canvas(hf, width=300, height=140, background="white")
+        hrf_canvas.grid(row=7, column=0, columnspan=4, sticky="ew", **PAD)
+        for c_ in range(4):
+            hf.columnconfigure(c_, weight=1)
+        hrf_curve: List[Any] = []
+
+        def draw_hrf(_e: Any = None) -> None:
+            if hrf_curve:
+                _line_plot(hrf_canvas, [(hrf_curve[0], hrf_curve[1], None, _COLOURS[0])], "HRF")
+
+        hrf_canvas.bind("<Configure>", draw_hrf)
 
         def glm_opts(layers: Optional[List[str]] = None) -> Dict[str, Any]:
             cons = []
@@ -2271,7 +2571,8 @@ class FmriViewerHook:
                 text = "\n".join(lines)
                 tr = ctl.tr if ctl.tr else 1.0
                 t, h = ctl.hrf_curve(opts, tr)
-                _line_plot(hrf_canvas, [(t, h, None, _COLOURS[0])], "HRF")
+                hrf_curve[:] = [t, h]
+                draw_hrf()
             except Exception as exc:  # noqa: BLE001 - a half-typed number
                 text = "model: %s" % exc
             mtext.configure(state="normal")
@@ -2418,27 +2719,36 @@ class FmriViewerHook:
         action(qf, 2, "Run QC", lambda: guarded(lambda: ctl.run_qc(
             {"radius_mm": num(radius, 5.0), "motion_correct": bool(mc_qc.get())})))
         qrf = frame(qf, "Results", 4)
-        fdc = tk.Canvas(qrf, width=420, height=110, background="white")
+        qrf.columnconfigure(0, weight=1)
+        fdc = tk.Canvas(qrf, width=200, height=110, background="white")
         fdc.grid(row=0, column=0, sticky="ew")
-        dvc = tk.Canvas(qrf, width=420, height=110, background="white")
+        dvc = tk.Canvas(qrf, width=200, height=110, background="white")
         dvc.grid(row=1, column=0, sticky="ew")
-        qtext = tk.Text(qrf, height=6, width=50)
+        qtext = tk.Text(qrf, height=6, width=20)
         qtext.grid(row=2, column=0, sticky="ew")
         ttk.Button(qrf, text="Carpet", command=lambda: guarded(lambda: show_carpet())).grid(
             row=3, column=0, sticky="e", **PAD)
 
-        def draw_qc() -> None:
+        def draw_qc_plots(_e: Any = None) -> None:
             r = ctl.qc_result
             if r is None:
                 return
-            n = len(r["dvars"])
-            t = np.arange(n)
+            t = np.arange(len(r["dvars"]))
             marks = [float(i) for i in r["spikes"]]
             if r["fd"] is not None:
                 _line_plot(fdc, [(t, r["fd"], None, _COLOURS[0])], "FD (mm)", marks)
             else:
                 _line_plot(fdc, [], "FD: load motion parameters")
             _line_plot(dvc, [(t, r["dvars"], None, _COLOURS[1])], "DVARS (std)", marks)
+
+        fdc.bind("<Configure>", draw_qc_plots)
+        dvc.bind("<Configure>", draw_qc_plots)
+
+        def draw_qc() -> None:
+            r = ctl.qc_result
+            if r is None:
+                return
+            draw_qc_plots()
             qtext.delete("1.0", "end")
             s = r["summary"]
             qtext.insert("end", "spikes: %s\n" % (", ".join(map(str, r["spikes"])) or "none"))
