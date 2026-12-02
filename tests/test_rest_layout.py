@@ -79,7 +79,6 @@ def test_restrict_on_is_nan_outside_the_mask_and_off_finite_everywhere(tmp_path)
 
 def test_layers_default_styles_and_selection(tmp_path):
     ctl = _pre(tmp_path)
-    calls = _fake_set_overlay(_lay(ctl))
     ctl.run_rest({"metrics": ["alff", "falff", "seed_fc"], "seed": "crosshair"})
     ctl.wait()
     assert ctl.rest_keys() == ["alff", "falff", "seed_fc"]
@@ -99,7 +98,10 @@ def test_layers_default_styles_and_selection(tmp_path):
     assert set(ctl.rest_layers) == {"falff", "alff"}
     ctl.rest_set("alff", show=False)
     assert set(ctl.rest_layers) == {"falff"} and len(lay.overlays) == 1
-    assert calls
+    name, vol, fields = lay.overlays[ctl.rest_layers["falff"]][:3]
+    st = ctl.rest_style["falff"]
+    assert name == "RS fALFF" and vol.shape == SHAPE[:3] and st["show"] is True
+    assert fields.get("cmap", st["cmap"]) == st["cmap"] and st["vmin"] < st["vmax"]
 
 
 def test_row_edits_apply_to_their_own_layer_only(tmp_path):
