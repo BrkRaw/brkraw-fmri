@@ -136,6 +136,10 @@ def test_glm_adds_layers_off_main_thread(ctl):
     assert ctl.compute_threads and threading.get_ident() not in ctl.compute_threads
     layers = ctl.app.viewer_api.layers.overlays
     names = sorted(v[0] for v in layers.values())
+    assert names == ["GLM t: stim"]  # only the t map of the first contrast is a layer by default
+    assert "stim:z" in ctl.glm_maps and "model:r2" in ctl.glm_maps  # every map is computed
+    ctl.update_layers(["stim:t", "stim:z", "stim:beta", "stim:p"], threshold=2.0, cmap="hot")
+    names = sorted(v[0] for v in layers.values())
     assert names == ["GLM beta: stim", "GLM p: stim", "GLM t: stim", "GLM z: stim"]
     z = [v[1] for v in layers.values() if v[0] == "GLM z: stim"][0]
     assert z[4, 4, 2] > 3
@@ -143,8 +147,8 @@ def test_glm_adds_layers_off_main_thread(ctl):
     # a second run replaces the layers
     ctl.run_glm({})
     ctl.wait()
-    assert len(layers) == 4
-    assert "GLM z: stim" in {v[0] for v in layers.values()}
+    assert len(layers) == 1
+    assert "GLM t: stim" in {v[0] for v in layers.values()}
 
 
 def test_glm_bad_contrast_reports_error(ctl):
@@ -177,22 +181,33 @@ def test_average_follows_crosshair_event(ctl):
     assert ctl.app.viewer_api.events.subs == {}
 
 
-def test_resting_state_adds_metric_layers(ctl, tmp_path):
-    ctl.run_rest({"discard": 2, "detrend": 1, "bandpass": True, "low": 0.01, "high": 0.1,
-                  "smooth": 0, "metrics": ["alff", "falff", "reho", "fc_strength", "seed_fc"],
+def test_resting_state_refuses_raw_data(ctl):
+    with pytest.raises(ValueError, match="Preprocess first"):
+        ctl.run_rest({"metrics": ["alff"]})
+    assert ctl.status == viewer.REST_MSG
+
+
+def test_resting_state_calculates_maps_and_view_switches(tmp_path):
+    ctl = derived_ctl(tmp_path)
+    ctl.run_preprocess({"discard": 2, "detrend": 1})
+    ctl.wait()
+    assert ctl.data_kind == "Preprocessed"
+    ctl.run_rest({"low": 0.01, "high": 0.1, "metrics": ["alff", "falff", "reho", "fc_strength", "seed_fc"],
                   "reho_neighbours": 7, "seed": "crosshair"})
     ctl.wait()
     assert threading.get_ident() not in ctl.compute_threads
-    names = sorted(v[0] for v in ctl.app.viewer_api.layers.overlays.values())
-    assert names == ["Rest alff", "Rest falff", "Rest fcstrength", "Rest reho: n7",
-                     "Rest seedfc: crosshair"]
-    assert [s["name"] for s in ctl.pipeline_record] == ["discard", "detrend", "bandpass"]
-
-
-def test_resting_state_needs_motion_for_nuisance(ctl):
-    ctl.run_rest({"nuisance": 6, "metrics": ["alff"]})
-    ctl.wait()
-    assert ctl.status.startswith("error")
+    assert not ctl.app.viewer_api.layers.overlays  # calculation only: nothing becomes a layer
+    assert ctl.rest_view_names() == ["Data", "ALFF", "fALFF", "ReHo", "FC strength", "seed FC"]
+    api = ctl.app.viewer_api
+    ctl.rest_view("ALFF")
+    assert api.derived[-1][0] == "ALFF" and api.derived[-1][1].shape == SHAPE[:3]
+    ctl.rest_view("ReHo")
+    assert api.derived[-1][0] == "ReHo"
+    ctl.rest_view("Data")
+    assert api.closed == 1
+    names = {p.name for p in ctl.save(only="rest")}
+    assert names == {"sub-01_bold_alff.nii.gz", "sub-01_bold_falff.nii.gz", "sub-01_bold_desc-n7_reho.nii.gz",
+                     "sub-01_bold_fcstrength.nii.gz", "sub-01_bold_desc-crosshair_seedfc.nii.gz"}
 
 
 def test_motion_loading(tmp_path):
@@ -320,7 +335,10 @@ def test_build_tab_in_tk_and_run_glm(tmp_path):
         tab = viewer.hook.build_tab(root, app)
         tab.pack()
         ctl = tab.fmri_controller
-        assert len(app.viewer_api.events.subs) == 5
+        nb = [w for w in _walk(tab) if w.winfo_class() == "TNotebook"][0]
+        assert [nb.tab(i, "text") for i in range(len(nb.tabs()))] == [
+            "Preprocess", "Paradigm", "Average", "GLM", "Resting state", "QC"]
+        assert len(app.viewer_api.events.subs) == 7
         ctl.tr = TR
         ctl.generate_blocks(20.0, 20.0, 20.0, 5, "stim")
         root.update()
@@ -387,17 +405,17 @@ def test_qc_with_motion_correction_and_save(tmp_path):
     assert text.splitlines()[0].split("\t")[:7] == ["volume", "tx", "ty", "tz", "rx", "ry", "rz"]
 
 
-def test_rest_with_motion_correction_saves_motion(tmp_path):
-    ctl = viewer.FmriController(FakeApp(tmp_path, _shifted_data()))
-    ctl.tr = TR
-    ctl.tr = TR
-    ctl.run_rest({"discard": 0, "detrend": 0, "nuisance": 6, "metrics": ["alff"], "motion_correct": True,
-                  "low": 0.01, "high": 0.2})
+def test_preprocess_motion_saves_motion_and_feeds_qc(tmp_path):
+    ctl = derived_ctl(tmp_path, _shifted_data())
+    ctl.run_preprocess({"motion": True, "detrend": 1})
     ctl.wait()
     assert not ctl.status.startswith("error"), ctl.status
     assert ctl.estimated_motion.shape == (6, 6)
-    assert ctl.pipeline_record[0]["name"] == "motion_correct"
+    assert [st["name"] for st in ctl.pipeline_record] == ["motion", "detrend"]
     assert "sub-01_bold_motion.tsv" in {p.name for p in ctl.save()}
+    ctl.run_qc({})  # QC on the Preprocessed data uses the motion parameters from Preprocess
+    ctl.wait()
+    assert ctl.qc_result["fd"] is not None
 
 
 def _write_nifti(path, data, affine, tr=None):
@@ -452,7 +470,7 @@ def test_nifti_opens_external_and_results_become_layers(tmp_path):
     ctl.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})
     ctl.wait()
     names = sorted(v[0] for v in ctl.app.viewer_api.layers.overlays.values())
-    assert names == ["GLM beta: stim", "GLM p: stim", "GLM t: stim", "GLM z: stim"]
+    assert names == ["GLM t: stim"]
     ts, title = ctl.timeseries("crosshair")
     assert title == "voxel 4,4,2" and ts.mean() > 100.5
 
@@ -842,3 +860,265 @@ def test_window_average_refuses_without_events(tmp_path):
     ctl = label_ctl(tmp_path)
     with pytest.raises(ValueError):
         ctl.compute_window({"source": "crosshair"})
+
+
+# ---------------------------------------------------------------- v0.3 tab: preprocess, average, GLM, rest
+class DerivedAPI(LabelAPI):
+    """LabelAPI with show_derived / close_derived like brkraw-viewer's viewer_api."""
+
+    def __init__(self, data, out):
+        super().__init__(data, out)
+        self.derived = []
+        self.closed = 0
+        self.derived_name = None
+
+    def show_derived(self, data, affine, *, name, tr=None):
+        self.derived.append((name, np.asarray(data), tr))
+        self.derived_name = name
+        self.events.emit("derived_shown", name=name)
+
+    def close_derived(self):
+        self.closed += 1
+        self.derived_name = None
+        self.events.emit("derived_closed")
+
+
+def derived_ctl(tmp_path, data=None, events=True):
+    app = FakeApp(tmp_path)
+    app.viewer_api = DerivedAPI(make_data() if data is None else data, tmp_path)
+    c = viewer.FmriController(app)
+    c.tr = TR
+    c.attach()
+    if events:
+        c.generate_blocks(20.0, 20.0, 20.0, 5, "stim")
+    return c
+
+
+def test_preprocess_runs_selected_steps_in_order_and_reports_progress(tmp_path, monkeypatch):
+    ctl = derived_ctl(tmp_path, _shifted_data())
+    labels = []
+    orig = viewer.preprocess.run_pipeline
+
+    def spy(data, tr, steps, **kw):
+        prog = kw.pop("progress")
+        return orig(data, tr, steps, progress=lambda lab, f: (labels.append(lab), prog(lab, f)), **kw)
+
+    monkeypatch.setattr(viewer.preprocess, "run_pipeline", spy)
+    ctl.run_preprocess({"smooth": 2.0, "detrend": 1, "motion": True, "discard": 1})  # order is fixed
+    assert ctl.running == "Preprocess"
+    ctl.wait()
+    assert ctl.running is None
+    assert [st["name"] for st in ctl.pipeline_record] == ["discard", "motion", "detrend", "smooth"]
+    assert labels[0] == "discard" and "motion" in labels and labels[-1] == "done"
+    assert ctl.progress[1] == 1.0
+    api = ctl.app.viewer_api
+    assert api.derived[-1][0] == "Preprocessed" and api.derived[-1][1].shape[3] == 5
+    assert ctl.data_kind == "Preprocessed" and ctl.discarded == 1
+    assert ctl.available_data() == ["Raw", "Preprocessed"]
+    assert ctl.shift_seconds() == pytest.approx(TR)
+
+
+def test_preprocess_needs_a_step_and_filter_units(tmp_path):
+    ctl = derived_ctl(tmp_path)
+    with pytest.raises(ValueError, match="at least one"):
+        ctl.run_preprocess({})
+    steps = ctl.preprocess_steps({"filter": "highpass", "highpass": 100.0, "highpass_unit": "s"})
+    assert steps == [{"name": "highpass", "cutoff_hz": pytest.approx(0.01)}]
+    steps = ctl.preprocess_steps({"filter": "bandpass", "low": 0.02, "high": 0.2, "nuisance": 6})
+    assert [s["name"] for s in steps] == ["bandpass", "regress"]
+
+
+def test_preprocess_progress_text_names_volumes(tmp_path, monkeypatch):
+    ctl = derived_ctl(tmp_path, _shifted_data())
+    texts = []
+    orig = viewer.FmriController.job
+
+    def spy(self, name, fn, done):
+        def wrapped(progress, cancel):
+            return fn(lambda lab, f: (texts.append(lab), progress(lab, f)), cancel)
+        return orig(self, name, wrapped, done)
+
+    monkeypatch.setattr(viewer.FmriController, "job", spy)
+    ctl.run_preprocess({"motion": True})
+    ctl.wait()
+    assert any(t.startswith("motion correction ") and t.endswith("/6") for t in texts), texts
+
+
+def test_cancel_stops_the_running_action(tmp_path, monkeypatch):
+    ctl = derived_ctl(tmp_path, _shifted_data())
+    orig = viewer.preprocess.run_pipeline
+
+    def cancelling(data, tr, steps, **kw):
+        ctl.cancel()
+        return orig(data, tr, steps, **kw)
+
+    monkeypatch.setattr(viewer.preprocess, "run_pipeline", cancelling)
+    ctl.run_preprocess({"motion": True})
+    ctl.wait()
+    assert ctl.running is None and ctl.preprocessed is None
+    assert ctl.status == "Preprocess cancelled"
+    assert ctl.data_kind == "Raw"
+
+
+def test_other_actions_are_refused_while_one_runs(tmp_path, monkeypatch):
+    ctl = derived_ctl(tmp_path)
+    gate = threading.Event()
+    orig = viewer.preprocess.run_pipeline
+
+    def slow(*a, **kw):
+        gate.wait(10)
+        return orig(*a, **kw)
+
+    monkeypatch.setattr(viewer.preprocess, "run_pipeline", slow)
+    ctl.run_preprocess({"detrend": 1})
+    with pytest.raises(ValueError, match="Preprocess is running"):
+        ctl.run_glm({})
+    gate.set()
+    ctl.wait()
+    assert ctl.running is None
+    ctl.run_glm({})
+    ctl.wait()
+    assert ctl.results
+
+
+def test_average_shows_averaged_image_and_fills_single_block(tmp_path):
+    ctl = derived_ctl(tmp_path)
+    ctl.run_average({"pre": 2.0, "post": 20.0, "condition": "all", "percent": True})
+    ctl.wait()
+    api = ctl.app.viewer_api
+    name, avg, _tr = api.derived[-1]
+    assert name == "Averaged" and avg.shape == SHAPE[:3] + (12,)
+    assert ctl.status == "5 events averaged, 0 skipped"
+    assert ctl.data_kind == "Averaged" and list(ctl.averaged["time"][[0, 1]]) == [-2.0, 0.0]
+    assert avg[4, 4, 2, 6] > 3.0  # % change during the block at the active voxel
+    ctl.glm_on_averaged_block()
+    assert ctl.block_events == [{"onset": 2.0, "duration": 20.0, "trial_type": "block"}]
+    ctl.run_glm({"contrasts": [{"name": "block", "vector": "1"}]})
+    ctl.wait()
+    assert not ctl.status.startswith("error"), ctl.status
+    assert "block:t" in ctl.glm_maps
+
+
+def test_average_and_glm_need_events(tmp_path):
+    ctl = derived_ctl(tmp_path, events=False)
+    for call in (ctl.run_average, ctl.run_glm):
+        with pytest.raises(ValueError, match="Add events in Paradigm"):
+            call({})
+    assert ctl.status == viewer.EVENTS_MSG
+    ctl.run_qc({})  # QC, Preprocess and Resting state never need events
+    ctl.wait()
+    assert ctl.qc_result is not None
+
+
+def test_onsets_shift_by_discarded_volumes(tmp_path):
+    ctl = derived_ctl(tmp_path)
+    ctl.run_preprocess({"discard": 4})
+    ctl.wait()
+    assert ctl.events[0]["onset"] == 20.0  # Paradigm keeps seconds from the start of the acquired run
+    assert ctl.shifted_events()[0]["onset"] == pytest.approx(20.0 - 4 * TR)
+    ctl.run_glm({})
+    ctl.wait()
+    assert ctl.glm_events_used[0]["onset"] == pytest.approx(12.0)
+    ctl.select_data("Raw")
+    assert ctl.shifted_events()[0]["onset"] == 20.0
+
+
+def test_glm_model_text_changes_with_peak(tmp_path):
+    ctl = derived_ctl(tmp_path)
+    canon = "\n".join(ctl.describe_glm_model({}))
+    custom = "\n".join(ctl.describe_glm_model({"peak": 8.0, "derivatives": "time", "ar1": True}))
+    assert "SPM canonical" in canon and "peak 6 s" in canon
+    assert "peak 8 s" in custom and "(custom)" in custom and "stim_derivative" in custom
+    assert "AR(1) prewhitening: on" in custom
+    t6, h6 = ctl.hrf_curve({}, 1.0)
+    t8, h8 = ctl.hrf_curve({"peak": 8.0}, 1.0)
+    assert t8[np.argmax(h8)] > t6[np.argmax(h6)]
+
+
+def test_update_layers_adds_only_the_checked_maps(tmp_path):
+    ctl = derived_ctl(tmp_path)
+    ctl.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})
+    ctl.wait()
+    lay = ctl.app.viewer_api.layers
+    assert ctl.map_keys() == ["stim:beta", "stim:se", "stim:t", "stim:z", "stim:p", "stim:-log10p",
+                              "model:r2", "model:residual_sd"]
+    n = lay.n
+    ctl.update_layers(["stim:t", "model:r2"])
+    assert lay.n == n + 1  # only r2 was added; t stayed
+    assert sorted(v[0] for v in lay.overlays.values()) == ["GLM r2", "GLM t: stim"]
+    ctl.update_layers(["model:r2"])  # unchecking t removes just that layer
+    assert [v[0] for v in lay.overlays.values()] == ["GLM r2"]
+    assert len(ctl.results) == len(ctl.glm_maps)  # nothing was refitted or dropped
+
+
+def test_save_writes_every_glm_map_not_only_layers(tmp_path):
+    ctl = derived_ctl(tmp_path)
+    ctl.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})
+    ctl.wait()
+    names = {p.name for p in ctl.save()}
+    for want in ("desc-stim_t", "desc-stim_z", "desc-stim_p", "desc-stim_beta", "desc-stim_se", "r2", "residual_sd"):
+        assert "sub-01_bold_%s.nii.gz" % want in names, want
+
+
+def test_time_plot_sends_data_and_fit_entries(tmp_path):
+    ctl = derived_ctl(tmp_path)
+    with pytest.raises(ValueError, match="run it first"):
+        ctl.show_time_plot()
+    ctl.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})
+    ctl.wait()
+    assert ctl.show_time_plot("crosshair", per_condition=True) is True
+    (call,) = ctl.app.viewer_api.plots.calls
+    assert [e["name"] for e in call["entries"]] == ["data", "fitted model", "fit: stim"]
+    assert len(call["x"]) == SHAPE[3] and call["x"][1] == TR
+    data, fit = call["entries"][0]["mean"], call["entries"][1]["mean"]
+    assert np.corrcoef(data, fit)[0, 1] > 0.8
+    ctl.make_clusters({"contrast": "stim", "map": "z", "threshold": 5.0, "min_size": 1})
+    ctl.wait()
+    assert ctl.show_time_plot("cluster", 1) is True
+    assert ctl.app.viewer_api.plots.calls[-1]["entries"][0]["name"] == "data"
+
+
+def test_layers_of_the_previous_image_are_removed_automatically(tmp_path):
+    ctl = derived_ctl(tmp_path)
+    api = ctl.app.viewer_api
+    mine = api.layers.add_overlay(np.zeros(SHAPE[:3]), AFFINE, name="user layer", kind="image")
+    ctl.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})
+    ctl.wait()
+    ctl.make_clusters({"contrast": "stim", "map": "z", "threshold": 5.0, "min_size": 1})
+    ctl.wait()
+    assert len(api.layers.overlays) == 3
+    assert all(ctl.layer_tags[lid] is not None for lid in ctl.map_layers.values())
+    api.scan_id = 9
+    api.events.emit("scan_changed", scan_id=9, reco_id=1)
+    assert list(api.layers.overlays) == [mine]  # the user's layer stays, ours are gone
+    assert ctl.results and ctl.map_layers == {} and ctl.cluster_layer is None  # results stay in memory
+    ctl.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})
+    ctl.wait()
+    assert len(api.layers.overlays) == 2
+    ctl.show_derived(np.zeros(SHAPE), "Other")  # another image is shown
+    assert list(api.layers.overlays) == [mine]
+    ctl.run_glm({})
+    ctl.wait()
+    api.events.emit("viewer_invalidated")
+    assert list(api.layers.overlays) == [mine]
+
+
+def test_working_data_resets_when_another_scan_is_shown(tmp_path):
+    ctl = derived_ctl(tmp_path)
+    ctl.run_preprocess({"detrend": 1})
+    ctl.wait()
+    assert ctl.data_kind == "Preprocessed"
+    ctl.app.viewer_api.events.emit("scan_changed", scan_id=2, reco_id=1)
+    assert ctl.data_kind == "Raw" and ctl.preprocessed is None and ctl.available_data() == ["Raw"]
+
+
+def test_old_viewer_without_show_derived_falls_back_to_a_layer(tmp_path):
+    ctl = label_ctl(tmp_path)
+    ctl.generate_blocks(20.0, 20.0, 20.0, 5, "stim")
+    ctl.run_preprocess({"detrend": 1})
+    ctl.wait()
+    assert "no show_derived" in ctl.status or "Preprocessed" in ctl.status
+    assert [v[0] for v in ctl.app.viewer_api.layers.overlays.values()] == ["Preprocessed (mean)"]
+    ctl.run_preprocess({"detrend": 1})
+    ctl.wait()
+    assert len(ctl.app.viewer_api.layers.overlays) == 1  # a re-run replaces it
