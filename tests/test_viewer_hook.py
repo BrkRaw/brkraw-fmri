@@ -1176,3 +1176,109 @@ def test_raw_and_back_keeps_data_and_rest_data_view_shows_preprocessed(tmp_path)
     ctl.rest_view("Data")
     assert len(api.derived) == n + 1 and api.derived[-1][0] == "Preprocessed"
     assert ctl.preprocessed is not None
+
+
+# ---- tab fixes (WI-0169)
+def test_cutoff_other_unit():
+    assert viewer.cutoff_other_unit(128, "s") == "128 s = 0.0078 Hz"
+    assert viewer.cutoff_other_unit(0.0078, "Hz") == "0.0078 Hz = 128 s"
+    assert viewer.cutoff_other_unit(0, "s") == "" and viewer.cutoff_other_unit("x", "s") == ""
+
+
+def test_event_cycles_and_highpass_warning():
+    ev = [{"onset": o, "duration": 30.0, "trial_type": "a"} for o in (0, 60, 120)]
+    ev += [{"onset": 10.0, "duration": 5.0, "trial_type": "b"}]
+    cyc = viewer.event_cycles(ev, run_end=100.0)
+    assert cyc == {"a": 60.0, "b": 90.0}
+    assert viewer.event_cycles(ev) == {"a": 60.0}
+    assert viewer.highpass_warning(60.0, {"a": 60.0}) == (
+        "cutoff 60 s may remove the task signal (cycle 60 s); use >= 120 s")
+    assert viewer.highpass_warning(120.0, {"a": 60.0}) is None
+    assert viewer.highpass_warning(60.0, {}) is None
+
+
+def test_hrf_option_and_layer_cmaps():
+    assert viewer.hrf_option("block (boxcar, no HRF)") == "none"
+    assert viewer.hrf_option("double-gamma") == "double-gamma"
+    assert tuple(viewer.layer_cmaps(None))[:2] == ("gray", "hot")
+    assert viewer.layer_cmaps(type("A", (), {"LAYER_CMAPS": ("x", "y")})()) == ("x", "y")
+
+
+def test_task_cycles_and_applied_highpass(tmp_path):
+    ctl = viewer.FmriController(FakeApp(tmp_path))
+    ctl.tr = TR
+    assert ctl.task_cycles() == {}
+    ctl.generate_blocks(20.0, 20.0, 20.0, 5, "stim")
+    assert ctl.task_cycles() == {"stim": 40.0}
+    assert ctl.applied_highpass() is None
+    ctl.preprocessed = np.zeros((2, 2, 2, 3))
+    ctl.data_kind = "Preprocessed"
+    ctl.pipeline_record = [{"name": "highpass", "cutoff_hz": 1.0 / 128.0}]
+    assert abs(ctl.applied_highpass() - 128.0) < 1e-9
+
+
+def test_block_hrf_forces_no_derivatives(tmp_path):
+    ctl = viewer.FmriController(FakeApp(tmp_path))
+    lines = ctl.describe_glm_model({"hrf": "none", "derivatives": "time"},
+                                   [{"onset": 0, "duration": 5, "trial_type": "a"}])
+    assert lines[0] == "block regressor (boxcar), no HRF convolution"
+    assert not any("derivative" in ln for ln in lines)
+
+
+@gui
+def test_tab_fixes_in_tk(tmp_path):
+    tk = pytest.importorskip("tkinter")
+    from tkinter import ttk
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip("no display: %s" % exc)
+    try:
+        tab = viewer.hook.build_tab(root, FakeApp(tmp_path))
+        tab.pack()
+        ctl, v = tab.fmri_controller, tab.fmri_vars
+        ctl.tr = TR
+        root.update()
+        # 1 hint and Run state follow the events table live
+        assert "needs events" in v["avg_hint"].get()
+        ctl.add_event(10.0, 10.0, "stim")
+        root.update()
+        assert v["avg_hint"].get() == ""
+        ctl.remove_events([0])
+        root.update()
+        assert "needs events" in v["avg_hint"].get()
+        # 3 block model disables the HRF fields and forces derivatives none
+        v["derivatives"].set("time")
+        v["hrf"].set(viewer.HRF_BLOCK)
+        root.update()
+        assert v["derivatives"].get() == "none"
+        assert all(str(w.cget("state")) == "disabled" for w in v["hrf_fields"])
+        assert str(v["derivatives_box"].cget("state")) == "disabled"
+        assert "disabled" in v["reset_button"].state()
+        opts = tab.fmri_glm_opts()
+        assert opts["hrf"] == "none" and opts["derivatives"] == "none"
+        v["hrf"].set(viewer.HRF_DOUBLE_GAMMA)
+        root.update()
+        assert str(v["hrf_fields"][0].cget("state")) == "normal"
+        # 4 live other unit and cycle warning
+        v["pp"]["cutoff"].set("128")
+        assert v["pp_cutoff_conv"].get() == "128 s = 0.0078 Hz"
+        v["glm"]["drift"].set("60")
+        assert v["drift_conv"].get() == "60 s = 0.017 Hz"
+        ctl.generate_blocks(0.0, 30.0, 30.0, 4, "stim")
+        v["pp"]["filt"].set("high-pass")
+        v["pp"]["cutoff"].set("60")
+        root.update()
+        assert "may remove the task signal" in v["pp_warning"].get()
+        assert "use >= 120 s" in v["status"].get()
+        assert "may remove the task signal" in v["drift_hint"].get()
+        # 5 colour map is a read-only drop-down
+        combos = [w for w in _walk(tab) if w.winfo_class() == "TCombobox"
+                  and str(w.cget("textvariable")) == str(v["cmap"])]
+        assert len(combos) == 1 and str(combos[0].cget("state")) == "readonly"
+        assert tuple(combos[0].cget("values")) == viewer.layer_cmaps(None)
+        # 6 averaged button disabled until an average exists
+        assert "disabled" in v["avg_glm_button"].state()
+    finally:
+        root.destroy()

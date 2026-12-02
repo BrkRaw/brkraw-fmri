@@ -191,3 +191,11 @@ def test_calculate_keys_progress_cancel():
     assert set(out2) == {"alff"}
     with pytest.raises(Cancelled):
         metrics.calculate(d, 2.0, mask, cancel=_cancelled())
+
+
+def test_describe_hrf_tolerance_and_block_model_text():
+    assert glm.describe_hrf(ratio=0.1667).endswith("(SPM canonical)")
+    assert glm.describe_hrf(ratio=0.17).endswith("(custom)")
+    assert glm.describe_hrf(undershoot=15).endswith("(custom)")
+    lines = glm.describe_model(["a", "drift1", "constant"], hrf_model="none")
+    assert lines[0] == "block regressor (boxcar), no HRF convolution"
