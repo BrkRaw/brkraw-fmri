@@ -4182,7 +4182,7 @@ class FmriViewerHook:
             "run_glm": run_glm_gui, "notebook": nb, "min_size": cl_min, "cluster_auto": cl_auto,
             "niseg": ns, "niseg_note": ns_note, "niseg_result": ns_res, "niseg_opts": ns_opts,
             "niseg_model_box": ns_model_box, "niseg_device_box": ns_device_box, "niseg_refresh_match": refresh_niseg_match, "pp_opts": pp_opts, "mask_box": mask_box, "marker_box": marker_box,
-            "marker_mode": marker_var, "data_var": data_var, "report_format": rep_fmt}
+            "marker_mode": marker_var, "tr_var": tr_var, "data_var": data_var, "report_format": rep_fmt}
         root.fmri_glm_opts = glm_opts  # type: ignore[attr-defined]
 
         # ---- wiring

@@ -83,7 +83,7 @@ def test_run_in_two_subtabs_reports_to_one_progress_bar(tmp_path):
     root, tab, _app = _build(tmp_path)
     try:
         v, ctl = tab.fmri_vars, tab.fmri_controller
-        ctl.tr = TR
+        v["tr_var"].set(str(TR))
         _select(root, v, "Preprocess")
         assert v["shared_run"].cget("text") == "Run"
         _select(root, v, "QC")
