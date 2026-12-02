@@ -38,6 +38,13 @@ environment as the viewer; install niseg and its models there (models are looked
 The mask becomes a label layer, usable as **Mask** elsewhere, and a mask QC line reports the volume (mm3),
 the number of connected components and the fraction of the largest component.
 
+With the **Underlay** input (enabled once an underlay is chosen in the viewer Layers box), the option
+**Match functional resolution (nearest)** becomes available when the underlay grid differs from the functional
+grid. Off: niseg runs on the underlay at its native resolution and the mask is resampled to the functional
+grid with nearest neighbour. On: the underlay is first resampled with nearest neighbour onto the functional
+grid and niseg runs on that image. A hint shows both grids; the QC line states `input=underlay` and
+`resample=native` or `nearest-to-functional`.
+
 ## Paradigm
 
 The event table (`onset`, `duration`, `trial_type`). Add or remove rows, **Generate blocks** (first onset,

@@ -13,7 +13,7 @@ import numpy as np
 from . import Cancelled, clusters
 
 __all__ = ["DEVICES", "DISABLED_MSG", "available", "device_support", "mask_qc", "models", "needs_torch", "predict",
-           "qc_line", "resample_nearest", "settings", "torch_available"]
+           "qc_line", "resample_nearest", "resample_image_nearest", "grids_differ", "grid_text", "settings", "torch_available"]
 
 DEVICES = ("cpu", "gpu")
 DISABLED_MSG = 'niseg is not installed: pip install "brkraw-fmri[niseg]" (or install niseg in this environment)'
@@ -157,9 +157,8 @@ def predict(image3d: np.ndarray, affine: Any, *, model: Any, device: str = "cpu"
     return data > 0, record
 
 
-def resample_nearest(mask: np.ndarray, src_affine: Any, dst_shape: Sequence[int], dst_affine: Any) -> np.ndarray:
-    """Nearest-neighbour resampling of a 3D bool mask from its grid to another through the affines."""
-    m = np.asarray(mask).astype(bool)
+def _resample(vol: np.ndarray, src_affine: Any, dst_shape: Sequence[int], dst_affine: Any) -> np.ndarray:
+    m = np.asarray(vol)
     shape = tuple(int(s) for s in dst_shape[:3])
     ii, jj, kk = np.meshgrid(*[np.arange(s, dtype=float) for s in shape], indexing="ij")
     ijk = np.stack([ii.ravel(), jj.ravel(), kk.ravel(), np.ones(ii.size)])
@@ -168,9 +167,35 @@ def resample_nearest(mask: np.ndarray, src_affine: Any, dst_shape: Sequence[int]
     ok = np.ones(src.shape[1], dtype=bool)
     for ax in range(3):
         ok &= (src[ax] >= 0) & (src[ax] < m.shape[ax])
-    out = np.zeros(src.shape[1], dtype=bool)
+    out = np.zeros(src.shape[1], dtype=m.dtype)
     out[ok] = m[src[0][ok], src[1][ok], src[2][ok]]
     return out.reshape(shape)
+
+
+def resample_nearest(mask: np.ndarray, src_affine: Any, dst_shape: Sequence[int], dst_affine: Any) -> np.ndarray:
+    """Nearest-neighbour resampling of a 3D bool mask from its grid to another through the affines."""
+    return _resample(np.asarray(mask).astype(bool), src_affine, dst_shape, dst_affine)
+
+
+def resample_image_nearest(image: np.ndarray, src_affine: Any, dst_shape: Sequence[int],
+                           dst_affine: Any) -> np.ndarray:
+    """Nearest-neighbour resampling of a 3D image (float32) onto another grid; voxels outside the source are 0."""
+    return _resample(np.asarray(image, dtype=np.float32), src_affine, dst_shape, dst_affine)
+
+
+def grids_differ(shape_a: Sequence[int], affine_a: Any, shape_b: Sequence[int], affine_b: Any,
+                 tol: float = 1e-4) -> bool:
+    """True when two grids differ in shape[:3] or in affine beyond ``tol``."""
+    if tuple(int(v) for v in shape_a[:3]) != tuple(int(v) for v in shape_b[:3]):
+        return True
+    a, b = np.asarray(affine_a, dtype=float), np.asarray(affine_b, dtype=float)
+    return a.shape != b.shape or bool(np.abs(a - b).max() > tol)
+
+
+def grid_text(shape: Sequence[int], affine: Any) -> str:
+    """``8x8x4 @ 2x2x3 mm`` for a grid."""
+    vox = np.sqrt((np.asarray(affine, dtype=float)[:3, :3] ** 2).sum(axis=0))
+    return "%s @ %s mm" % ("x".join(str(int(v)) for v in shape[:3]), "x".join("%.3g" % v for v in vox))
 
 
 def mask_qc(mask: np.ndarray, voxel_size: Sequence[float]) -> Dict[str, Any]:

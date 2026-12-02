@@ -1589,6 +1589,8 @@ class FmriController:
             under = self.underlay_image()
             if under is None:
                 raise ValueError("underlay: got none, expected an anatomical image shown in the viewer")
+        match = bool(opts.get("niseg_match_func", False)) and under is not None and niseg_mod.grids_differ(
+            under[0].shape, under[1], np.shape(data), affine)
         folder = self.scan_cache_folder()
         did = self._data_id()
         shape3 = tuple(int(v) for v in np.shape(data)[:3])
@@ -1604,7 +1606,10 @@ class FmriController:
             digest = hashlib.sha256(np.ascontiguousarray(img, dtype=np.float32).tobytes()).hexdigest()[:16]
             key = "mask-" + params_hash({"input": source, "model": st["model"], "device": st["device"],
                                          "image": digest, "grid": [list(shape3),
-                                                                    np.asarray(affine, dtype=float).tolist()]}, 8)
+                                                                    np.asarray(affine, dtype=float).tolist()],
+                                         "match_func": match,
+                                         "src_grid": None if under is None else [
+                                             list(under[0].shape), np.asarray(under[1], dtype=float).tolist()]}, 8)
             paths = self._niseg_paths(folder, did, key)
             if paths is not None and paths[0].is_file() and paths[1].is_file():
                 try:
@@ -1615,12 +1620,18 @@ class FmriController:
                         return cached, crec, "from the cache"
                 except Exception as exc:  # noqa: BLE001 - recompute
                     logging.getLogger(__name__).warning("fmri cache read (mask): %s", exc)
+            if match:
+                progress("resampling the underlay to the functional grid", 0.05)
+                img = niseg_mod.resample_image_nearest(img, iaff, shape3, affine)
+                iaff = affine
             mask, rec = niseg_mod.predict(img, iaff, model=st["model"], device=st["device"], cancel=cancel,
                                           progress=progress)
-            if under is not None:
+            if under is not None and not match:
                 progress("resampling to the functional grid", 0.93)
                 mask = niseg_mod.resample_nearest(mask, iaff, shape3, affine)
             rec = dict(rec, input=source, qc=niseg_mod.mask_qc(mask, vox))
+            if under is not None:
+                rec["resample"] = "nearest-to-functional" if match else "native"
             note = self._cache_note(folder)
             if paths is not None:
                 try:
@@ -1652,6 +1663,8 @@ class FmriController:
             self.mask_sel = ("layer", lid, "brain (niseg)")
             self.mask_value = None
             qc_text = niseg_mod.qc_line(rec["qc"] if "qc" in rec else niseg_mod.mask_qc(mask, vox))
+            if rec.get("input") == "underlay":
+                qc_text += "; input=underlay, resample=%s" % rec.get("resample", "native")
             self._done_status("Brain mask (niseg)%s; Mask set to brain (niseg); %s"
                               % (" (%s)" % note if note else "", qc_text))
             self.on_change("source")
@@ -3290,7 +3303,7 @@ class FmriViewerHook:
         ns_cfg = ctl.niseg_settings()
         ns = {"model": tk.StringVar(value=""),
               "device": tk.StringVar(value=ns_cfg["device"] if ns_cfg["device"] in niseg_mod.DEVICES else "cpu"),
-              "input": tk.StringVar(value=NISEG_INPUTS[0])}
+              "input": tk.StringVar(value=NISEG_INPUTS[0]), "match": tk.BooleanVar(value=False)}
         ns_note = tk.StringVar(value="" if ns_ok else ns_why)
         ns_res = tk.StringVar(value="")
         ns_models: List[Tuple[str, str, str, str]] = []
@@ -3316,14 +3329,20 @@ class FmriViewerHook:
         ttk.Label(nmf, text="input").grid(row=1, column=2, sticky="e", **PAD)
         ns_input_box = ttk.Combobox(nmf, textvariable=ns["input"], values=NISEG_INPUTS, width=14, state="readonly")
         ns_input_box.grid(row=1, column=3, sticky="w", **PAD)
+        ns_match_box = ttk.Checkbutton(nmf, text="Match functional resolution (nearest)", variable=ns["match"])
+        ns_match_box.grid(row=2, column=0, columnspan=4, sticky="w", **PAD)
+        ns_grid_note = tk.StringVar(value="")
+        ttk.Label(nmf, textvariable=ns_grid_note, foreground=GREY, wraplength=440, justify="left").grid(
+            row=3, column=0, columnspan=4, sticky="w", **PAD)
         ttk.Label(nmf, textvariable=ns_note, foreground=GREY, wraplength=440, justify="left").grid(
-            row=2, column=0, columnspan=4, sticky="w", **PAD)
+            row=4, column=0, columnspan=4, sticky="w", **PAD)
         ns_gpu_ok = ns_ok and niseg_mod.device_support()[0]
         ns_mdl = {m[0]: m for m in ns_models}
 
         def ns_opts() -> Dict[str, Any]:
             return {"niseg_model": ns["model"].get(), "niseg_device": ns["device"].get(),
-                    "niseg_input": "underlay" if ns["input"].get() == NISEG_INPUTS[1] else "mean"}
+                    "niseg_input": "underlay" if ns["input"].get() == NISEG_INPUTS[1] else "mean",
+                    "niseg_match_func": bool(ns["match"].get())}
 
         def refresh_niseg(*_a: Any) -> None:
             notes = [ns_base] if not ns_refs else []
@@ -3340,8 +3359,30 @@ class FmriViewerHook:
             ns_device_box.state(["!disabled"] if ns_ok else ["disabled"])
             ns_model_box.state(["!disabled"] if ns_ok and ns_refs else ["disabled"])
             ns_input_box.state(["!disabled"] if ns_ok else ["disabled"])
+            refresh_niseg_match()
+
+        def refresh_niseg_match(*_a: Any) -> None:
+            usable, grid_msg = False, ""
+            if ns["input"].get() == NISEG_INPUTS[1]:
+                try:
+                    under = ctl.underlay_image()
+                    fdata, faff = ctl.raw_image()
+                except Exception:  # noqa: BLE001 - no data yet
+                    under, fdata, faff = None, None, None
+                if under is None:
+                    grid_msg = "choose an underlay in the viewer Layers box"
+                elif niseg_mod.grids_differ(under[0].shape, under[1], np.shape(fdata), faff):
+                    usable = True
+                    grid_msg = "underlay %s; functional %s" % (niseg_mod.grid_text(under[0].shape, under[1]),
+                                                              niseg_mod.grid_text(np.shape(fdata), faff))
+            ns_grid_note.set(grid_msg)
+            if not usable:
+                ns["match"].set(False)
+            ns_match_box.state(["!disabled"] if ns_ok and usable else ["disabled"])
 
         ns["model"].trace_add("write", refresh_niseg)
+        ns["input"].trace_add("write", refresh_niseg_match)
+        ns_input_box.bind("<<ComboboxSelected>>", refresh_niseg_match, add="+")
         refresh_niseg()
         action(nsf, 1, "Run", lambda: guarded(lambda: ctl.run_niseg(ns_opts())),
                gate=lambda: ns_ok and bool(ns["model"].get()))
@@ -3966,7 +4007,7 @@ class FmriViewerHook:
             "tp_source": tp_src, "tp_number": tp_idx, "tp_box": tp_box, "find_clusters": find_clusters_gui,
             "run_glm": run_glm_gui, "notebook": nb, "min_size": cl_min, "cluster_auto": cl_auto,
             "niseg": ns, "niseg_note": ns_note, "niseg_result": ns_res, "niseg_opts": ns_opts,
-            "niseg_model_box": ns_model_box, "niseg_device_box": ns_device_box, "pp_opts": pp_opts, "mask_box": mask_box, "marker_box": marker_box,
+            "niseg_model_box": ns_model_box, "niseg_device_box": ns_device_box, "niseg_match_box": ns_match_box, "niseg_refresh_match": refresh_niseg_match, "pp_opts": pp_opts, "mask_box": mask_box, "marker_box": marker_box,
             "marker_mode": marker_var, "data_var": data_var, "report_format": rep_fmt}
         root.fmri_glm_opts = glm_opts  # type: ignore[attr-defined]
 
