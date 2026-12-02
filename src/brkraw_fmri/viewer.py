@@ -24,7 +24,8 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 
 import numpy as np
 
-from . import Cancelled, clusters, epochs, glm, metrics, motion as motion_mod, outputs, paradigm, preprocess, qc
+from . import (Cancelled, clusters, epochs, glm, metrics, motion as motion_mod, niseg as niseg_mod, outputs,
+               paradigm, preprocess, qc)
 
 logger = logging.getLogger("brkraw_fmri.viewer")
 
@@ -39,6 +40,7 @@ EVENTS_MSG = "Add events in Paradigm (task analysis only)"
 REST_MSG = "Preprocess first (or choose Preprocessed data)"
 DATA_KINDS = ("Raw", "Motion corrected", "Preprocessed", "Averaged")
 MARKER_MODES = ("bands", "lines", "off")
+NISEG_INPUTS = ("temporal mean", "underlay")
 SEM_NAME = "Averaged SEM"
 MC_NAME = "Motion corrected"
 REPORT_MSG = "QC reports need matplotlib: pip install 'brkraw-fmri[report]'"
@@ -505,6 +507,8 @@ class FmriController:
         self.glm_kind: Optional[str] = None  # the data the last GLM ran on
         self.inputs: Dict[str, str] = {}  # per action: the data it runs on (empty = default)
         self.marker_mode = "bands"  # paradigm markers on plots sent to the viewer: bands | lines | off
+        self.niseg_layer: Optional[str] = None  # the label layer of the last brain mask
+        self.niseg_record: Optional[Dict[str, Any]] = None
         self.cluster_extent: Optional[Dict[str, Any]] = None  # last auto min size (k, fwhm_vox, n_sim ...)
         self.extent_text = ""
         # long actions
@@ -1277,13 +1281,14 @@ class FmriController:
     def remove_tab_layers(self) -> None:
         """Remove every layer this tab added (GLM maps, QC maps, clusters); others stay."""
         ids = list(self.map_layers.values()) + list(self.layer_ids) + list(self.layer_tags)
-        ids += [x for x in (self.cluster_layer, self.derived_layer) if x]
+        ids += [x for x in (self.cluster_layer, self.derived_layer, self.niseg_layer) if x]
         for lid in dict.fromkeys(ids):
             self.remove_layer(lid)
         self.map_layers = {}
         self.layer_ids = []
         self.cluster_layer = None
         self.derived_layer = None
+        self.niseg_layer = None
         self.layer_tags = {}
 
     def close_derived(self) -> None:
@@ -1483,6 +1488,12 @@ class FmriController:
     def preprocess_steps(self, opts: Dict[str, Any]) -> List[dict]:
         """Selected steps in their fixed order (discard, motion, detrend, filter, regress, smooth)."""
         steps: List[dict] = []
+        if opts.get("niseg"):
+            st = self.niseg_settings(opts)
+            if not (st["python"] and st["model"]):
+                raise ValueError(niseg_mod.DISABLED_MSG)
+            steps.append({"name": "niseg", "input": str(opts.get("niseg_input", "mean")), "model": st["model"],
+                          "device": st["device"]})
         if opts.get("discard"):
             steps.append({"name": "discard", "n": int(opts["discard"])})
         if opts.get("motion"):
@@ -1516,8 +1527,158 @@ class FmriController:
             raise ValueError("steps: got none, expected at least one preprocessing step")
         return steps
 
+    # ---- brain mask (niseg subprocess)
+    def _brkraw_config(self) -> Dict[str, Any]:
+        try:
+            from brkraw.core import config as config_core
+            cfg = config_core.resolve_config(root=None) or {}
+            return cfg if isinstance(cfg, dict) else {}
+        except Exception:  # noqa: BLE001 - config is optional
+            return {}
+
+    def niseg_settings(self, opts: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
+        """python, model, device: the brkraw config (fmri.niseg.*), each overridden by a non-empty field
+        of ``opts`` (niseg_python, niseg_model, niseg_device)."""
+        out = niseg_mod.settings(self._brkraw_config())
+        for key in ("python", "model", "device"):
+            val = (opts or {}).get("niseg_" + key)
+            if isinstance(val, str) and val.strip():
+                out[key] = val.strip()
+        return out
+
+    def niseg_enabled(self, opts: Optional[Dict[str, Any]] = None) -> bool:
+        st = self.niseg_settings(opts)
+        return bool(st["python"] and st["model"])
+
+    def underlay_image(self) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """The anatomical underlay shown in the viewer as (3D array, affine), None when there is none
+        (needs ``viewer_api.get_underlay``)."""
+        fn = getattr(self.api, "get_underlay", None)
+        if not callable(fn):
+            return None
+        res = fn()
+        if res is None:
+            return None
+        arr, aff = np.asarray(res[0], dtype=float), np.asarray(res[1], dtype=float)
+        if arr.ndim == 4:
+            arr = arr.mean(axis=3)
+        return (arr, aff) if arr.ndim == 3 else None
+
+    def _niseg_paths(self, folder: Optional[Path], did: Optional[str], key: str) -> Optional[Tuple[Path, Path]]:
+        if folder is None or did is None:
+            return None
+        return folder / ("%s_%s.npy" % (did, key)), folder / ("%s_%s.json" % (did, key))
+
+    def run_niseg(self, opts: Dict[str, Any], then: Optional[Callable[[], Any]] = None) -> threading.Thread:
+        """Brain mask with niseg: the input is the temporal mean of the Raw scan, or the underlay
+        (``niseg_input`` = "underlay"; the mask is resampled to the functional grid). The result becomes the
+        label layer "brain (niseg)" and the Mask choice; ``then`` runs after it."""
+        import hashlib
+        import json
+        import os
+        import tempfile
+        import time
+
+        st = self.niseg_settings(opts)
+        if not (st["python"] and st["model"]):
+            self.set_status(niseg_mod.DISABLED_MSG)
+            raise ValueError(niseg_mod.DISABLED_MSG)
+        data, affine = self.raw_image()
+        source = str(opts.get("niseg_input", "mean") or "mean")
+        if source not in ("mean", "underlay"):
+            raise ValueError("niseg input: got %r, expected mean or underlay" % source)
+        under = None
+        if source == "underlay":
+            under = self.underlay_image()
+            if under is None:
+                raise ValueError("underlay: got none, expected an anatomical image shown in the viewer")
+        folder = self.scan_cache_folder()
+        did = self._data_id()
+        shape3 = tuple(int(v) for v in np.shape(data)[:3])
+        vox = voxel_size_from_affine(affine)
+        timeout = opts.get("niseg_timeout")
+
+        def job(progress: Callable[[str, float], None], cancel: threading.Event
+                ) -> Tuple[np.ndarray, Dict[str, Any], str]:
+            progress("preparing image", 0.02)
+            if under is not None:
+                img, iaff = under
+            else:
+                img, iaff = np.asarray(data, dtype=float).mean(axis=3), affine
+            digest = hashlib.sha256(np.ascontiguousarray(img, dtype=np.float32).tobytes()).hexdigest()[:16]
+            key = "mask-" + params_hash({"input": source, "model": st["model"], "device": st["device"],
+                                         "image": digest, "grid": [list(shape3),
+                                                                    np.asarray(affine, dtype=float).tolist()]}, 8)
+            paths = self._niseg_paths(folder, did, key)
+            if paths is not None and paths[0].is_file() and paths[1].is_file():
+                try:
+                    progress("reading cache", 0.5)
+                    cached = np.load(str(paths[0])).astype(bool)
+                    crec = json.loads(paths[1].read_text())["record"]
+                    if cached.shape == shape3:
+                        return cached, crec, "from the cache"
+                except Exception as exc:  # noqa: BLE001 - recompute
+                    logging.getLogger(__name__).warning("fmri cache read (mask): %s", exc)
+            with tempfile.TemporaryDirectory(prefix="fmri-niseg-") as wd:
+                mask, rec = niseg_mod.run(img, iaff, python=st["python"], model=st["model"], device=st["device"],
+                                          workdir=wd, timeout=timeout, cancel=cancel, progress=progress)
+            if under is not None:
+                progress("resampling to the functional grid", 0.93)
+                mask = niseg_mod.resample_nearest(mask, iaff, shape3, affine)
+            rec = dict(rec, input=source, qc=niseg_mod.mask_qc(mask, vox))
+            note = self._cache_note(folder)
+            if paths is not None:
+                try:
+                    progress("writing cache", 0.97)
+                    paths[0].parent.mkdir(parents=True, exist_ok=True)
+                    tmp = paths[0].with_name(paths[0].name + ".part")
+                    with open(tmp, "wb") as fh:
+                        np.save(fh, mask.astype(np.uint8))
+                    os.replace(tmp, paths[0])
+                    tmpj = paths[1].with_name(paths[1].name + ".part")
+                    tmpj.write_text(json.dumps({"kind": "mask", "key": key, "data_id": did, "record": rec,
+                                                "created": time.time()}, default=_jsonable, indent=1))
+                    tmpj.replace(paths[1])  # the JSON goes last
+                    note = "cached"
+                except Exception as exc:  # noqa: BLE001 - nothing breaks without the cache
+                    note = "cache not written: %s" % exc
+            return mask, rec, note
+
+        def done(res: Tuple[np.ndarray, Dict[str, Any], str]) -> None:
+            mask, rec, note = res
+            self.remove_layer(self.niseg_layer)
+            lid = self.add_tagged(np.asarray(mask).astype(np.int32), affine, name="brain (niseg)", kind="label",
+                                  editable=True)
+            set_name = getattr(self.api, "set_label_name", None)
+            if callable(set_name):
+                set_name(lid, 1, "brain")
+            self.niseg_layer = lid
+            self.niseg_record = rec
+            self.mask_sel = ("layer", lid, "brain (niseg)")
+            self.mask_value = None
+            qc_text = niseg_mod.qc_line(rec["qc"] if "qc" in rec else niseg_mod.mask_qc(mask, vox))
+            self._done_status("Brain mask (niseg)%s; Mask set to brain (niseg); %s"
+                              % (" (%s)" % note if note else "", qc_text))
+            self.on_change("source")
+            if then is not None:
+                then()
+
+        return self.job("Brain mask", job, done)
+
     def run_preprocess(self, opts: Dict[str, Any]) -> threading.Thread:
-        """Run the selected steps on the Raw scan; the result becomes the Preprocessed data."""
+        """Run the selected steps on the Raw scan; the result becomes the Preprocessed data. The brain mask
+        (niseg) is the first step when ticked: it runs as its own job, then the other steps."""
+        steps = self.preprocess_steps(opts)
+        if steps[0]["name"] != "niseg":
+            return self._run_preprocess(opts)
+        rest = {k: v for k, v in opts.items() if k != "niseg"}
+        if len(steps) == 1:
+            return self.run_niseg(opts)
+        self.need_tr(opts)
+        self.preprocess_steps(rest)  # refuse bad options before the mask runs
+        return self.run_niseg(opts, then=lambda: self._run_preprocess(rest))
+
+    def _run_preprocess(self, opts: Dict[str, Any]) -> threading.Thread:
         data, affine = self.raw_image()
         tr = self.need_tr(opts)
         steps = self.preprocess_steps(opts)
@@ -2899,9 +3060,9 @@ class FmriViewerHook:
         for w_ in (mask_box, mask_help):
             w_.bind("<Enter>", lambda e: status_var.set(mask_tip))
         marker_var = tk.StringVar(value="bands")
-        ttk.Label(top, text="Plot markers").grid(row=4, column=0, sticky="w", **PAD)
-        marker_box = ttk.Combobox(top, textvariable=marker_var, values=MARKER_MODES, width=8, state="readonly")
-        marker_box.grid(row=4, column=1, sticky="w", **PAD)
+        ttk.Label(mk, text="Plot markers").pack(side="left", **PAD)
+        marker_box = ttk.Combobox(mk, textvariable=marker_var, values=MARKER_MODES, width=8, state="readonly")
+        marker_box.pack(side="left", **PAD)
         marker_box.bind("<<ComboboxSelected>>", lambda e: guarded(lambda: ctl.set_marker_mode(marker_var.get())))
         ttk.Label(top, text="View").grid(row=2, column=0, sticky="w", **PAD)
         data_box = ttk.Combobox(top, textvariable=data_var, values=("Raw",), width=18, state="readonly")
@@ -3080,7 +3241,45 @@ class FmriViewerHook:
         pp = {k: tk.StringVar(value=v) for k, v in dict(
             discard="4", ref="mean", order="1", filt="none", cutoff="128", unit="s", low="0.01", high="0.1",
             nuis="6", fwhm="0.5", norm="none").items()}
-        sf = frame(ppf, "Steps (run in this order)", 0)
+        # brain mask (niseg): the first step when ticked; fields prefilled from the brkraw config
+        ns_cfg = ctl.niseg_settings()
+        ns_on = tk.BooleanVar(value=False)
+        ns = {"python": tk.StringVar(value=ns_cfg["python"]), "model": tk.StringVar(value=ns_cfg["model"]),
+              "device": tk.StringVar(value=ns_cfg["device"] if ns_cfg["device"] in niseg_mod.DEVICES else "cpu"),
+              "input": tk.StringVar(value=NISEG_INPUTS[0])}
+        nf = frame(ppf, "Brain mask (first step)", 0)
+        ns_check = ttk.Checkbutton(nf, text="Brain mask (niseg)", variable=ns_on)
+        ns_check.grid(row=0, column=0, sticky="w", **PAD)
+        ttk.Label(nf, text="input").grid(row=0, column=1, sticky="e", **PAD)
+        ns_input_box = ttk.Combobox(nf, textvariable=ns["input"], values=NISEG_INPUTS, width=14, state="readonly")
+        ns_input_box.grid(row=0, column=2, sticky="w", **PAD)
+        ttk.Label(nf, text="device").grid(row=0, column=3, sticky="e", **PAD)
+        ttk.Combobox(nf, textvariable=ns["device"], values=niseg_mod.DEVICES, width=5,
+                     state="readonly").grid(row=0, column=4, sticky="w", **PAD)
+        ttk.Label(nf, text="niseg python").grid(row=1, column=0, sticky="w", **PAD)
+        ttk.Entry(nf, textvariable=ns["python"], width=40).grid(row=1, column=1, columnspan=4, sticky="ew", **PAD)
+        ttk.Label(nf, text="model").grid(row=2, column=0, sticky="w", **PAD)
+        ttk.Entry(nf, textvariable=ns["model"], width=40).grid(row=2, column=1, columnspan=4, sticky="ew", **PAD)
+        ns_note = tk.StringVar(value="")
+        ttk.Label(nf, textvariable=ns_note, foreground=GREY, wraplength=440, justify="left").grid(
+            row=3, column=0, columnspan=5, sticky="w", **PAD)
+
+        def ns_opts() -> Dict[str, Any]:
+            return {"niseg_python": ns["python"].get(), "niseg_model": ns["model"].get(),
+                    "niseg_device": ns["device"].get(),
+                    "niseg_input": "underlay" if ns["input"].get() == NISEG_INPUTS[1] else "mean"}
+
+        def refresh_niseg(*_a: Any) -> None:
+            ok = ctl.niseg_enabled(ns_opts())
+            if not ok:
+                ns_on.set(False)
+            ns_check.state(["!disabled"] if ok else ["disabled"])
+            ns_note.set("" if ok else niseg_mod.DISABLED_MSG)
+
+        for var_ in (ns["python"], ns["model"]):
+            var_.trace_add("write", refresh_niseg)
+        refresh_niseg()
+        sf = frame(ppf, "Steps (run in this order)", 1)
         ttk.Checkbutton(sf, text="Discard first N volumes", variable=pp_on["discard"]).grid(
             row=0, column=0, sticky="w", **PAD)
         ttk.Entry(sf, textvariable=pp["discard"], width=6).grid(row=0, column=1, sticky="w", **PAD)
@@ -3131,10 +3330,10 @@ class FmriViewerHook:
                     "nuisance": int(num(pp["nuis"], 6)) if pp_on["nuisance"].get() else 0,
                     "global_signal": bool(pp_on["glob"].get()),
                     "smooth": num(pp["fwhm"], 0.0) if pp_on["smooth"].get() else 0.0,
-                    "normalise": pp["norm"].get(), "tr": ctl.tr}
+                    "normalise": pp["norm"].get(), "tr": ctl.tr, "niseg": bool(ns_on.get()), **ns_opts()}
 
         pp_hint = tk.StringVar(value="Preprocessing applies to task and resting-state runs alike.")
-        action(ppf, 1, "Run", lambda: guarded(lambda: ctl.run_preprocess(pp_opts())), hint=pp_hint)
+        action(ppf, 2, "Run", lambda: guarded(lambda: ctl.run_preprocess(pp_opts())), hint=pp_hint)
         pp_res = tk.StringVar(value="")
         rf0 = frame(ppf, "Result", 3)
         ttk.Label(rf0, textvariable=pp_res, wraplength=440, justify="left").grid(row=0, column=0, sticky="w")
@@ -3173,7 +3372,7 @@ class FmriViewerHook:
 
         # ---- Average
         af = scrolled("Average")
-        wf = frame(af, "Epoch window", 0)
+        wf = frame(af, "Epoch window", 1)
         a_pre, a_post, a_cond = tk.StringVar(value="2"), tk.StringVar(value="20"), tk.StringVar(value="all")
         a_pct = tk.BooleanVar(value=True)
         entry(wf, "pre (s)", a_pre, 0, 0, 6)
@@ -3191,11 +3390,11 @@ class FmriViewerHook:
                     "percent": bool(a_pct.get()), "tr": ctl.tr}
 
         avg_hint = tk.StringVar(value="")
-        action(af, 1, "Run", lambda: guarded(lambda: ctl.run_average(avg_opts())), has_events, hint=avg_hint)
+        action(af, 2, "Run", lambda: guarded(lambda: ctl.run_average(avg_opts())), has_events, hint=avg_hint)
         arf = frame(af, "Result", 3)
         avg_var = tk.StringVar(value="")
         ttk.Label(arf, textvariable=avg_var, wraplength=440, justify="left").grid(row=0, column=0, sticky="w")
-        input_box(af, "average", 2)
+        input_box(af, "average", 0)
 
         # ---- GLM
         gf = page("GLM model")
@@ -3750,6 +3949,8 @@ class FmriViewerHook:
             "results_hint": res_hint_label, "results_hint_text": res_hint, "results_body": results_frame, "contrast": cl_con, "map": cl_map,
             "tp_source": tp_src, "tp_number": tp_idx, "tp_box": tp_box, "find_clusters": find_clusters_gui,
             "run_glm": run_glm_gui, "notebook": nb, "min_size": cl_min, "cluster_auto": cl_auto,
+            "niseg_on": ns_on, "niseg": ns, "niseg_check": ns_check, "niseg_note": ns_note,
+            "niseg_opts": ns_opts, "pp_opts": pp_opts, "mask_box": mask_box, "marker_box": marker_box,
             "marker_mode": marker_var, "data_var": data_var, "report_format": rep_fmt}
         root.fmri_glm_opts = glm_opts  # type: ignore[attr-defined]
 
