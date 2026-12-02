@@ -314,7 +314,7 @@ def test_build_tab_in_tk_and_run_glm(tmp_path):
         tab = viewer.hook.build_tab(root, app)
         tab.pack()
         ctl = tab.fmri_controller
-        assert len(app.viewer_api.events.subs) == 2
+        assert len(app.viewer_api.events.subs) == 5
         ctl.tr = TR
         ctl.generate_blocks(20.0, 20.0, 20.0, 5, "stim")
         root.update()
@@ -507,6 +507,7 @@ def test_old_viewer_without_open_external_gives_message(tmp_path):
     with pytest.raises(RuntimeError, match="too old"):
         ctl.load_nifti(p)
     assert not ctl.external
+    ctl.tr = TR
     ctl.generate_blocks(20.0, 20.0, 20.0, 5, "stim")
     ctl.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})  # the scan still works
     ctl.wait()
