@@ -1,3 +1,28 @@
+# Release v0.1.0b5
+
+Fifth beta of brkraw-fmri.
+
+## Requirements
+
+- brkraw >= 0.6.1rc2, < 0.7 (unchanged)
+- Optional viewer tab: `pip install "brkraw-fmri[viewer]"` (needs brkraw-viewer >= 0.5.0b7, for underlay input and the jet colour map)
+- Optional QC report: `pip install "brkraw-fmri[report]"` (matplotlib)
+- Optional brain mask: install niseg and its models in the same environment
+
+## Changes since 0.1.0b4
+
+fMRI tab:
+
+- Brain mask: the input is "Mean of data" or "Underlay" (enabled when the viewer offers `viewer_api.get_underlay`
+  and an underlay is chosen). niseg runs on the underlay at its native resolution; when its grid differs from the
+  functional grid, the mask is down-sampled with nearest neighbour to the functional grid. A hint line shows both
+  grids, and the QC line states resample=none|nearest-to-functional.
+- GLM results: new Range row (Min, Max, Auto on by default, Symmetric = -max..max of |values|, From data = 1st..99th
+  percentile of the shown maps). Colour map and range change the shown layers in place, without a refit. Colour
+  maps come from the viewer (jet needs brkraw-viewer >= 0.5.0b7).
+
+---
+
 # Release v0.1.0b4
 
 Fourth beta of brkraw-fmri. Published to TestPyPI.
