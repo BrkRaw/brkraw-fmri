@@ -4136,6 +4136,10 @@ class FmriViewerHook:
                 action_(path)
 
         def wheel_bind(canvas: Any) -> None:
+            def scrollable() -> bool:
+                bb = canvas.bbox("all")
+                return bool(bb) and (bb[3] - bb[1]) > canvas.winfo_height()
+
             def on_wheel(e: Any) -> str:
                 if getattr(e, "num", 0) == 4:
                     d = -1
@@ -4145,7 +4149,9 @@ class FmriViewerHook:
                     d = -1 if e.delta > 0 else 1
                     if abs(e.delta) >= 120:
                         d *= abs(e.delta) // 120
-                canvas.yview_scroll(d, "units")
+                if scrollable():
+                    canvas.yview_scroll(d, "units")
+                    fix_view(canvas)
                 return "break"
 
             def enter(_e: Any) -> None:
@@ -4159,6 +4165,22 @@ class FmriViewerHook:
             canvas.bind("<Enter>", enter)
             canvas.bind("<Leave>", leave)
 
+        def fix_view(canvas: Any) -> None:
+            """Keep scrollregion = content bbox with top at 0 and clamp the view; snap to top when it fits."""
+            bb = canvas.bbox("all")
+            if not bb:
+                return
+            h = max(bb[3], 0)
+            canvas.configure(scrollregion=(0, 0, bb[2], h))
+            if h <= canvas.winfo_height():
+                canvas.yview_moveto(0.0)
+            else:
+                top, bottom = canvas.yview()
+                if top < 0.0:
+                    canvas.yview_moveto(0.0)
+                elif bottom > 1.0:
+                    canvas.yview_moveto(1.0)
+
         def scrolled(title: str) -> Any:
             """A sub-tab whose content scrolls vertically (never horizontally); only this area scrolls."""
             outer = ttk.Frame(nb)
@@ -4167,8 +4189,13 @@ class FmriViewerHook:
             vbar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
             inner = ttk.Frame(canvas)
             win = canvas.create_window((0, 0), window=inner, anchor="nw")
-            inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-            canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win, width=e.width))
+            inner.bind("<Configure>", lambda e: fix_view(canvas))
+
+            def on_canvas(e: Any) -> None:
+                canvas.itemconfigure(win, width=e.width)
+                fix_view(canvas)
+
+            canvas.bind("<Configure>", on_canvas)
             canvas.configure(yscrollcommand=vbar.set)
             vbar.pack(side="right", fill="y")
             canvas.pack(side="left", fill="both", expand=True)
@@ -4177,7 +4204,14 @@ class FmriViewerHook:
             inner.tab_outer = outer  # type: ignore[attr-defined]
             inner.tab_canvas = canvas  # type: ignore[attr-defined]
             inner.tab_scrollbar = vbar  # type: ignore[attr-defined]
+            inner.tab_wheel = lambda d: _wheel_for_test(canvas, d)  # type: ignore[attr-defined]
             return inner
+
+        def _wheel_for_test(canvas: Any, d: int) -> None:
+            bb = canvas.bbox("all")
+            if bb and (bb[3] - bb[1]) > canvas.winfo_height():
+                canvas.yview_scroll(d, "units")
+                fix_view(canvas)
 
         def page(title: str) -> Any:
             return scrolled(title)
@@ -4227,45 +4261,56 @@ class FmriViewerHook:
             discard="4", ref="mean", order="1", filt="none", cutoff="128", unit="s", low="0.01", high="0.1",
             nuis="6", fwhm="0.5", norm="none").items()}
         sf = frame(ppf, "Steps (run in this order)", 0)
+        # one grid: col 0 step, col 1 option label (e), col 2 field, col 3 second field / unit, col 4 note
+        for _c, _w in enumerate((0, 0, 0, 0, 1)):
+            sf.columnconfigure(_c, weight=_w)
+        SUB = (16, 4)  # fixed indent of the Temporal filter sub-rows under col 0
+
+        def _lbl(text: str, r: int, c: int, sticky: str, **kw: Any) -> Any:
+            w = ttk.Label(sf, text=text, **kw)
+            w.grid(row=r, column=c, sticky=sticky, **PAD)
+            return w
+
         ttk.Checkbutton(sf, text="Discard first N volumes", variable=pp_on["discard"]).grid(
             row=0, column=0, sticky="w", **PAD)
-        ttk.Entry(sf, textvariable=pp["discard"], width=6).grid(row=0, column=1, sticky="w", **PAD)
+        ttk.Entry(sf, textvariable=pp["discard"], width=7).grid(row=0, column=2, sticky="w", **PAD)
         ttk.Checkbutton(sf, text="Motion correction", variable=pp_on["motion"]).grid(
             row=1, column=0, sticky="w", **PAD)
-        ttk.Label(sf, text="reference").grid(row=1, column=1, sticky="e", **PAD)
+        _lbl("reference", 1, 1, "e")
         ttk.Combobox(sf, textvariable=pp["ref"], values=("mean", "first"), width=7, state="readonly").grid(
             row=1, column=2, sticky="w", **PAD)
         ttk.Checkbutton(sf, text="Detrend", variable=pp_on["detrend"]).grid(row=2, column=0, sticky="w", **PAD)
-        ttk.Label(sf, text="order").grid(row=2, column=1, sticky="e", **PAD)
-        ttk.Entry(sf, textvariable=pp["order"], width=6).grid(row=2, column=2, sticky="w", **PAD)
-        ttk.Label(sf, text="Temporal filter").grid(row=3, column=0, sticky="w", **PAD)
+        _lbl("order", 2, 1, "e")
+        ttk.Entry(sf, textvariable=pp["order"], width=7).grid(row=2, column=2, sticky="w", **PAD)
+        _lbl("Temporal filter", 3, 0, "w")
         ttk.Combobox(sf, textvariable=pp["filt"], values=("none", "high-pass", "band-pass"), width=10,
-                     state="readonly").grid(row=3, column=1, columnspan=2, sticky="w", **PAD)
-        ttk.Label(sf, text="   high-pass cutoff").grid(row=4, column=0, sticky="w", **PAD)
-        ttk.Entry(sf, textvariable=pp["cutoff"], width=7).grid(row=4, column=1, sticky="w", **PAD)
+                     state="readonly").grid(row=3, column=2, columnspan=2, sticky="w", **PAD)
+        ttk.Label(sf, text="high-pass cutoff").grid(row=4, column=0, sticky="w", padx=SUB, pady=PAD["pady"])
+        ttk.Entry(sf, textvariable=pp["cutoff"], width=7).grid(row=4, column=2, sticky="w", **PAD)
         ttk.Combobox(sf, textvariable=pp["unit"], values=("s", "Hz"), width=4, state="readonly").grid(
-            row=4, column=2, sticky="w", **PAD)
+            row=4, column=3, sticky="w", **PAD)
         pp_conv, pp_warn = tk.StringVar(value=""), tk.StringVar(value="")
-        ttk.Label(sf, textvariable=pp_conv, foreground=GREY).grid(row=4, column=3, sticky="w", **PAD)
-        ttk.Label(sf, textvariable=pp_warn, foreground=GREY, wraplength=420, justify="left").grid(
-            row=9, column=0, columnspan=4, sticky="w", **PAD)
-        ttk.Label(sf, text="   band-pass low, high (Hz)").grid(row=5, column=0, sticky="w", **PAD)
-        ttk.Entry(sf, textvariable=pp["low"], width=7).grid(row=5, column=1, sticky="w", **PAD)
-        ttk.Entry(sf, textvariable=pp["high"], width=7).grid(row=5, column=2, sticky="w", **PAD)
+        ttk.Label(sf, textvariable=pp_conv, foreground=GREY).grid(row=4, column=4, sticky="w", **PAD)
+        ttk.Label(sf, text="band-pass low, high (Hz)").grid(row=5, column=0, sticky="w", padx=SUB,
+                                                            pady=PAD["pady"])
+        ttk.Entry(sf, textvariable=pp["low"], width=7).grid(row=5, column=2, sticky="w", **PAD)
+        ttk.Entry(sf, textvariable=pp["high"], width=7).grid(row=5, column=3, sticky="w", **PAD)
         ttk.Checkbutton(sf, text="Nuisance regression", variable=pp_on["nuisance"]).grid(
             row=6, column=0, sticky="w", **PAD)
-        ttk.Label(sf, text="motion").grid(row=6, column=1, sticky="e", **PAD)
-        ttk.Combobox(sf, textvariable=pp["nuis"], values=("0", "6", "12", "24"), width=5,
+        _lbl("motion", 6, 1, "e")
+        ttk.Combobox(sf, textvariable=pp["nuis"], values=("0", "6", "12", "24"), width=7,
                      state="readonly").grid(row=6, column=2, sticky="w", **PAD)
         ttk.Checkbutton(sf, text="global signal", variable=pp_on["glob"]).grid(
-            row=7, column=0, sticky="w", **PAD)
+            row=7, column=0, sticky="w", padx=SUB, pady=PAD["pady"])
         ttk.Checkbutton(sf, text="Spatial smoothing", variable=pp_on["smooth"]).grid(
             row=8, column=0, sticky="w", **PAD)
-        ttk.Label(sf, text="FWHM (mm)").grid(row=8, column=1, sticky="e", **PAD)
-        ttk.Entry(sf, textvariable=pp["fwhm"], width=6).grid(row=8, column=2, sticky="w", **PAD)
-        ttk.Label(sf, text="Normalise (last)").grid(row=9, column=0, sticky="w", **PAD)
+        _lbl("FWHM (mm)", 8, 1, "e")
+        ttk.Entry(sf, textvariable=pp["fwhm"], width=7).grid(row=8, column=2, sticky="w", **PAD)
+        _lbl("Normalise (last)", 9, 0, "w")
         ttk.Combobox(sf, textvariable=pp["norm"], values=preprocess.NORMALISE_METHODS, width=11,
-                     state="readonly").grid(row=9, column=1, columnspan=2, sticky="w", **PAD)
+                     state="readonly").grid(row=9, column=2, columnspan=2, sticky="w", **PAD)
+        ttk.Label(sf, textvariable=pp_warn, foreground=GREY, wraplength=420, justify="left").grid(
+            row=10, column=0, columnspan=5, sticky="w", **PAD)
 
         def pp_opts() -> Dict[str, Any]:
             return {"discard": int(num(pp["discard"], 0)) if pp_on["discard"].get() else 0,
@@ -4309,17 +4354,17 @@ class FmriViewerHook:
         ns_model_box = ttk.Combobox(nmf, textvariable=ns["model"], values=ns_refs, width=34, state="readonly")
         ns_model_box.grid(row=0, column=1, columnspan=3, sticky="w", **PAD)
         ttk.Label(nmf, text="device").grid(row=1, column=0, sticky="w", **PAD)
-        ns_device_box = ttk.Combobox(nmf, textvariable=ns["device"], values=niseg_mod.DEVICES, width=6,
+        ns_device_box = ttk.Combobox(nmf, textvariable=ns["device"], values=niseg_mod.DEVICES, width=34,
                                      state="readonly")
-        ns_device_box.grid(row=1, column=1, sticky="w", **PAD)
-        ttk.Label(nmf, text="input").grid(row=1, column=2, sticky="e", **PAD)
-        ns_input_box = ttk.Combobox(nmf, textvariable=ns["input"], values=NISEG_INPUTS, width=14, state="readonly")
-        ns_input_box.grid(row=1, column=3, sticky="w", **PAD)
+        ns_device_box.grid(row=1, column=1, columnspan=3, sticky="w", **PAD)
+        ttk.Label(nmf, text="input").grid(row=2, column=0, sticky="w", **PAD)
+        ns_input_box = ttk.Combobox(nmf, textvariable=ns["input"], values=NISEG_INPUTS, width=34, state="readonly")
+        ns_input_box.grid(row=2, column=1, columnspan=3, sticky="w", **PAD)
         ns_grid_note = tk.StringVar(value="")
         ttk.Label(nmf, textvariable=ns_grid_note, foreground=GREY, wraplength=440, justify="left").grid(
-            row=2, column=0, columnspan=4, sticky="w", **PAD)
-        ttk.Label(nmf, textvariable=ns_note, foreground=GREY, wraplength=440, justify="left").grid(
             row=3, column=0, columnspan=4, sticky="w", **PAD)
+        ttk.Label(nmf, textvariable=ns_note, foreground=GREY, wraplength=440, justify="left").grid(
+            row=4, column=0, columnspan=4, sticky="w", **PAD)
         ns_gpu_ok = ns_ok and niseg_mod.device_support()[0]
         ns_mdl = {m[0]: m for m in ns_models}
 
@@ -4391,17 +4436,17 @@ class FmriViewerHook:
         addf.grid(row=3, column=0, columnspan=2, sticky="w", pady=(4, 0))
         ev = [tk.StringVar(value=v) for v in ("0", "10", "stim")]
         for i, (lab_, v) in enumerate(zip(("onset", "duration", "type"), ev)):
-            entry(addf, lab_, v, 0, 2 * i, 6)
+            entry(addf, lab_, v, i, 0, 12)
         ttk.Button(addf, text="Add", width=6, command=lambda: guarded(lambda: ctl.add_event(
-            float(ev[0].get()), float(ev[1].get()), ev[2].get()))).grid(row=0, column=6, padx=6)
+            float(ev[0].get()), float(ev[1].get()), ev[2].get()))).grid(row=3, column=1, sticky="w", **PAD)
         cond_var, cond_new = tk.StringVar(value=""), tk.StringVar(value="")
         cnf = ttk.Frame(evf)
         cnf.grid(row=5, column=0, columnspan=2, sticky="w", pady=(4, 0))
         ttk.Label(cnf, text="condition").grid(row=0, column=0, sticky="w", **PAD)
         cond_box = ttk.Combobox(cnf, textvariable=cond_var, values=(), width=12, state="readonly")
         cond_box.grid(row=0, column=1, sticky="w", **PAD)
-        ttk.Label(cnf, text="rename to").grid(row=0, column=2, sticky="w", **PAD)
-        ttk.Entry(cnf, textvariable=cond_new, width=10).grid(row=0, column=3, sticky="w", **PAD)
+        ttk.Label(cnf, text="rename to").grid(row=1, column=0, sticky="w", **PAD)
+        ttk.Entry(cnf, textvariable=cond_new, width=12).grid(row=1, column=1, sticky="w", **PAD)
 
         def do_rename() -> None:
             ctl.rename_condition(cond_var.get(), cond_new.get())
@@ -4435,15 +4480,15 @@ class FmriViewerHook:
         wf = frame(af, "Epoch window", 1)
         a_pre, a_post, a_cond = tk.StringVar(value="2"), tk.StringVar(value="20"), tk.StringVar(value="all")
         a_pct = tk.BooleanVar(value=True)
-        entry(wf, "pre (s)", a_pre, 0, 0, 6)
-        entry(wf, "post (s)", a_post, 0, 2, 6)
-        ttk.Label(wf, text="condition").grid(row=1, column=0, sticky="w", **PAD)
+        entry(wf, "pre (s)", a_pre, 0, 0, 12)
+        entry(wf, "post (s)", a_post, 1, 0, 12)
+        ttk.Label(wf, text="condition").grid(row=2, column=0, sticky="w", **PAD)
         a_cond_box = ttk.Combobox(wf, textvariable=a_cond, values=("all",), width=12)
-        a_cond_box.grid(row=1, column=1, columnspan=2, sticky="w", **PAD)
+        a_cond_box.grid(row=2, column=1, sticky="w", **PAD)
         ttk.Checkbutton(wf, text="% change from pre", variable=a_pct).grid(
-            row=2, column=0, columnspan=3, sticky="w", **PAD)
+            row=3, column=1, columnspan=2, sticky="w", **PAD)
         ttk.Label(wf, text="ROI and label curves: use the viewer's ROI tool on the shown image.",
-                  foreground=GREY).grid(row=3, column=0, columnspan=4, sticky="w", **PAD)
+                  foreground=GREY).grid(row=4, column=0, columnspan=4, sticky="w", **PAD)
 
         def avg_opts() -> Dict[str, Any]:
             return {"pre": num(a_pre, 2.0), "post": num(a_post, 20.0), "condition": a_cond.get() or "all",
@@ -4469,12 +4514,12 @@ class FmriViewerHook:
         g_ar1 = tk.BooleanVar(value=False)
         ttk.Label(hf, text="HRF model").grid(row=0, column=0, sticky="w", **PAD)
         ttk.Combobox(hf, textvariable=g["hrf"], values=HRF_CHOICES, width=22,
-                     state="readonly").grid(row=0, column=1, columnspan=2, sticky="w", **PAD)
+                     state="readonly").grid(row=0, column=1, sticky="w", **PAD)
         hrf_fields: List[Any] = []
-        for lab_, key, r_, c_ in (("peak (s)", "peak", 1, 0), ("undershoot (s)", "under", 1, 2),
-                                  ("ratio", "ratio", 2, 0)):
+        for lab_, key, r_, c_ in (("peak (s)", "peak", 1, 0), ("undershoot (s)", "under", 2, 0),
+                                  ("ratio", "ratio", 3, 0)):
             ttk.Label(hf, text=lab_).grid(row=r_, column=c_, sticky="w", **PAD)
-            w_ = ttk.Entry(hf, textvariable=g[key], width=6)
+            w_ = ttk.Entry(hf, textvariable=g[key], width=22)
             w_.grid(row=r_, column=c_ + 1, sticky="w", **PAD)
             hrf_fields.append(w_)
 
@@ -4484,11 +4529,11 @@ class FmriViewerHook:
             g["ratio"].set("0.1667")
 
         reset_btn = ttk.Button(hf, text="Reset to SPM canonical", command=reset_hrf)
-        reset_btn.grid(row=2, column=2, columnspan=2, sticky="w", **PAD)
-        ttk.Label(hf, text="HRF derivatives").grid(row=3, column=0, sticky="w", **PAD)
+        reset_btn.grid(row=3, column=2, sticky="w", **PAD)
+        ttk.Label(hf, text="HRF derivatives").grid(row=4, column=0, sticky="w", **PAD)
         der_box = ttk.Combobox(hf, textvariable=g["der"], values=("none", "time", "time+dispersion"),
-                               width=14, state="readonly")
-        der_box.grid(row=3, column=1, columnspan=2, sticky="w", **PAD)
+                               width=22, state="readonly")
+        der_box.grid(row=4, column=1, sticky="w", **PAD)
 
         def on_hrf(*_a: Any) -> None:
             block = hrf_option(g["hrf"].get()) == "none"
@@ -4500,16 +4545,16 @@ class FmriViewerHook:
             der_box.configure(state="disabled" if block else "readonly")
 
         g["hrf"].trace_add("write", on_hrf)
-        entry(hf, "drift cutoff (s)", g["drift"], 4, 0, 6)
-        ttk.Checkbutton(hf, text="AR(1)", variable=g_ar1).grid(row=4, column=2, sticky="w", **PAD)
+        entry(hf, "drift cutoff (s)", g["drift"], 5, 0, 22)
+        ttk.Checkbutton(hf, text="AR(1)", variable=g_ar1).grid(row=6, column=1, sticky="w", **PAD)
         g_conv, g_drift_hint = tk.StringVar(value=""), tk.StringVar(value="")
-        ttk.Label(hf, textvariable=g_conv, foreground=GREY).grid(row=4, column=3, sticky="w", **PAD)
+        ttk.Label(hf, textvariable=g_conv, foreground=GREY).grid(row=5, column=2, sticky="w", **PAD)
         ttk.Label(hf, textvariable=g_drift_hint, foreground=GREY, wraplength=420, justify="left").grid(
-            row=8, column=0, columnspan=4, sticky="w", **PAD)
+            row=10, column=0, columnspan=4, sticky="w", **PAD)
         ttk.Label(hf, text="Contrasts (one per line: name: v1 v2 ...)").grid(
-            row=5, column=0, columnspan=4, sticky="w", **PAD)
+            row=7, column=0, columnspan=4, sticky="w", **PAD)
         ctext = tk.Text(hf, height=2, width=20)
-        ctext.grid(row=6, column=0, columnspan=4, sticky="ew", **PAD)
+        ctext.grid(row=8, column=0, columnspan=4, sticky="ew", **PAD)
         c_example = "stim: 1   (one per line: name: weights per condition)"
         c_ph = [True]
         ctext.insert("1.0", c_example)
@@ -4539,7 +4584,7 @@ class FmriViewerHook:
         ctext.bind("<FocusIn>", ct_focus_in)
         ctext.bind("<FocusOut>", ct_focus_out)
         hrf_canvas = tk.Canvas(hf, width=300, height=90, background="white")
-        hrf_canvas.grid(row=7, column=0, columnspan=4, sticky="ew", **PAD)
+        hrf_canvas.grid(row=9, column=0, columnspan=4, sticky="ew", **PAD)
         for c_ in range(4):
             hf.columnconfigure(c_, weight=1)
         hrf_curve: List[Any] = []
@@ -4637,7 +4682,7 @@ class FmriViewerHook:
         ttk.Label(mpf, text="contrast", width=LAB_W).grid(row=0, column=0, sticky="w", **PADR)
         cl_combo = ttk.Combobox(mpf, textvariable=cl_con, values=(), width=COMBO_W + 2, state="readonly")
         cl_combo.grid(row=0, column=1, sticky="w", **PADR)
-        ttk.Label(mpf, text="threshold |z|").grid(row=0, column=2, sticky="e", **PADR)
+        ttk.Label(mpf, text="threshold |z|", width=13, anchor="e").grid(row=0, column=2, sticky="e", **PADR)
         thr_entry = ttk.Entry(mpf, textvariable=g["thr"], width=ENT_W)
         thr_entry.grid(row=0, column=3, sticky="w", **PADR)
         ttk.Checkbutton(mpf, text="two-sided", variable=cl_two).grid(row=0, column=4, sticky="w", **PADR)
@@ -4863,10 +4908,10 @@ class FmriViewerHook:
         tp_goto = tk.StringVar(value="peak")
         tp_map: Dict[str, Any] = {}  # drop-down text -> id / number
         ttk.Label(tpf, text="at", width=LAB_W).grid(row=0, column=0, sticky="w", **PADR)
-        ttk.Combobox(tpf, textvariable=tp_src, values=("crosshair", "ROI", "cluster", "label"), width=COMBO_W,
+        ttk.Combobox(tpf, textvariable=tp_src, values=("crosshair", "ROI", "cluster", "label"), width=COMBO_W + 2,
                      state="readonly").grid(row=0, column=1, sticky="w", **PADR)
-        ttk.Label(tpf, text="which").grid(row=0, column=2, sticky="e", **PADR)
-        tp_box = ttk.Combobox(tpf, textvariable=tp_idx, values=(), width=COMBO_W + 1, state="readonly")
+        ttk.Label(tpf, text="which", width=13, anchor="e").grid(row=0, column=2, sticky="e", **PADR)
+        tp_box = ttk.Combobox(tpf, textvariable=tp_idx, values=(), width=COMBO_W + 2, state="readonly")
         tp_box.grid(row=0, column=3, sticky="w", **PADR)
         ttk.Label(tpf, text="go to").grid(row=0, column=4, sticky="e", **PADR)
         ttk.Combobox(tpf, textvariable=tp_goto, values=("peak", "centroid"), width=COMBO_W - 4,
@@ -4966,9 +5011,9 @@ class FmriViewerHook:
         high_e.grid(row=1, column=3, sticky="w", **PAD)
         rf_ = group("ReHo", 2)
         ttk.Checkbutton(rf_, text="ReHo", variable=rb["reho"]).grid(row=0, column=0, sticky="w", **PAD)
-        ttk.Label(rf_, text="neighbours").grid(row=0, column=1, sticky="w", **PAD)
-        reho_box = ttk.Combobox(rf_, textvariable=rv["reho"], values=("7", "19", "27"), width=5, state="readonly")
-        reho_box.grid(row=0, column=2, sticky="w", **PAD)
+        ttk.Label(rf_, text="neighbours").grid(row=1, column=0, sticky="w", **PAD)
+        reho_box = ttk.Combobox(rf_, textvariable=rv["reho"], values=("7", "19", "27"), width=6, state="readonly")
+        reho_box.grid(row=1, column=1, sticky="w", **PAD)
         fcg = group("FC strength", 3)
         ttk.Checkbutton(fcg, text="FC strength", variable=rb["fc"]).grid(row=0, column=0, sticky="w", **PAD)
         ttk.Label(fcg, text="mean correlation of every voxel with all others (no options)",
@@ -4996,15 +5041,15 @@ class FmriViewerHook:
                                   state="readonly")
         seed_combo.grid(row=1, column=1, sticky="w", **PAD)
         ttk.Label(sdf, text="label layer").grid(row=2, column=0, sticky="w", **PAD)
-        seed_box = ttk.Combobox(sdf, textvariable=rv["layer"], values=(), width=14, state="readonly",
+        seed_box = ttk.Combobox(sdf, textvariable=rv["layer"], values=(), width=16, state="readonly",
                                 postcommand=lambda: refresh_mask_lists())
         seed_box.grid(row=2, column=1, sticky="w", **PAD)
         seed_boxes.append(seed_box)
-        ttk.Label(sdf, text="label").grid(row=2, column=2, sticky="w", **PAD)
+        ttk.Label(sdf, text="label").grid(row=3, column=0, sticky="w", **PAD)
         seed_label_map: Dict[str, int] = {}
-        seed_label_box = ttk.Combobox(sdf, textvariable=rv["label"], values=(), width=14,
+        seed_label_box = ttk.Combobox(sdf, textvariable=rv["label"], values=(), width=16,
                                       postcommand=lambda: refresh_seed_labels())
-        seed_label_box.grid(row=2, column=3, sticky="w", **PAD)
+        seed_label_box.grid(row=3, column=1, sticky="w", **PAD)
         rw.update(seed_group=sdf, seed_combo=seed_combo, seed_layer_box=seed_box, seed_label_box=seed_label_box)
 
         def refresh_seed_labels() -> None:
@@ -5037,18 +5082,18 @@ class FmriViewerHook:
                   foreground=GREY, wraplength=420, justify="left").grid(row=0, column=1, columnspan=3,
                                                                        sticky="w", **PAD)
         ttk.Label(fmf, text="label layer").grid(row=1, column=0, sticky="w", **PAD)
-        fc_box = ttk.Combobox(fmf, textvariable=rv["fclayer"], values=(), width=14, state="readonly",
+        fc_box = ttk.Combobox(fmf, textvariable=rv["fclayer"], values=(), width=16, state="readonly",
                               postcommand=lambda: refresh_mask_lists())
         fc_box.grid(row=1, column=1, sticky="w", **PAD)
         seed_boxes.append(fc_box)
         fisher_cb = ttk.Checkbutton(fmf, text="Fisher z", variable=rb["fisher"])
-        fisher_cb.grid(row=1, column=2, sticky="w", **PAD)
+        fisher_cb.grid(row=2, column=1, sticky="w", **PAD)
         fc_summary = tk.StringVar(value="include labels: pick a label layer")
-        ttk.Label(fmf, textvariable=fc_summary, foreground=GREY).grid(row=2, column=0, columnspan=3,
+        ttk.Label(fmf, textvariable=fc_summary, foreground=GREY).grid(row=3, column=0, columnspan=3,
                                                                        sticky="w", **PAD)
         fc_plot_btn = ttk.Button(fmf, text="Plot FC matrix",
                                  command=lambda: guarded(lambda: plot_fc_matrix()))
-        fc_plot_btn.grid(row=2, column=3, sticky="e", **PAD)
+        fc_plot_btn.grid(row=3, column=3, sticky="e", **PAD)
         rw.update(fc_group=fmf, fc_layer_box=fc_box, fc_fisher=fisher_cb, fc_summary=fc_summary,
                   fc_plot=fc_plot_btn)
         fc_win: Dict[str, Any] = {"top": None}
@@ -5179,10 +5224,10 @@ class FmriViewerHook:
         input_box(qf, "qc")
         qif = frame(qf, "Options", 1)
         radius, mc_qc = tk.StringVar(value="5"), tk.BooleanVar(value=False)
-        entry(qif, "FD radius (mm)", radius, 0, 0, 5)
-        ttk.Checkbutton(qif, text="Motion correction", variable=mc_qc).grid(row=0, column=2, sticky="w", **PAD)
+        entry(qif, "FD radius (mm)", radius, 0, 0, 8)
+        ttk.Checkbutton(qif, text="Motion correction", variable=mc_qc).grid(row=1, column=1, sticky="w", **PAD)
         ttk.Button(qif, text="Load motion", command=lambda: guarded(lambda: _ask(
-            filedialog.askopenfilename, ctl.load_motion))).grid(row=0, column=3, sticky="e", **PAD)
+            filedialog.askopenfilename, ctl.load_motion))).grid(row=2, column=1, sticky="w", **PAD)
         action(qf, 2, "Run QC", lambda: guarded(lambda: ctl.run_qc(
             {"radius_mm": num(radius, 5.0), "motion_correct": bool(mc_qc.get())})))
         mof = frame(qf, "Motion parameters", 3)
