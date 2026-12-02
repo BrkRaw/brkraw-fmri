@@ -21,7 +21,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from . import epochs, glm, metrics, motion as motion_mod, outputs, paradigm, preprocess, qc
+from . import clusters, epochs, glm, metrics, motion as motion_mod, outputs, paradigm, preprocess, qc
 
 logger = logging.getLogger("brkraw_fmri.viewer")
 
@@ -232,6 +232,33 @@ def compute_averages(ts: np.ndarray, events: Sequence[Row], tr: float, opts: Dic
     return epochs.condition_averages(ts, events, tr, **kw)
 
 
+
+_COLOURS = ("#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#17becf")
+
+
+def _rgb(colour: Any) -> Tuple[int, int, int]:
+    """(r, g, b) 0..255 from a "#rrggbb" string or a 3-sequence."""
+    if isinstance(colour, str):
+        c = colour.lstrip("#")
+        return (int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16))
+    return tuple(int(v) for v in list(colour)[:3])  # type: ignore[return-value]
+
+
+def _cluster_colours(table: Sequence[Dict[str, Any]]) -> List[Tuple[int, int, int]]:
+    """Distinct colours: positive clusters red to yellow, negative blue to cyan."""
+    out: List[Tuple[int, int, int]] = []
+    count = {1: 0, -1: 0}
+    total = {s: sum(1 for r in table if r["sign"] == s) for s in (1, -1)}
+    for row in table:
+        sign = 1 if row["sign"] > 0 else -1
+        f = count[sign] / max(1, total[sign] - 1) if total[sign] > 1 else 0.0
+        count[sign] += 1
+        if sign > 0:
+            out.append((255, int(round(40 + 180 * f)), 0))
+        else:
+            out.append((int(round(40 + 40 * f)), int(round(80 + 140 * f)), 255))
+    return out
+
 # --------------------------------------------------------------------------- controller
 def check_events_in_run(events: Sequence[Row], n_volumes: int, tr: float) -> None:
     """Refuse an event outside the run (this also leaves no condition without an event inside)."""
@@ -261,6 +288,9 @@ class FmriController:
         self.qc_result: Optional[dict] = None
         self.status = ""
         self.average_title = ""
+        self.cluster_table: List[dict] = []
+        self.cluster_layer: Optional[str] = None
+        self.window: Dict[str, Any] = {}
         self.pipeline_record: List[dict] = []
         self._affine: Optional[np.ndarray] = None
         self._series: Optional[Tuple[Any, np.ndarray, np.ndarray]] = None  # (key, data, affine)
@@ -477,6 +507,7 @@ class FmriController:
     def _on_invalidated(self, **kwargs: Any) -> None:
         self._series = None
         self.layer_ids = []  # the viewer drops grid-bound layers itself
+        self.cluster_layer = None
         self._affine = None
         self.on_change("invalidated")
 
@@ -607,6 +638,169 @@ class FmriController:
         self.average_title = title
         self.on_change("average")
         return self.average
+
+    # ---- clusters as a label layer
+    def contrast_names(self) -> List[str]:
+        """Contrasts of the last GLM run, in order."""
+        out: List[str] = []
+        for result, label, _vol in self.results:
+            if result in ("t", "z") and label and label not in out:
+                out.append(str(label))
+        return out
+
+    def make_clusters(self, opts: Dict[str, Any]) -> threading.Thread:
+        """Threshold a z or t map of the last run into clusters; adds ONE label layer."""
+        contrast = opts.get("contrast") or (self.contrast_names() or [None])[0]
+        kind = str(opts.get("map", "z"))
+        vol = next((v for r, lb, v in self.results if r == kind and lb == contrast), None)
+        if vol is None:
+            raise ValueError("clusters: got no %s map for contrast %r, expected a finished GLM run"
+                             % (kind, contrast))
+        if self._affine is None:
+            self.image()
+        affine = self._affine
+        vox = voxel_size_from_affine(affine)
+        thr = float(opts.get("threshold", 3.1))
+        two = bool(opts.get("two_sided", True))
+        min_size = int(opts.get("min_size", 1))
+        conn = int(opts.get("connectivity", 26))
+        mask = self._mask
+
+        def done(res: Tuple[np.ndarray, List[dict]]) -> None:
+            labels, table = res
+            if not table:
+                self.cluster_table = []
+                self._done_status("clusters: none above threshold %g" % thr)
+                self.on_change("clusters")
+                return
+            lid = self.layers.add_overlay(labels, affine, name="%s clusters" % contrast, kind="label",
+                                          editable=True)
+            api = self.api
+            colours = _cluster_colours(table)
+            for row, rgb in zip(table, colours):
+                api.set_label_name(lid, int(row["label"]), str(row["name"]))
+                api.set_label_color(lid, int(row["label"]), rgb)
+                row["rgb"] = rgb
+            self.cluster_layer = lid
+            self.cluster_table = table
+            self._done_status("clusters: %d in layer %r" % (len(table), "%s clusters" % contrast))
+            self.on_change("clusters")
+
+        return self.submit(lambda: clusters.find_clusters(
+            vol, thr, two_sided=two, min_size=min_size, connectivity=conn, mask=mask, voxel_size=vox), done)
+
+    # ---- window averages over ROIs and labels
+    def _roi_mask(self, roi: Dict[str, Any], data: np.ndarray) -> np.ndarray:
+        from brkraw_viewer.core.roi import roi_mask
+
+        geometry = roi.get("geometry")
+        if geometry is None:
+            raise ValueError("no geometry")
+        axis, index = int(roi.get("axis", 2)), int(roi.get("index", 0))
+        plane = tuple(int(n) for a, n in enumerate(data.shape[:3]) if a != axis)
+        plane_mask = np.asarray(roi_mask(str(roi["shape"]), plane, geometry), dtype=bool)
+        mask = np.zeros(data.shape[:3], dtype=bool)
+        sl = [slice(None)] * 3
+        sl[axis] = index
+        mask[tuple(sl)] = plane_mask
+        if not mask.any():
+            raise ValueError("empty mask")
+        return mask
+
+    def label_layers(self) -> List[Tuple[str, str]]:
+        """(layer id, name) of the viewer's label layers."""
+        try:
+            return [(str(li.id), str(li.name)) for li in self.layers.list_layers()
+                    if getattr(li, "kind", "") == "label"]
+        except Exception:  # noqa: BLE001 - older viewer
+            return []
+
+    def source_series(self, source: str, layer: Optional[str] = None
+                      ) -> List[Tuple[str, Tuple[int, int, int], np.ndarray]]:
+        """Curves to average: (name, rgb, series (t,)) for the crosshair, each ROI or each label."""
+        data, _ = self.image()
+        self._values = []
+        if source == "crosshair":
+            x, y, z = self._ijk()
+            self._values = [1]
+            return [("voxel %d,%d,%d" % (x, y, z), _rgb(_COLOURS[0]), np.asarray(data[x, y, z, :], float))]
+        if source == "roi":
+            rois = self.api.rois.list()
+            if not rois:
+                raise ValueError("roi: got none, expected a drawn ROI")
+            out = []
+            for i, roi in enumerate(rois):
+                name = "ROI %s" % roi.get("id", i + 1)
+                colour = roi.get("color")
+                rgb = _rgb(colour) if colour else _rgb(_COLOURS[i % len(_COLOURS)])
+                try:
+                    mask = self._roi_mask(roi, data)
+                    ts = np.asarray(data[mask].mean(axis=0), dtype=float)
+                except Exception as exc:  # noqa: BLE001
+                    if self.external:
+                        raise ValueError("%s: cannot be rasterised (%s)" % (name, exc))
+                    tc = self.api.rois.timecourse(roi["id"], wait=True, timeout=10.0)
+                    ts = np.asarray(tc["mean"], dtype=float)
+                out.append((name, rgb, ts))
+                self._values.append(i + 1)
+            return out
+        if source == "label":
+            if not layer:
+                raise ValueError("layer: got none, expected a label layer id")
+            arr = np.rint(np.asarray(self.layers.get_overlay_array(layer))).astype(int)
+            if arr.shape != tuple(data.shape[:3]):
+                raise ValueError("layer: grid %s differs from the series %s" % (arr.shape, data.shape[:3]))
+            table = self.api.label_table(layer)
+            out = []
+            for value in sorted(int(v) for v in np.unique(arr) if v > 0):
+                entry = table.get(value, {})
+                name = entry.get("name") or "label %d" % value
+                rgb = tuple(int(c) for c in entry.get("rgb", _rgb(_COLOURS[value % len(_COLOURS)])))
+                out.append((name, rgb, np.asarray(data[arr == value].mean(axis=0), dtype=float)))
+                self._values.append(value)
+            if not out:
+                raise ValueError("label layer: got no labelled voxels")
+            return out
+        raise ValueError("source: got %r, expected crosshair, roi or label" % source)
+
+    def compute_window(self, opts: Dict[str, Any]) -> Dict[str, Any]:
+        """Window average (onset - pre .. onset + duration + post) per ROI/label/voxel."""
+        if not self.events:
+            raise ValueError("events: got none, expected at least one row")
+        cond = opts.get("condition")
+        events = [r for r in self.events if not cond or cond == "all" or str(r.get("trial_type")) == cond]
+        if not events:
+            raise ValueError("condition %r: got no events" % cond)
+        tr = float(opts.get("tr", self.tr))
+        entries = []
+        time = None
+        series_list = self.source_series(str(opts.get("source", "crosshair")), opts.get("layer"))
+        for (name, rgb, ts), value in zip(series_list, self._values):
+            res = epochs.window_average(ts, events, tr, pre=float(opts.get("pre", 2.0)),
+                                        post=float(opts.get("post", 10.0)))
+            time = res["time"]
+            entries.append({"value": int(value), "name": name, "colour": tuple(int(c) for c in rgb), "color": "#%02x%02x%02x" % tuple(rgb), "rgb": tuple(rgb),
+                            "mean": res["mean"], "sem": res["sem"], "n": res["n"]})
+        self.window = {"title": "%s window average" % (cond if cond and cond != "all" else "all events"),
+                       "time": time, "entries": entries}
+        self.on_change("window")
+        return self.window
+
+    def show_window(self) -> bool:
+        """Send the curves to the viewer's plot window; False (with a status note) when it has none."""
+        if not self.window:
+            raise ValueError("window average: compute it first")
+        show = getattr(getattr(self.api, "plots", None), "show", None)
+        if not callable(show):
+            self.set_status("viewer has no plots.show (needs brkraw-viewer 0.5.0b4+); drawn in the tab")
+            self.on_change("window_canvas")
+            return False
+        entries = [{"value": e["value"], "name": e["name"], "colour": tuple(e["colour"]),
+                    "mean": [float(v) for v in e["mean"]], "sem": [float(v) for v in e["sem"]]}
+                   for e in self.window["entries"]]
+        show(self.window["title"], [float(v) for v in self.window["time"]], entries)
+        self.set_status("window average shown in the viewer")
+        return True
 
     # ---- resting state
     def run_rest(self, opts: Dict[str, Any]) -> threading.Thread:
@@ -820,8 +1014,6 @@ def _line_plot(canvas: Any, series: Sequence[Tuple[np.ndarray, np.ndarray, Optio
             canvas.create_line(*pts, fill=colour, width=1.5)
 
 
-_COLOURS = ("#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#17becf")
-
 
 class FmriViewerHook:
     """Viewer hook: ``name`` and ``build_tab(parent, app)`` (see brkraw-viewer docs/dev/hooks.md)."""
@@ -961,6 +1153,31 @@ class FmriViewerHook:
         ttk.Button(gf, text="Run GLM", command=lambda: guarded(lambda: ctl.run_glm(glm_opts()))).grid(
             row=7, column=0, pady=4)
 
+        # ---- Clusters (GLM section)
+        cl_con, cl_map = tk.StringVar(value=""), tk.StringVar(value="z")
+        cl_thr, cl_min = tk.StringVar(value="3.1"), tk.StringVar(value="5")
+        cl_two, cl_conn = tk.BooleanVar(value=True), tk.StringVar(value="26")
+        ttk.Label(gf, text="Clusters").grid(row=8, column=0, sticky="w", pady=(8, 0))
+        cl_combo = ttk.Combobox(gf, textvariable=cl_con, values=(), width=14)
+        cl_combo.grid(row=9, column=0, sticky="w")
+        ttk.Combobox(gf, textvariable=cl_map, values=("z", "t"), width=4, state="readonly").grid(
+            row=9, column=1, sticky="w")
+        row(gf, "threshold", cl_thr, 10, 0, 6)
+        ttk.Checkbutton(gf, text="two-sided", variable=cl_two).grid(row=10, column=2, sticky="w")
+        row(gf, "min size (voxels)", cl_min, 11, 0, 6)
+        ttk.Label(gf, text="connectivity").grid(row=11, column=2, sticky="w")
+        ttk.Combobox(gf, textvariable=cl_conn, values=("6", "18", "26"), width=4, state="readonly").grid(
+            row=11, column=3, sticky="w")
+        ttk.Button(gf, text="Make clusters", command=lambda: guarded(lambda: ctl.make_clusters({
+            "contrast": cl_con.get() or None, "map": cl_map.get(), "threshold": num(cl_thr, 3.1),
+            "two_sided": cl_two.get(), "min_size": int(num(cl_min, 1)),
+            "connectivity": int(num(cl_conn, 26))}))).grid(row=12, column=0, pady=4)
+        ctree = ttk.Treeview(gf, columns=("label", "sign", "size", "peak", "ijk"), show="headings", height=5)
+        for col, w in (("label", 80), ("sign", 40), ("size", 50), ("peak", 60), ("ijk", 90)):
+            ctree.heading(col, text=col)
+            ctree.column(col, width=w)
+        ctree.grid(row=13, column=0, columnspan=4, sticky="ew")
+
         # ---- Averages
         af = ttk.Frame(nb)
         nb.add(af, text="Averages")
@@ -996,6 +1213,40 @@ class FmriViewerHook:
 
         ttk.Button(af, text="Compute", command=lambda: guarded(lambda: ctl.compute_average(avg_opts()))).grid(
             row=4, column=0, pady=4)
+
+        # ---- Window average
+        w_pre, w_post, w_cond = tk.StringVar(value="2"), tk.StringVar(value="10"), tk.StringVar(value="all")
+        w_src, w_show = tk.StringVar(value="crosshair"), tk.BooleanVar(value=True)
+        w_lay = tk.StringVar(value="")
+        ttk.Label(af, text="Window average").grid(row=6, column=0, sticky="w", pady=(8, 0))
+        ttk.Combobox(af, textvariable=w_src, values=("crosshair", "roi", "label layer"), width=11,
+                     state="readonly").grid(row=7, column=0)
+        w_layer = ttk.Combobox(af, textvariable=w_lay, values=(), width=14)
+        w_layer.grid(row=7, column=1, columnspan=2, sticky="w")
+        w_cond_box = ttk.Combobox(af, textvariable=w_cond, values=("all",), width=10)
+        w_cond_box.grid(row=7, column=3)
+        row(af, "pre (s)", w_pre, 8, 0, 5)
+        row(af, "post after duration (s)", w_post, 8, 2, 5)
+        ttk.Checkbutton(af, text="Show in viewer", variable=w_show).grid(row=9, column=1, sticky="w")
+
+        def win_opts() -> Dict[str, Any]:
+            return {"source": "label" if w_src.get() == "label layer" else w_src.get(),
+                    "layer": w_lay.get().split(" | ")[0] or None, "condition": w_cond.get() or "all",
+                    "pre": num(w_pre, 2.0), "post": num(w_post, 10.0), "tr": ctl.tr}
+
+        def do_plot() -> None:
+            ctl.compute_window(win_opts())
+            if not w_show.get() or not ctl.show_window():
+                draw_window()
+
+        def draw_window() -> None:
+            w = ctl.window
+            if not w:
+                return
+            series = [(w["time"], e["mean"], e["sem"], e["color"]) for e in w["entries"]]
+            _line_plot(acanvas, series, w["title"], marks=(0.0,))
+
+        ttk.Button(af, text="Plot", command=lambda: guarded(do_plot)).grid(row=9, column=0, pady=4)
 
         # ---- Resting state
         rf = ttk.Frame(nb)
@@ -1125,6 +1376,20 @@ class FmriViewerHook:
                 draw_avg()
             if what == "tr":
                 tr_var.set("%g" % ctl.tr)
+            if what == "window_canvas":
+                draw_window()
+            if what in ("results", "source"):
+                cl_combo.configure(values=tuple(ctl.contrast_names()))
+                if not cl_con.get() and ctl.contrast_names():
+                    cl_con.set(ctl.contrast_names()[0])
+            if what == "clusters":
+                ctree.delete(*ctree.get_children())
+                for r in ctl.cluster_table:
+                    ctree.insert("", "end", values=(r["name"], "+" if r["sign"] > 0 else "-", r["size"],
+                                                    "%.3g" % r["peak"], "%d,%d,%d" % tuple(r["peak_ijk"])))
+            if what in ("events", "window", "clusters"):
+                w_cond_box.configure(values=("all",) + tuple(sorted({str(r["trial_type"]) for r in ctl.events})))
+                w_layer.configure(values=tuple("%s | %s" % li for li in ctl.label_layers()))
             if what == "qc":
                 draw_qc()
             if what == "events":

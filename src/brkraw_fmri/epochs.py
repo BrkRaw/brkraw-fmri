@@ -9,7 +9,7 @@ from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
-__all__ = ["epoch_average", "block_average", "condition_averages"]
+__all__ = ["epoch_average", "block_average", "condition_averages", "window_average"]
 
 Baseline = Optional[Tuple[Optional[float], Optional[float]]]
 
@@ -105,3 +105,52 @@ def condition_averages(
         groups.setdefault(str(r.get("trial_type", "n/a")), []).append(float(r["onset"]))
     fn = block_average if "block_duration" in kw else epoch_average
     return {c: fn(ts, o, tr, **kw) for c, o in groups.items()}
+
+
+def window_average(
+    ts: np.ndarray, events: Sequence[Mapping[str, Any]], tr: float, *, pre: float, post: float
+) -> Dict[str, Any]:
+    """Average windows from ``onset - pre`` to ``onset + duration + post`` (s), aligned at the onset.
+
+    ``events`` are rows with ``onset`` and ``duration`` (s); ``ts`` is (t,) or (t, n). Frame ``i``
+    is at ``i * tr``. The window length follows the longest event; a shorter event is padded with
+    NaN after its own end, and frames outside the series are NaN too. ``mean`` and ``sem`` use
+    nanmean and the NaN-aware standard error (NaN where fewer than 2 events contribute).
+    Returns ``time``, ``mean``, ``sem``, ``n`` (events used), ``epochs`` (n, n_time[, n_series]).
+    """
+    if tr <= 0:
+        raise ValueError("tr must be positive")
+    if pre < 0 or post < 0:
+        raise ValueError("pre and post must be >= 0")
+    arr = np.asarray(ts, dtype=float)
+    if arr.ndim not in (1, 2):
+        raise ValueError("ts must be (t,) or (t, n)")
+    nt = arr.shape[0]
+    n_pre, n_post = int(round(pre / tr)), int(round(post / tr))
+    rows = [(int(round(float(e["onset"]) / tr)), max(0, int(round(float(e.get("duration", 0) or 0) / tr))))
+            for e in events]
+    max_dur = max((d for _, d in rows), default=0)
+    n_time = n_pre + max_dur + n_post + 1
+    time = np.arange(-n_pre, n_time - n_pre) * tr
+    eps = []
+    for c, d in rows:
+        ep = np.full((n_time,) + arr.shape[1:], np.nan)
+        for k in range(n_pre + d + n_post + 1):  # frames this event owns
+            f = c - n_pre + k
+            if 0 <= f < nt:
+                ep[k] = arr[f]
+        if np.isfinite(ep).any():
+            eps.append(ep)
+    shape = (0, n_time) + arr.shape[1:]
+    epochs = np.stack(eps) if eps else np.empty(shape)
+    n = epochs.shape[0]
+    if n:
+        count = np.isfinite(epochs).sum(axis=0)
+        safe = np.maximum(count, 1)
+        mean = np.where(count > 0, np.nansum(epochs, axis=0) / safe, np.nan)
+        dev = np.nansum((epochs - mean) ** 2, axis=0)
+        sem = np.where(count > 1, np.sqrt(dev / np.maximum(count - 1, 1)) / np.sqrt(safe), np.nan)
+    else:
+        mean = np.full(shape[1:], np.nan)
+        sem = np.full(shape[1:], np.nan)
+    return {"time": time, "mean": mean, "sem": sem, "n": n, "epochs": epochs}

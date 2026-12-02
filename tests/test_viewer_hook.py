@@ -605,3 +605,185 @@ def test_onset_outside_run_is_refused(ctl):
     ctl.events = [{"onset": -1.0, "duration": 1.0, "trial_type": "x"}]
     with pytest.raises(ValueError, match="outside the run"):
         ctl.run_glm({})
+
+
+# ---------------------------------------------------------------- clusters and window averages
+class LabelLayers(FakeLayers):
+    def add_overlay(self, data, affine, *, name, kind="image", **fields):
+        lid = super().add_overlay(data, affine, name=name, kind=kind, **fields)
+        self.overlays[lid] = (name, np.array(data), dict(fields, kind=kind))
+        return lid
+
+    def list_layers(self):
+        from types import SimpleNamespace
+
+        return [SimpleNamespace(id=k, name=v[0], kind=v[2].get("kind", "image"))
+                for k, v in self.overlays.items()]
+
+    def get_overlay_array(self, lid, copy=True):
+        return self.overlays[lid][1]
+
+
+class _Plots:
+    def __init__(self):
+        self.calls = []
+
+    def show(self, title, x, entries, **kw):
+        assert isinstance(title, str)
+        for e in entries:
+            assert isinstance(e["value"], int) and isinstance(e["name"], str)
+            c = e["colour"]
+            assert c is None or (len(c) == 3 and all(isinstance(v, int) and 0 <= v <= 255 for v in c))
+            assert len(e["mean"]) == len(x)
+            assert e.get("sem") is None or len(e["sem"]) == len(x)
+        self.calls.append(dict(kw, title=title, x=x, entries=entries))
+
+
+class LabelAPI(FakeAPI):
+    """FakeAPI with label names and colours, label tables and plots.show."""
+
+    def __init__(self, data, out, plots=True):
+        super().__init__(data, out)
+        self.layers = LabelLayers(data)
+        self.names, self.colours = {}, {}
+        if plots:
+            self.plots = _Plots()
+
+    def set_label_name(self, lid, index, name):
+        self.names[(lid, index)] = name
+
+    def set_label_color(self, lid, index, rgb):
+        self.colours[(lid, index)] = tuple(rgb)
+
+    def label_table(self, lid):
+        arr = self.layers.overlays[lid][1]
+        return {int(i): {"name": self.names.get((lid, int(i)), ""),
+                         "rgb": self.colours.get((lid, int(i)), (1, 2, 3)),
+                         "voxels": int((arr == i).sum())} for i in np.unique(arr) if i > 0}
+
+
+def label_ctl(tmp_path, data=None, plots=True):
+    app = FakeApp(tmp_path)
+    app.viewer_api = LabelAPI(make_data() if data is None else data, tmp_path, plots)
+    c = viewer.FmriController(app)
+    c.tr = TR
+    return c
+
+
+def test_make_clusters_adds_one_named_coloured_label_layer(tmp_path):
+    ctl = label_ctl(tmp_path)
+    ctl.generate_blocks(20.0, 20.0, 20.0, 5, "stim")
+    ctl.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})
+    ctl.wait()
+    assert ctl.contrast_names() == ["stim"]
+    ctl.make_clusters({"contrast": "stim", "map": "z", "threshold": 5.0, "two_sided": True,
+                       "min_size": 1, "connectivity": 26})
+    assert ctl.compute_threads and threading.get_ident() not in ctl.compute_threads
+    ctl.wait()
+    api = ctl.app.viewer_api
+    lab = [(k, v) for k, v in api.layers.overlays.items() if v[0] == "stim clusters"]
+    assert len(lab) == 1
+    lid, (_name, arr, fields) = lab[0]
+    assert fields["kind"] == "label" and arr.shape == SHAPE[:3]
+    assert arr[4, 4, 2] == 1 and ctl.cluster_table[0]["peak_ijk"] == (4, 4, 2)
+    n = len(ctl.cluster_table)
+    assert n >= 1 and set(np.unique(arr)) == set(range(n + 1))
+    for row in ctl.cluster_table:
+        assert api.names[(lid, row["label"])] == "cluster%02d" % row["label"]
+        r, g, b = api.colours[(lid, row["label"])]
+        assert (r > b) == (row["sign"] > 0)  # positive warm, negative cool
+    assert len({api.colours[(lid, r["label"])] for r in ctl.cluster_table}) == n
+    assert ctl.cluster_layer == lid
+
+
+def test_make_clusters_needs_a_glm_run(tmp_path):
+    ctl = label_ctl(tmp_path)
+    with pytest.raises(ValueError):
+        ctl.make_clusters({"contrast": "stim"})
+
+
+def _window_setup(tmp_path, plots=True):
+    shape = (4, 4, 2, 60)
+    data = np.zeros(shape)
+    events = [{"onset": 10.0, "duration": 4.0, "trial_type": "a"},
+              {"onset": 30.0, "duration": 6.0, "trial_type": "a"},
+              {"onset": 50.0, "duration": 2.0, "trial_type": "b"}]
+    for e in events:
+        sl = slice(int(e["onset"]), int(e["onset"] + e["duration"]))
+        data[0, 0, 0, sl] += 5.0
+        data[1, 1, 1, sl] += 10.0
+    ctl = label_ctl(tmp_path, data, plots)
+    ctl.tr = 1.0
+    ctl.events = [dict(e) for e in events]
+    seg = np.zeros(shape[:3], dtype=int)
+    seg[0, 0, 0] = 1
+    seg[1, 1, 1] = 2
+    lid = ctl.layers.add_overlay(seg, AFFINE, name="seg", kind="label")
+    api = ctl.app.viewer_api
+    api.set_label_name(lid, 1, "left")
+    api.set_label_color(lid, 1, (255, 0, 0))
+    api.set_label_color(lid, 2, (0, 0, 255))
+    return ctl, lid
+
+
+def test_window_average_over_label_layer_one_curve_per_label(tmp_path):
+    ctl, lid = _window_setup(tmp_path)
+    res = ctl.compute_window({"source": "label", "layer": lid, "condition": "a", "pre": 1.0, "post": 0.0})
+    assert [e["name"] for e in res["entries"]] == ["left", "label 2"]
+    assert [e["rgb"] for e in res["entries"]] == [(255, 0, 0), (0, 0, 255)]
+    t = list(res["time"])
+    assert t == [-1.0, 0, 1, 2, 3, 4, 5, 6]  # longest event: duration 6
+    left, right = res["entries"]
+    assert res["title"] == "a window average" and left["n"] == 2
+    assert left["mean"][t.index(0.0)] == pytest.approx(5.0)
+    assert left["mean"][t.index(4.0)] == pytest.approx(2.5)  # event 1 (dur 4) is off, event 2 on
+    assert left["mean"][t.index(6.0)] == pytest.approx(0.0)  # only event 2: its own sample, after the end
+    assert np.isnan(left["sem"][t.index(6.0)])
+    assert right["mean"][t.index(0.0)] == pytest.approx(10.0)
+
+
+def test_window_average_shows_curves_in_viewer(tmp_path):
+    ctl, lid = _window_setup(tmp_path)
+    ctl.compute_window({"source": "label", "layer": lid, "condition": "all", "pre": 1.0, "post": 1.0})
+    assert ctl.show_window() is True
+    (call,) = ctl.app.viewer_api.plots.calls
+    assert call["title"] == "all events window average"
+    assert len(call["entries"]) == 2 and call["entries"][0]["colour"] == (255, 0, 0)
+    assert np.allclose(call["x"], ctl.window["time"])
+    assert set(call["entries"][0]) >= {"value", "name", "colour", "mean", "sem"}
+
+
+def test_window_average_falls_back_without_plots_show(tmp_path):
+    ctl, lid = _window_setup(tmp_path, plots=False)
+    seen = []
+    ctl.on_change = seen.append
+    ctl.compute_window({"source": "label", "layer": lid, "pre": 0.0, "post": 0.0})
+    assert ctl.show_window() is False
+    assert "plots.show" in ctl.status and "window_canvas" in seen
+
+
+def test_window_average_crosshair_and_roi(tmp_path):
+    ctl, _ = _window_setup(tmp_path)
+    ctl.app.viewer_api.view.crosshair = (0, 0, 0)
+    res = ctl.compute_window({"source": "crosshair", "condition": "b", "pre": 0.0, "post": 0.0})
+    assert [e["name"] for e in res["entries"]] == ["voxel 0,0,0"]
+    assert res["entries"][0]["mean"][0] == pytest.approx(5.0)
+    pytest.importorskip("brkraw_viewer.core.roi")
+
+    class Rois:
+        def list(self):
+            return [{"id": "R1", "shape": "rect", "geometry": (0, 0, 0, 0), "axis": 2, "index": 0},
+                    {"id": "R2", "shape": "rect", "geometry": (1, 1, 1, 1), "axis": 2, "index": 1,
+                     "color": "#00ff00"}]
+
+    ctl.app.viewer_api.rois = Rois()
+    res = ctl.compute_window({"source": "roi", "condition": "b", "pre": 0.0, "post": 0.0})
+    assert [e["name"] for e in res["entries"]] == ["ROI R1", "ROI R2"]
+    assert res["entries"][1]["color"] == "#00ff00"
+    assert res["entries"][1]["mean"][0] == pytest.approx(10.0)
+
+
+def test_window_average_refuses_without_events(tmp_path):
+    ctl = label_ctl(tmp_path)
+    with pytest.raises(ValueError):
+        ctl.compute_window({"source": "crosshair"})
