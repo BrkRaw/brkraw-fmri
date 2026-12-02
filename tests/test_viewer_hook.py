@@ -136,19 +136,19 @@ def test_glm_adds_layers_off_main_thread(ctl):
     assert ctl.compute_threads and threading.get_ident() not in ctl.compute_threads
     layers = ctl.app.viewer_api.layers.overlays
     names = sorted(v[0] for v in layers.values())
-    assert names == ["GLM t: stim"]  # only the t map of the first contrast is a layer by default
+    assert names == ["GLM t: stim > baseline"]  # only the t map of the first contrast is a layer by default
     assert "stim:z" in ctl.glm_maps and "model:r2" in ctl.glm_maps  # every map is computed
     ctl.update_layers(["stim:t", "stim:z", "stim:beta", "stim:p"], threshold=2.0, cmap="hot")
     names = sorted(v[0] for v in layers.values())
-    assert names == ["GLM beta: stim", "GLM p: stim", "GLM t: stim", "GLM z: stim"]
-    z = [v[1] for v in layers.values() if v[0] == "GLM z: stim"][0]
+    assert names == ["GLM beta: stim > baseline", "GLM p: stim > baseline", "GLM t: stim > baseline", "GLM z: stim > baseline"]
+    z = [v[1] for v in layers.values() if v[0] == "GLM z: stim > baseline"][0]
     assert z[4, 4, 2] > 3
     assert all(v[2]["cmap"] == "hot" for v in layers.values())
     # a second run replaces the layers
     ctl.run_glm({})
     ctl.wait()
     assert len(layers) == 1
-    assert "GLM t: stim" in {v[0] for v in layers.values()}
+    assert "GLM t: stim > baseline" in {v[0] for v in layers.values()}
 
 
 def test_glm_bad_contrast_reports_error(ctl):
@@ -470,7 +470,7 @@ def test_nifti_opens_external_and_results_become_layers(tmp_path):
     ctl.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})
     ctl.wait()
     names = sorted(v[0] for v in ctl.app.viewer_api.layers.overlays.values())
-    assert names == ["GLM t: stim"]
+    assert names == ["GLM t: stim > baseline"]
     ts, title = ctl.timeseries("crosshair")
     assert title == "voxel 4,4,2" and ts.mean() > 100.5
 
@@ -1047,9 +1047,9 @@ def test_update_layers_adds_only_the_checked_maps(tmp_path):
     n = lay.n
     ctl.update_layers(["stim:t", "model:r2"])
     assert lay.n == n + 1  # only r2 was added; t stayed
-    assert sorted(v[0] for v in lay.overlays.values()) == ["GLM r2", "GLM t: stim"]
+    assert sorted(v[0] for v in lay.overlays.values()) == ["GLM R\u00b2: model", "GLM t: stim > baseline"]
     ctl.update_layers(["model:r2"])  # unchecking t removes just that layer
-    assert [v[0] for v in lay.overlays.values()] == ["GLM r2"]
+    assert [v[0] for v in lay.overlays.values()] == ["GLM R\u00b2: model"]
     assert len(ctl.results) == len(ctl.glm_maps)  # nothing was refitted or dropped
 
 
@@ -1144,11 +1144,11 @@ def test_thresholded_layers_are_nan_below_threshold_and_outside_mask(tmp_path):
     mask = np.asarray(ctl.glm_mask, dtype=bool)
     keep = (np.abs(z) >= 3.0) & mask
     assert keep.any() and (~keep).any()
-    for name in ("GLM z: stim", "GLM t: stim"):
+    for name in ("GLM z: stim > baseline", "GLM t: stim > baseline"):
         a = arrs[name]
         assert a.dtype == np.float32
         assert np.isnan(a[~keep]).all() and np.isfinite(a[keep]).all()
-    assert np.isnan(arrs["GLM beta: stim"][~keep]).all()  # every kind follows the same voxels
+    assert np.isnan(arrs["GLM beta: stim > baseline"][~keep]).all()  # every kind follows the same voxels
     assert np.isfinite(np.asarray(ctl.glm_maps["stim:z"])).all()  # saved maps stay unthresholded
 
 
@@ -1273,11 +1273,8 @@ def test_tab_fixes_in_tk(tmp_path):
         assert "may remove the task signal" in v["pp_warning"].get()
         assert "use >= 120 s" in v["status"].get()
         assert "may remove the task signal" in v["drift_hint"].get()
-        # 5 colour map is a read-only drop-down
-        combos = [w for w in _walk(tab) if w.winfo_class() == "TCombobox"
-                  and str(w.cget("textvariable")) == str(v["cmap"])]
-        assert len(combos) == 1 and str(combos[0].cget("state")) == "readonly"
-        assert tuple(combos[0].cget("values")) == viewer.layer_cmaps(None)
+        # 5 there is no shared colour map: every map row of GLM results has its own (see test_glm_results_layout)
+        assert "cmap" not in v and "cmap" not in opts
         # 6 the GLM data drop-down offers no Averaged until an average exists; no averaged-block button
         assert "avg_glm_button" not in v and "Averaged" not in v["input_boxes"]["glm"][1].cget("values")
     finally:
@@ -1432,7 +1429,7 @@ def test_results_tab_default_contrasts_and_cluster_table_in_tk(tmp_path):
         root.update()
         assert v["contrasts_text"]().strip() == "stim: 1"
         assert v["notebook"].select() == str(v["results_tab"])
-        assert v["contrast"].get() == "stim"
+        assert v["contrast"].get() == "stim > baseline"
         v["map"].set("z")
         v["min_size"].set("1")  # the fixture activation is a single voxel, below the default 5
         v["find_clusters"]()
