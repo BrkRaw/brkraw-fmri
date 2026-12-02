@@ -82,6 +82,22 @@ def estimate_motion(data: np.ndarray, voxel_size: Sequence[float]) -> Tuple[np.n
     return motion_mod.realign(data, voxel_size=voxel_size, mask=mask)
 
 
+def default_contrasts(conds: Sequence[str]) -> List[Dict[str, Any]]:
+    """One contrast per condition: 1 on its column, 0 elsewhere."""
+    return [{"name": c, "vector": [1.0 if k == c else 0.0 for k in conds]} for c in conds]
+
+
+def contrasts_text(cons: Sequence[Dict[str, Any]]) -> str:
+    """Contrasts as the lines of the Contrasts box (``name: w1 w2 ...``)."""
+    lines = []
+    for c in cons:
+        vec = c["vector"]
+        if isinstance(vec, str):
+            vec = [float(v) for v in vec.replace(",", " ").split()]
+        lines.append("%s: %s" % (c["name"], " ".join("%g" % float(v) for v in vec)))
+    return "\n".join(lines)
+
+
 def _contrast_vectors(opts: Dict[str, Any], names: Sequence[str], conds: Sequence[str]
                       ) -> List[Tuple[str, np.ndarray]]:
     """Expand contrasts given over the conditions to vectors over all design columns."""
@@ -452,6 +468,8 @@ class FmriController:
         self.glm_events_used: List[Row] = []
         self.glm_tr = 1.0
         self.glm_contrasts: List[str] = []
+        self.glm_contrasts_used: List[Dict[str, Any]] = []
+        self.cluster_selected: Optional[int] = None
         self.glm_names: List[str] = []
         self._map_threshold = 0.0
         self.map_layers: Dict[str, str] = {}
@@ -1522,6 +1540,9 @@ class FmriController:
         hrf_params = self.hrf_params(opts)
         ar1 = bool(opts.get("ar1", False))
         conds = sorted({str(r.get("trial_type", "n/a")) for r in events})
+        if not opts.get("contrasts"):
+            opts = dict(opts, contrasts=default_contrasts(conds))
+        self.glm_contrasts_used = [dict(c) for c in opts["contrasts"]]
         mask = self.analysis_mask(data)
 
         def job(progress: Callable[[str, float], None], cancel: threading.Event) -> Dict[str, Any]:
@@ -1597,7 +1618,7 @@ class FmriController:
         """Time series of the working data at the crosshair, a ROI, a label or a cluster."""
         if source == "cluster":
             if self.cluster_labels is None:
-                raise ValueError("cluster: got none, expected Make clusters first")
+                raise ValueError("cluster: got none, expected Find clusters first")
             data, _ = self.image()
             idx = int(label) if label is not None else 1
             sel = self.cluster_labels == idx
@@ -1724,9 +1745,24 @@ class FmriController:
                 out.append(str(label))
         return out
 
+    def cluster_mask(self, shape: Sequence[int]) -> Optional[np.ndarray]:
+        """GLM analysis mask combined with the chosen mask (file or layer); None when neither exists."""
+        mask: Optional[np.ndarray] = None
+        shape = tuple(shape)[:3]
+        if self.glm_mask is not None and np.shape(self.glm_mask) == shape:
+            mask = np.asarray(self.glm_mask, dtype=bool)
+        try:
+            um = self.user_mask(shape)
+        except ValueError:
+            um = None
+        if um is not None and np.shape(um) == shape:
+            mask = um if mask is None else (mask & um)
+        return mask
+
     def make_clusters(self, opts: Dict[str, Any]) -> threading.Thread:
         """Threshold a z or t map of the last run into clusters; adds ONE label layer."""
-        contrast = opts.get("contrast") or (self.contrast_names() or [None])[0]
+        names = self.contrast_names() or list(self.glm_contrasts)
+        contrast = opts.get("contrast") or (names or [None])[0]
         kind = str(opts.get("map", "z"))
         vol = next((v for r, lb, v in self.results if r == kind and lb == contrast), None)
         if vol is None:
@@ -1740,16 +1776,23 @@ class FmriController:
         two = bool(opts.get("two_sided", True))
         min_size = int(opts.get("min_size", 1))
         conn = int(opts.get("connectivity", 26))
-        mask = self._mask
+        mask = self.cluster_mask(np.shape(vol))
+        absval = "|%s|" % kind if two else kind
 
         def done(res: Tuple[np.ndarray, List[dict]]) -> None:
             labels, table = res
+            self.cluster_selected = None
             if not table:
                 self.remove_layer(self.cluster_layer)
                 self.cluster_layer = None
                 self.cluster_labels = None
                 self.cluster_table = []
-                self._done_status("clusters: none above threshold %g" % thr)
+                v = np.abs(np.asarray(vol, dtype=float)) if two else np.asarray(vol, dtype=float)
+                if mask is not None:
+                    v = v[mask]
+                v = v[np.isfinite(v)]
+                top = "%.3g" % float(v.max()) if v.size else "n/a"
+                self._done_status("no clusters: max %s in the mask is %s (threshold %g)" % (absval, top, thr))
                 self.on_change("clusters")
                 return
             self.remove_layer(self.cluster_layer)
@@ -1759,16 +1802,36 @@ class FmriController:
             api = self.api
             colours = _cluster_colours(table)
             for row, rgb in zip(table, colours):
-                api.set_label_name(lid, int(row["label"]), str(row["name"]))
-                api.set_label_color(lid, int(row["label"]), rgb)
+                set_name = getattr(api, "set_label_name", None)
+                set_colour = getattr(api, "set_label_color", None)
+                if callable(set_name):
+                    set_name(lid, int(row["label"]), str(row["name"]))
+                if callable(set_colour):
+                    set_colour(lid, int(row["label"]), rgb)
                 row["rgb"] = rgb
+                xyz = np.asarray(affine, dtype=float) @ np.append(np.asarray(row["peak_ijk"], dtype=float), 1.0)
+                row["peak_xyz"] = tuple(float(v) for v in xyz[:3])
             self.cluster_layer = lid
             self.cluster_table = table
-            self._done_status("clusters: %d in layer %r" % (len(table), "%s clusters" % contrast))
+            self._done_status("%d clusters (%s > %g, >= %d voxels)" % (len(table), absval, thr, min_size))
             self.on_change("clusters")
 
         return self.submit(lambda: clusters.find_clusters(
             vol, thr, two_sided=two, min_size=min_size, connectivity=conn, mask=mask, voxel_size=vox), done)
+
+    def select_cluster(self, idx: int) -> Tuple[int, int, int]:
+        """Move the crosshair to the peak of cluster ``idx`` and remember it for the time plot."""
+        row = next((r for r in self.cluster_table if int(r["label"]) == int(idx)), None)
+        if row is None:
+            raise ValueError("cluster %s: got none, expected one of %s"
+                             % (idx, [r["label"] for r in self.cluster_table]))
+        ijk = tuple(int(v) for v in row["peak_ijk"])
+        self.api.view.crosshair = ijk
+        self.cluster_selected = int(idx)
+        return ijk  # type: ignore[return-value]
+
+    def cluster_ids(self) -> List[int]:
+        return [int(r["label"]) for r in self.cluster_table]
 
     # ---- window averages over ROIs and labels
     def _roi_mask(self, roi: Dict[str, Any], data: np.ndarray) -> np.ndarray:
@@ -2330,6 +2393,13 @@ class FmriViewerHook:
             inner.columnconfigure(0, weight=1)
             return inner
 
+        def page(title: str) -> Any:
+            """A sub-tab that must fit the window without scrolling."""
+            outer = ttk.Frame(nb)
+            nb.add(outer, text=title)
+            outer.columnconfigure(0, weight=1)
+            return outer
+
         def frame(parent_: Any, title: str, row: int) -> Any:
             f = ttk.LabelFrame(parent_, text=title, padding=4)
             f.grid(row=row, column=0, sticky="ew", padx=4, pady=3)
@@ -2493,10 +2563,10 @@ class FmriViewerHook:
         avg_glm_btn.state(["disabled"])
 
         # ---- GLM
-        gf = scrolled("GLM")
+        gf = page("GLM model")
         on_label(gf, "GLM")
         mf = frame(gf, "Model", 1)
-        mtext = tk.Text(mf, height=7, width=20, wrap="word", state="disabled")
+        mtext = tk.Text(mf, height=4, width=20, wrap="word", state="disabled")
         mtext.grid(row=0, column=0, sticky="ew")
         mf.columnconfigure(0, weight=1)
         hf = frame(gf, "HRF and design", 2)
@@ -2546,9 +2616,37 @@ class FmriViewerHook:
             row=8, column=0, columnspan=4, sticky="w", **PAD)
         ttk.Label(hf, text="Contrasts (one per line: name: v1 v2 ...)").grid(
             row=5, column=0, columnspan=4, sticky="w", **PAD)
-        ctext = tk.Text(hf, height=3, width=20)
+        ctext = tk.Text(hf, height=2, width=20)
         ctext.grid(row=6, column=0, columnspan=4, sticky="ew", **PAD)
-        hrf_canvas = tk.Canvas(hf, width=300, height=140, background="white")
+        c_example = "stim: 1   (one per line: name: weights per condition)"
+        c_ph = [True]
+        ctext.insert("1.0", c_example)
+        ctext.configure(foreground=GREY)
+
+        def ct_get() -> str:
+            return "" if c_ph[0] else ctext.get("1.0", "end")
+
+        def ct_set(text: str) -> None:
+            ctext.delete("1.0", "end")
+            c_ph[0] = False
+            ctext.configure(foreground="black")
+            ctext.insert("end", text)
+
+        def ct_focus_in(_e: Any = None) -> None:
+            if c_ph[0]:
+                ctext.delete("1.0", "end")
+                c_ph[0] = False
+                ctext.configure(foreground="black")
+
+        def ct_focus_out(_e: Any = None) -> None:
+            if not c_ph[0] and not ctext.get("1.0", "end").strip():
+                c_ph[0] = True
+                ctext.insert("1.0", c_example)
+                ctext.configure(foreground=GREY)
+
+        ctext.bind("<FocusIn>", ct_focus_in)
+        ctext.bind("<FocusOut>", ct_focus_out)
+        hrf_canvas = tk.Canvas(hf, width=300, height=90, background="white")
         hrf_canvas.grid(row=7, column=0, columnspan=4, sticky="ew", **PAD)
         for c_ in range(4):
             hf.columnconfigure(c_, weight=1)
@@ -2562,7 +2660,7 @@ class FmriViewerHook:
 
         def glm_opts(layers: Optional[List[str]] = None) -> Dict[str, Any]:
             cons = []
-            for ln in ctext.get("1.0", "end").splitlines():
+            for ln in ct_get().splitlines():
                 if ":" in ln:
                     n, v = ln.split(":", 1)
                     cons.append({"name": n.strip(), "vector": v.strip()})
@@ -2597,29 +2695,58 @@ class FmriViewerHook:
             g[k].trace_add("write", refresh_model)
         g_ar1.trace_add("write", refresh_model)
         glm_hint = tk.StringVar(value="")
-        action(gf, 3, "Run GLM", lambda: guarded(lambda: ctl.run_glm(glm_opts())), has_events, hint=glm_hint)
+        def run_glm_gui() -> Any:
+            o = glm_opts()
+            was_empty = not o["contrasts"]
+            th = ctl.run_glm(o)
+            if was_empty:
+                ct_set(contrasts_text(ctl.glm_contrasts_used))  # the default contrasts, visible
+            return th
 
-        lyf = frame(gf, "Show as layer (all maps are computed and saved)", 5)
+        action(gf, 3, "Run GLM", lambda: guarded(run_glm_gui), has_events, hint=glm_hint)
+
+        # ---- GLM results
+        rp = page("GLM results")
+        res_hint = tk.StringVar(value="Run the GLM in GLM model first")
+        res_hint_label = ttk.Label(rp, textvariable=res_hint, foreground=GREY)
+        res_hint_label.grid(row=0, column=0, sticky="w", padx=6, pady=6)
+        results_frame = ttk.Frame(rp)
+        results_frame.columnconfigure(0, weight=1)
+        cl_con, cl_map = tk.StringVar(value=""), tk.StringVar(value="z")
+        cl_min, cl_two = tk.StringVar(value="5"), tk.BooleanVar(value=True)
+        cl_conn, cl_adv = tk.StringVar(value="26"), tk.BooleanVar(value=False)
+
+        mpf = frame(results_frame, "Map", 0)
+        ttk.Label(mpf, text="contrast").grid(row=0, column=0, sticky="w", **PAD)
+        cl_combo = ttk.Combobox(mpf, textvariable=cl_con, values=(), width=14, state="readonly")
+        cl_combo.grid(row=0, column=1, sticky="w", **PAD)
+        ttk.Label(mpf, text="map").grid(row=0, column=2, sticky="e", **PAD)
+        ttk.Combobox(mpf, textvariable=cl_map, values=("z", "t"), width=4, state="readonly").grid(
+            row=0, column=3, sticky="w", **PAD)
+        entry(mpf, "threshold |value|", g["thr"], 1, 0, 6)
+        ttk.Checkbutton(mpf, text="two-sided", variable=cl_two).grid(row=1, column=2, columnspan=2, sticky="w", **PAD)
+
+        lyf = frame(results_frame, "Show as layer (all maps are computed and saved)", 1)
         layer_box = ttk.Frame(lyf)
         layer_box.grid(row=0, column=0, columnspan=4, sticky="ew")
-        layer_vars: Dict[str, Any] = {}
-        entry(lyf, "threshold |z|", g["thr"], 1, 0, 6)
-        ttk.Label(lyf, text="colour map").grid(row=1, column=2, sticky="w", **PAD)
+        ttk.Label(lyf, text="colour map").grid(row=1, column=0, sticky="w", **PAD)
         cmaps = layer_cmaps(app)
         if g["cmap"].get() not in cmaps:
             g["cmap"].set(cmaps[0])
         ttk.Combobox(lyf, textvariable=g["cmap"], values=cmaps, width=8, state="readonly").grid(
-            row=1, column=3, sticky="w", **PAD)
+            row=1, column=1, sticky="w", **PAD)
 
         def chosen_layers() -> List[str]:
             return [k for k, v in layer_vars.items() if v.get()]
+
+        layer_vars: Dict[str, Any] = {}
 
         def apply_layers() -> None:
             o = glm_opts()
             ctl.update_layers(chosen_layers(), o["threshold"], o["cmap"], 0.7)
 
         ttk.Button(lyf, text="Update layers", command=lambda: guarded(apply_layers)).grid(
-            row=2, column=3, sticky="e", **PAD)
+            row=1, column=3, sticky="e", **PAD)
 
         def build_layer_boxes() -> None:
             for w in layer_box.winfo_children():
@@ -2630,46 +2757,125 @@ class FmriViewerHook:
                 layer_vars[key] = v
                 ttk.Checkbutton(layer_box, text=key.replace(":", " "), variable=v,
                                 command=lambda: guarded(apply_layers)).grid(
-                    row=i // 3, column=i % 3, sticky="w", padx=4)
+                    row=i // 4, column=i % 4, sticky="w", padx=4)
 
-        # clusters
-        clf = frame(gf, "Clusters", 6)
-        cl_con, cl_map = tk.StringVar(value=""), tk.StringVar(value="z")
-        cl_thr, cl_min = tk.StringVar(value="3.1"), tk.StringVar(value="5")
-        cl_two, cl_conn = tk.BooleanVar(value=True), tk.StringVar(value="26")
-        ttk.Label(clf, text="contrast").grid(row=0, column=0, sticky="w", **PAD)
-        cl_combo = ttk.Combobox(clf, textvariable=cl_con, values=(), width=14)
-        cl_combo.grid(row=0, column=1, sticky="w", **PAD)
-        ttk.Label(clf, text="map").grid(row=0, column=2, sticky="e", **PAD)
-        ttk.Combobox(clf, textvariable=cl_map, values=("z", "t"), width=4, state="readonly").grid(
-            row=0, column=3, sticky="w", **PAD)
-        entry(clf, "threshold", cl_thr, 1, 0, 6)
-        ttk.Checkbutton(clf, text="two-sided", variable=cl_two).grid(row=1, column=2, columnspan=2, sticky="w", **PAD)
-        entry(clf, "min size (voxels)", cl_min, 2, 0, 6)
-        ttk.Label(clf, text="connectivity").grid(row=2, column=2, sticky="e", **PAD)
-        ttk.Combobox(clf, textvariable=cl_conn, values=("6", "18", "26"), width=4, state="readonly").grid(
-            row=2, column=3, sticky="w", **PAD)
-        ttk.Button(clf, text="Make clusters", command=lambda: guarded(lambda: ctl.make_clusters({
-            "contrast": cl_con.get() or None, "map": cl_map.get(), "threshold": num(cl_thr, 3.1),
-            "two_sided": cl_two.get(), "min_size": int(num(cl_min, 1)),
-            "connectivity": int(num(cl_conn, 26))}))).grid(row=3, column=3, sticky="e", **PAD)
-        ctree = ttk.Treeview(clf, columns=("label", "sign", "size", "peak", "ijk"), show="headings", height=4)
-        for col, w in (("label", 80), ("sign", 40), ("size", 50), ("peak", 60), ("ijk", 90)):
-            ctree.heading(col, text=col)
-            ctree.column(col, width=w)
-        ctree.grid(row=4, column=0, columnspan=4, sticky="ew", **PAD)
+        clf = frame(results_frame, "Clusters", 2)
+        ttk.Label(clf, text="min size (voxels)").grid(row=0, column=0, sticky="w", **PAD)
+        ttk.Entry(clf, textvariable=cl_min, width=6).grid(row=0, column=1, sticky="w", **PAD)
+        adv = ttk.Frame(clf)
+        adv.grid(row=1, column=0, columnspan=4, sticky="w")
+        ttk.Label(adv, text="connectivity").grid(row=0, column=0, sticky="w", **PAD)
+        ttk.Combobox(adv, textvariable=cl_conn, values=("6", "18", "26"), width=4, state="readonly").grid(
+            row=0, column=1, sticky="w", **PAD)
+
+        def toggle_adv() -> None:
+            if cl_adv.get():
+                adv.grid()
+            else:
+                adv.grid_remove()
+
+        ttk.Checkbutton(clf, text="advanced", variable=cl_adv, command=toggle_adv).grid(
+            row=0, column=2, sticky="w", **PAD)
+        toggle_adv()
+
+        def find_clusters_gui() -> Any:
+            return ctl.make_clusters({
+                "contrast": cl_con.get() or None, "map": cl_map.get(), "threshold": num(g["thr"], 3.1),
+                "two_sided": cl_two.get(), "min_size": int(num(cl_min, 1)),
+                "connectivity": int(num(cl_conn, 26))})
+
+        ttk.Button(clf, text="Find clusters", command=lambda: guarded(find_clusters_gui)).grid(
+            row=0, column=3, sticky="e", **PAD)
+        ccols = (("n", "#", 36), ("sign", "sign", 40), ("size", "voxels", 60), ("mm3", "mm3", 60),
+                 ("peak", "peak value", 70), ("pos", "peak position (mm)", 130))
+        ctree = ttk.Treeview(clf, columns=[c[0] for c in ccols], show="headings", height=6,
+                             selectmode="browse")
+        sort_state: Dict[str, bool] = {}
+
+        def sort_by(col: str) -> None:
+            rev = not sort_state.get(col, True)
+            sort_state[col] = rev
+
+            def key(iid: str) -> Any:
+                v = ctree.set(iid, col)
+                try:
+                    return (0, float(v.split(",")[0]) if col == "pos" else float(v))
+                except ValueError:
+                    return (1, v)
+
+            for pos, iid in enumerate(sorted(ctree.get_children(""), key=key, reverse=rev)):
+                ctree.move(iid, "", pos)
+
+        for col, text_, w in ccols:
+            ctree.heading(col, text=text_, command=lambda c=col: sort_by(c))
+            ctree.column(col, width=w, anchor="w")
+        ctree.grid(row=2, column=0, columnspan=4, sticky="ew", **PAD)
 
         # time plot
-        tpf = frame(gf, "Time plot (data and fitted model, in the viewer's plot window)", 7)
+        tpf = frame(results_frame, "Time plot (data and fitted model, in the viewer's plot window)", 3)
         tp_src, tp_idx, tp_cond = tk.StringVar(value="crosshair"), tk.StringVar(value="1"), tk.BooleanVar(value=False)
         ttk.Label(tpf, text="at").grid(row=0, column=0, sticky="w", **PAD)
-        ttk.Combobox(tpf, textvariable=tp_src, values=("crosshair", "roi", "cluster", "label"), width=10,
+        ttk.Combobox(tpf, textvariable=tp_src, values=("crosshair", "ROI", "cluster", "label"), width=10,
                      state="readonly").grid(row=0, column=1, sticky="w", **PAD)
-        entry(tpf, "cluster / label", tp_idx, 0, 2, 5)
+        ttk.Label(tpf, text="number").grid(row=0, column=2, sticky="e", **PAD)
+        tp_box = ttk.Combobox(tpf, textvariable=tp_idx, values=(), width=6)
+        tp_box.grid(row=0, column=3, sticky="w", **PAD)
         ttk.Checkbutton(tpf, text="each condition's fit", variable=tp_cond).grid(
             row=1, column=0, columnspan=3, sticky="w", **PAD)
-        ttk.Button(tpf, text="Plot", command=lambda: guarded(lambda: ctl.show_time_plot(
-            tp_src.get(), int(num(tp_idx, 1)), bool(tp_cond.get())))).grid(row=1, column=3, sticky="e", **PAD)
+
+        def tp_source() -> str:
+            return tp_src.get().lower()
+
+        def plot_time() -> Any:
+            return ctl.show_time_plot(tp_source(), int(num(tp_idx, 1)), bool(tp_cond.get()))
+
+        ttk.Button(tpf, text="Plot", command=lambda: guarded(plot_time)).grid(row=1, column=3, sticky="e", **PAD)
+
+        def label_ids() -> List[int]:
+            try:
+                data, _ = ctl.image()
+                shape = np.shape(data)[:3]
+                arr = ctl.current_labels(shape)
+                if arr is None and ctl.labels_sel is not None and ctl.labels_sel[0] == "layer":
+                    arr = ctl.layer_array(ctl.labels_sel, "labels", shape)
+                if arr is None:
+                    return []
+                return [int(v) for v in np.unique(arr) if v > 0]
+            except Exception:  # noqa: BLE001 - no image or labels yet
+                return []
+
+        def refresh_ids(*_a: Any) -> None:
+            src = tp_source()
+            ids = ctl.cluster_ids() if src == "cluster" else label_ids() if src == "label" else []
+            tp_box.configure(values=tuple(str(i) for i in ids),
+                             state="disabled" if src in ("crosshair", "roi") else "normal")
+            if ids and tp_idx.get() not in {str(i) for i in ids}:
+                tp_idx.set(str(ids[0]))
+
+        tp_src.trace_add("write", refresh_ids)
+
+        def on_cluster_row(_e: Any = None) -> None:
+            sel = ctree.selection()
+            if not sel:
+                return
+            idx = int(sel[0])
+            ctl.select_cluster(idx)
+            tp_src.set("cluster")
+            tp_idx.set(str(idx))
+
+        ctree.bind("<<TreeviewSelect>>", lambda e: guarded(on_cluster_row))
+        ttk.Button(clf, text="Plot time course", command=lambda: guarded(lambda: ctl.show_time_plot(
+            "cluster", int(ctree.selection()[0]) if ctree.selection() else 1, bool(tp_cond.get())))).grid(
+            row=3, column=3, sticky="e", **PAD)
+
+        def show_results(on: bool) -> None:
+            if on:
+                res_hint_label.grid_remove()
+                results_frame.grid(row=1, column=0, sticky="ew")
+            else:
+                results_frame.grid_remove()
+                res_hint_label.grid()
+
 
         # ---- Resting state
         rf = scrolled("Resting state")
@@ -2830,7 +3036,11 @@ class FmriViewerHook:
             "pp_cutoff_conv": pp_conv, "pp_warning": pp_warn, "drift_conv": g_conv,
             "drift_hint": g_drift_hint, "status": status_var, "hrf": g["hrf"], "derivatives": g["der"],
             "cmap": g["cmap"], "pp": pp, "glm": g, "avg_glm_button": avg_glm_btn,
-            "hrf_fields": hrf_fields, "reset_button": reset_btn, "derivatives_box": der_box}
+            "hrf_fields": hrf_fields, "reset_button": reset_btn, "derivatives_box": der_box,
+            "contrasts_box": ctext, "contrasts_text": ct_get, "cluster_tree": ctree, "results_tab": rp,
+            "results_hint": res_hint_label, "results_body": results_frame, "contrast": cl_con, "map": cl_map,
+            "tp_source": tp_src, "tp_number": tp_idx, "tp_box": tp_box, "find_clusters": find_clusters_gui,
+            "run_glm": run_glm_gui, "notebook": nb, "min_size": cl_min}
         root.fmri_glm_opts = glm_opts  # type: ignore[attr-defined]
 
         # ---- wiring
@@ -2876,7 +3086,7 @@ class FmriViewerHook:
                 text = nb.tab(nb.select(), "text")
             except tk.TclError:
                 return
-            if text in ("Average", "GLM") and not has_events():
+            if text in ("Average", "GLM model", "GLM results") and not has_events():
                 status_var.set(EVENTS_MSG)
 
         nb.bind("<<NotebookTabChanged>>", on_tab_changed)
@@ -2902,15 +3112,25 @@ class FmriViewerHook:
                     build_layer_boxes()
                 for k, v in layer_vars.items():
                     v.set(k in ctl.map_layers)
-                cl_combo.configure(values=tuple(ctl.contrast_names()))
-                if not cl_con.get() and ctl.contrast_names():
-                    cl_con.set(ctl.contrast_names()[0])
+                names_ = ctl.contrast_names()
+                cl_combo.configure(values=tuple(names_))
+                if names_ and cl_con.get() not in names_:
+                    cl_con.set(names_[0])
+                show_results(bool(ctl.glm_maps))
+                if what == "results" and ctl.glm_maps:
+                    nb.select(rp)
                 refresh_model()
+            if what in ("invalidated", "data") and not ctl.glm_maps:
+                show_results(False)
             if what == "clusters":
                 ctree.delete(*ctree.get_children())
                 for r in ctl.cluster_table:
-                    ctree.insert("", "end", values=(r["name"], "+" if r["sign"] > 0 else "-", r["size"],
-                                                    "%.3g" % r["peak"], "%d,%d,%d" % tuple(r["peak_ijk"])))
+                    pos = r.get("peak_xyz") or r["peak_ijk"]
+                    ctree.insert("", "end", iid=str(r["label"]), values=(
+                        r["label"], "+" if r["sign"] > 0 else "-", r["size"],
+                        "%.1f" % r.get("volume_mm3", 0.0), "%.3g" % r["peak"],
+                        "%.1f, %.1f, %.1f" % tuple(pos)))
+                refresh_ids()
             if what == "rest":
                 view_box.configure(values=tuple(ctl.rest_view_names()))
             if what == "events":

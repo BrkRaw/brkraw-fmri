@@ -337,7 +337,7 @@ def test_build_tab_in_tk_and_run_glm(tmp_path):
         ctl = tab.fmri_controller
         nb = [w for w in _walk(tab) if w.winfo_class() == "TNotebook"][0]
         assert [nb.tab(i, "text") for i in range(len(nb.tabs()))] == [
-            "Preprocess", "Paradigm", "Average", "GLM", "Resting state", "QC"]
+            "Preprocess", "Paradigm", "Average", "GLM model", "GLM results", "Resting state", "QC"]
         assert len(app.viewer_api.events.subs) == 7
         ctl.tr = TR
         ctl.generate_blocks(20.0, 20.0, 20.0, 5, "stim")
@@ -1324,3 +1324,121 @@ def test_line_plot_y_labels_left_of_frame():
     ylabels = [t for t in cv.texts if t[2].get("anchor") in ("se", "ne") and t[0] < frame_x + 1]
     assert len(ylabels) == 2
     assert all(t[0] < frame_x for t in ylabels)
+
+
+# ---- clusters that work out of the box (WI-0183)
+def _stim_ctl(tmp_path):
+    ctl = label_ctl(tmp_path)
+    ctl.generate_blocks(20.0, 20.0, 20.0, 5, "stim")
+    return ctl
+
+
+def test_default_contrasts_are_used_and_recorded(tmp_path):
+    ctl = _stim_ctl(tmp_path)
+    ctl.run_glm({})  # empty Contrasts box
+    ctl.wait()
+    assert ctl.glm_contrasts_used == [{"name": "stim", "vector": [1.0]}]
+    assert viewer.contrasts_text(ctl.glm_contrasts_used) == "stim: 1"
+    assert ctl.contrast_names() == ["stim"]
+
+
+def test_clusters_with_the_default_contrast_and_threshold(tmp_path):
+    ctl = _stim_ctl(tmp_path)
+    ctl.run_glm({})
+    ctl.wait()
+    ctl.make_clusters({})  # no contrast, default threshold 3.1
+    ctl.wait()
+    assert ctl.cluster_table and ctl.cluster_table[0]["peak_ijk"] == (4, 4, 2)
+    assert ctl.status.startswith("%d clusters (|z| > 3.1, >= 1 voxels)" % len(ctl.cluster_table))
+    row = ctl.cluster_table[0]
+    assert "volume_mm3" in row and len(row["peak_xyz"]) == 3
+    assert row["peak_xyz"] == (8.0, 8.0, 6.0)  # AFFINE is diag(2, 2, 3)
+
+
+def test_clusters_use_the_glm_mask(tmp_path):
+    ctl = _stim_ctl(tmp_path)
+    ctl.run_glm({})
+    ctl.wait()
+    mask = np.zeros(SHAPE[:3], bool)
+    mask[:, :, 0] = True  # excludes the active voxel at z = 2
+    ctl.glm_mask = mask
+    ctl.make_clusters({"threshold": 3.1})
+    ctl.wait()
+    assert ctl.cluster_labels is None or not (ctl.cluster_labels[~mask] > 0).any()
+    assert all(r["peak_ijk"][2] == 0 for r in ctl.cluster_table)
+    assert (4, 4, 2) not in [r["peak_ijk"] for r in ctl.cluster_table]
+
+
+def test_no_clusters_message_names_the_maximum(tmp_path):
+    ctl = _stim_ctl(tmp_path)
+    ctl.run_glm({})
+    ctl.wait()
+    mask = np.zeros(SHAPE[:3], bool)
+    mask[0, 0, 0] = True
+    ctl.glm_mask = mask
+    ctl.make_clusters({"threshold": 50.0})
+    ctl.wait()
+    z = next(v for r, lb, v in ctl.results if r == "z" and lb == "stim")
+    assert ctl.cluster_table == []
+    assert ctl.status == "no clusters: max |z| in the mask is %.3g (threshold 50)" % abs(z[0, 0, 0])
+
+
+def test_selecting_a_cluster_moves_the_crosshair_and_feeds_the_time_plot(tmp_path):
+    ctl = _stim_ctl(tmp_path)
+    ctl.run_glm({})
+    ctl.wait()
+    ctl.make_clusters({"threshold": 5.0})
+    ctl.wait()
+    ctl.app.viewer_api.view.crosshair = (0, 0, 0)
+    assert ctl.select_cluster(1) == (4, 4, 2)
+    assert tuple(ctl.app.viewer_api.view.crosshair) == (4, 4, 2)
+    assert ctl.cluster_selected == 1 and ctl.cluster_ids()[0] == 1
+    assert ctl.show_time_plot("cluster", ctl.cluster_selected) is True
+    assert ctl.app.viewer_api.plots.calls[-1]["entries"][1]["name"] == "fitted model"
+    with pytest.raises(ValueError):
+        ctl.select_cluster(999)
+
+
+@gui
+def test_results_tab_default_contrasts_and_cluster_table_in_tk(tmp_path):
+    tk = pytest.importorskip("tkinter")
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip("no display: %s" % exc)
+    try:
+        app = FakeApp(tmp_path)
+        app.viewer_api = LabelAPI(make_data(), tmp_path)
+        tab = viewer.hook.build_tab(root, app)
+        tab.pack()
+        ctl = tab.fmri_controller
+        v = tab.fmri_vars
+        ctl.tr = TR
+        ctl.generate_blocks(20.0, 20.0, 20.0, 5, "stim")
+        root.update()
+        assert v["contrasts_text"]() == ""  # grey example only
+        assert not v["results_body"].winfo_ismapped()
+        v["run_glm"]()
+        for _ in range(200):
+            root.update()
+            if ctl.glm_maps:
+                break
+            root.after(50)
+        root.update()
+        assert v["contrasts_text"]().strip() == "stim: 1"
+        assert v["notebook"].select() == str(v["results_tab"])
+        assert v["contrast"].get() == "stim"
+        v["map"].set("z")
+        v["min_size"].set("1")  # the fixture activation is a single voxel, below the default 5
+        v["find_clusters"]()
+        ctl.wait()
+        root.update()
+        tree = v["cluster_tree"]
+        assert len(tree.get_children()) == len(ctl.cluster_table) >= 1
+        app.viewer_api.view.crosshair = (0, 0, 0)
+        tree.selection_set(tree.get_children()[0])
+        root.update()
+        assert tuple(app.viewer_api.view.crosshair) == (4, 4, 2)
+        assert v["tp_source"].get() == "cluster" and v["tp_number"].get() == "1"
+    finally:
+        root.destroy()
