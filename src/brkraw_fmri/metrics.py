@@ -181,3 +181,35 @@ def connectivity_matrix(ts_dict, fisher: bool = True):
     else:
         np.fill_diagonal(r, 1.0)
     return r, labels
+
+
+def calculate(data, tr: float, mask, *, which=("alff", "falff", "reho", "fc_strength"),
+              low: float = 0.01, high: float = 0.1, neighbours: int = 27, seed_ts=None,
+              progress=None, cancel=None) -> dict:
+    """Compute resting-state maps on already preprocessed data; returns name -> 3D map.
+
+    ``which`` picks from alff, falff, reho, fc_strength; ``seed_fc`` is added when ``seed_ts``
+    is given. No preprocessing happens here.
+    """
+    from . import _tick
+
+    known = ("alff", "falff", "reho", "fc_strength")
+    for w in which:
+        if w not in known:
+            raise ValueError("unknown metric %r" % (w,))
+    steps = list(which) + (["seed_fc"] if seed_ts is not None else [])
+    out: dict = {}
+    for i, name in enumerate(steps):
+        _tick(progress, cancel, name, i / max(len(steps), 1))
+        if name == "alff":
+            out[name] = alff(data, tr, low, high, mask)
+        elif name == "falff":
+            out[name] = falff(data, tr, low, high, mask)
+        elif name == "reho":
+            out[name] = reho(data, mask, neighbours)
+        elif name == "fc_strength":
+            out[name] = fc_strength(data, mask)
+        else:
+            out[name] = seed_correlation(data, seed_ts, mask)
+    _tick(progress, cancel, "done", 1.0)
+    return out

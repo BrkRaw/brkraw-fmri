@@ -178,21 +178,30 @@ def mask_mean(data: np.ndarray, mask: Optional[np.ndarray]) -> np.ndarray:
 
 def run_pipeline(data: np.ndarray, tr: float, steps: list, *, voxel_size: Sequence[float],
                  mask: Optional[np.ndarray] = None,
-                 motion: Optional[np.ndarray] = None) -> tuple:
+                 motion: Optional[np.ndarray] = None,
+                 progress=None, cancel=None) -> tuple:
     """Run ``steps`` in order; return (data, record).
 
     Each step is a dict with ``name`` in discard, detrend, regress, bandpass, smooth, mask plus
     its parameters: discard {n}; detrend {order}; regress {motion: 6|12|24, global: bool,
     mask_mean: bool}; bandpass {low, high}; smooth {fwhm_mm}; mask {threshold} (sets the mask
     from intensity when no mask is given). ``record`` lists the applied steps in order.
+
+    Also: motion {reference: "mean"|"first"} realigns the series and keeps its parameters for a
+    later regress step (and in the record as ``params``); highpass {cutoff_hz}. ``progress``
+    (label, fraction) is called per step; ``cancel`` (threading.Event) raises Cancelled.
     """
+    from . import _tick
+
     cur = _as4d(data)
     cur_mask = _check_mask(cur, mask)
     mot = None if motion is None else np.asarray(motion, dtype=float)
     record: list = []
-    for step in steps:
+    n_steps = max(len(steps), 1)
+    for i_step, step in enumerate(steps):
         step = dict(step)
         name = step.get("name")
+        _tick(progress, cancel, str(name), i_step / n_steps)
         if name == "discard":
             n = int(step["n"])
             cur = discard_volumes(cur, n)
@@ -218,6 +227,22 @@ def run_pipeline(data: np.ndarray, tr: float, steps: list, *, voxel_size: Sequen
             step.setdefault("low", 0.01)
             step.setdefault("high", 0.1)
             cur = bandpass(cur, tr, step["low"], step["high"], cur_mask)
+        elif name == "highpass":
+            cur = bandpass(cur, tr, float(step["cutoff_hz"]), None, cur_mask)
+        elif name == "motion":
+            from .motion import realign
+
+            ref = step.get("reference", "mean")
+            if ref == "first":
+                ref = 0
+            elif ref != "mean":
+                raise ValueError("motion reference must be 'mean' or 'first'")
+            base = i_step / n_steps
+            cur, mot = realign(
+                cur, voxel_size=voxel_size, reference=ref, mask=cur_mask,
+                progress=lambda lab, f, b=base: _tick(progress, None, "motion", b + f / n_steps),
+                cancel=cancel)
+            step["params"] = mot.tolist()
         elif name == "smooth":
             cur = smooth(cur, float(step["fwhm_mm"]), voxel_size)
         elif name == "mask":
@@ -226,5 +251,6 @@ def run_pipeline(data: np.ndarray, tr: float, steps: list, *, voxel_size: Sequen
             cur = cur * cur_mask[..., None]
         else:
             raise ValueError("unknown step %r" % (name,))
-        record.append(step if name != "regress" else step)
+        record.append(step)
+    _tick(progress, cancel, "done", 1.0)
     return cur, record

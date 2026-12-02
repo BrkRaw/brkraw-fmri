@@ -186,7 +186,8 @@ def _register(ref, mov, vox, params, mask, max_iter, tol):
     return p
 
 
-def realign(data, *, voxel_size, reference="mean", levels=(4, 2, 1), max_iter=20, tol=1e-4, mask=None):
+def realign(data, *, voxel_size, reference="mean", levels=(4, 2, 1), max_iter=20, tol=1e-4, mask=None,
+            progress=None, cancel=None):
     """Rigid-body realign a 4D series; returns ``(realigned, params)``.
 
     ``params`` has shape (t, 6) in the module's convention (see module docstring).
@@ -220,13 +221,17 @@ def realign(data, *, voxel_size, reference="mean", levels=(4, 2, 1), max_iter=20
         prepared.append((f, _downsample(ref, f), vox * f, m))
     if not prepared:
         prepared = [(1, ref, vox, mask)]
+    from . import _tick
+
     for t in range(nt):
+        _tick(progress, cancel, "realign", 0.9 * t / nt)
         p = np.zeros(6)
         for f, rf, vf, mf in prepared:
             p = _register(rf, _downsample(data[..., t], f), vf, p, mf, max_iter, tol)
         params[t] = p
     out = np.empty_like(data)
     for t in range(nt):
+        _tick(progress, cancel, "realign", 0.9 + 0.1 * t / nt)
         out[..., t] = apply_rigid(data[..., t], params[t], vox)
     return out, params
 

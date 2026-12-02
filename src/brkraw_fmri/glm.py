@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from typing import Any, Optional, Sequence
 
@@ -12,7 +13,12 @@ from .stats import f_sf, norm_isf, t_sf, t_to_z
 __all__ = [
     "GLMResult", "spm_hrf", "hrf_derivatives", "cosine_drift", "design_matrix",
     "fit_glm", "t_contrast", "f_contrast", "fit_glm_4d", "contrast_maps",
+    "hrf", "describe_hrf", "describe_model", "fitted", "condition_fit", "result_maps", "MAP_KINDS",
 ]
+
+MAP_KINDS = ("beta", "se", "t", "F", "z", "p", "-log10p")
+MODEL_MAPS = ("model:r2", "model:residual_sd")
+_CANON = dict(peak=6.0, undershoot=16.0, ratio=1.0 / 6.0, dispersion=1.0, u_dispersion=1.0)
 
 
 def _gamma_pdf(t: np.ndarray, shape: float) -> np.ndarray:
@@ -39,13 +45,51 @@ def spm_hrf(tr: float, oversampling: int = 16, time_length: float = 32.0,
     return h / h.sum()
 
 
-def hrf_derivatives(tr: float, oversampling: int = 16) -> tuple[np.ndarray, np.ndarray]:
-    """Time and dispersion derivatives of the SPM HRF on the oversampled grid."""
-    dt = tr / oversampling
-    h = _hrf_raw(tr, oversampling, 32.0, 0.0)
-    h_shift = _hrf_raw(tr, oversampling, 32.0, 0.1)
+def hrf(tr: float, *, peak: float = 6.0, undershoot: float = 16.0, ratio: float = 1.0 / 6.0,
+        dispersion: float = 1.0, u_dispersion: float = 1.0, length: float = 32.0,
+        oversampling: int = 16) -> tuple[np.ndarray, np.ndarray]:
+    """Double-gamma HRF (peak and undershoot in s); returns (t, h) with h summing to 1."""
+    h = _hrf_raw(tr, oversampling, length, 0.0, delay=peak, undershoot=undershoot,
+                 dispersion=dispersion, u_dispersion=u_dispersion, ratio=ratio)
+    t = np.arange(h.size) * (tr / oversampling)
+    return t, h / h.sum()
+
+
+def describe_hrf(*, peak: float = 6.0, undershoot: float = 16.0, ratio: float = 1.0 / 6.0,
+                 dispersion: float = 1.0, u_dispersion: float = 1.0, length: float = 32.0,
+                 oversampling: int = 16) -> str:
+    """One line naming the HRF and its parameters."""
+    canon = (abs(peak - 6.0) < 1e-9 and abs(undershoot - 16.0) < 1e-9
+             and abs(ratio - 1.0 / 6.0) < 1e-9 and dispersion == 1.0 and u_dispersion == 1.0)
+    r = "1/6" if abs(ratio - 1.0 / 6.0) < 1e-9 else f"{ratio:g}"
+    line = f"double-gamma HRF: peak {peak:g} s, undershoot {undershoot:g} s, ratio {r}"
+    if dispersion != 1.0 or u_dispersion != 1.0:
+        line += f", dispersion {dispersion:g}/{u_dispersion:g}"
+    return line + (" (SPM canonical)" if canon else " (custom)")
+
+
+def _kernel_params(hrf_params: Optional[dict]) -> dict:
+    allowed = {"peak", "undershoot", "ratio", "dispersion", "u_dispersion", "length", "oversampling"}
+    kw = dict(hrf_params or {})
+    bad = set(kw) - allowed
+    if bad:
+        raise ValueError(f"unknown hrf parameter(s) {sorted(bad)}")
+    return kw
+
+
+def hrf_derivatives(tr: float, oversampling: int = 16,
+                    hrf_params: Optional[dict] = None) -> tuple[np.ndarray, np.ndarray]:
+    """Time and dispersion derivatives of the HRF (SPM canonical by default)."""
+    kw = _kernel_params(hrf_params)
+    oversampling = int(kw.get("oversampling", oversampling))
+    length = float(kw.get("length", 32.0))
+    base = dict(delay=kw.get("peak", 6.0), undershoot=kw.get("undershoot", 16.0),
+                ratio=kw.get("ratio", 1.0 / 6.0), u_dispersion=kw.get("u_dispersion", 1.0))
+    disp = kw.get("dispersion", 1.0)
+    h = _hrf_raw(tr, oversampling, length, 0.0, dispersion=disp, **base)
+    h_shift = _hrf_raw(tr, oversampling, length, 0.1, dispersion=disp, **base)
     time_d = (h - h_shift) / 0.1
-    h_disp = _hrf_raw(tr, oversampling, 32.0, 0.0, dispersion=1.01)
+    h_disp = _hrf_raw(tr, oversampling, length, 0.0, dispersion=disp * 1.01, **base)
     disp_d = (h - h_disp) / 0.01
     scale = h.sum()
     return time_d / scale, disp_d / scale
@@ -80,22 +124,31 @@ def _event_rows(events: Any) -> list[tuple[float, float, str]]:
 def design_matrix(frame_times: Sequence[float], events: Any, *, hrf_model: str = "spm",
                   drift_cutoff: float = 1.0 / 128.0, derivatives: Sequence[str] = (),
                   confounds: Optional[np.ndarray] = None,
-                  confound_names: Optional[Sequence[str]] = None
+                  confound_names: Optional[Sequence[str]] = None,
+                  hrf_params: Optional[dict] = None
                   ) -> tuple[np.ndarray, list[str]]:
     """Build the design matrix: conditions (HRF-convolved), confounds, drift, constant.
 
-    ``derivatives`` may contain "time" and/or "dispersion". Returns (X, column names).
+    ``derivatives`` may contain "time" and/or "dispersion". ``hrf_params`` are the keyword
+    arguments of :func:`hrf`; ``hrf_model="none"`` uses an unconvolved boxcar. Returns (X, names).
     """
-    if hrf_model != "spm":
-        raise ValueError("only hrf_model='spm' is supported")
+    if hrf_model not in ("spm", "none"):
+        raise ValueError("hrf_model must be 'spm' or 'none'")
+    if hrf_model == "none" and derivatives:
+        raise ValueError("derivatives need an HRF")
     ft = np.asarray(frame_times, dtype=float)
     n = ft.size
     tr = float(np.median(np.diff(ft)))
-    os_ = 16
+    kw = _kernel_params(hrf_params)
+    os_ = int(kw.get("oversampling", 16))
     dt = tr / os_
-    grid = np.arange(ft[0], ft[-1] + tr + 32.0, dt)
-    kernels = [("", spm_hrf(tr, os_))]
-    tder, dder = hrf_derivatives(tr, os_)
+    grid = np.arange(ft[0], ft[-1] + tr + float(kw.get("length", 32.0)), dt)
+    if hrf_model == "none":
+        kernels = [("", np.ones(1))]
+        tder = dder = None
+    else:
+        kernels = [("", hrf(tr, **{**kw, "oversampling": os_})[1])]
+        tder, dder = hrf_derivatives(tr, os_, kw)
     for d in derivatives:
         if d == "time":
             kernels.append(("_derivative", tder))
@@ -146,6 +199,10 @@ class GLMResult:
     dof: float
     XtX_inv: np.ndarray  # (p, p), or (n, p, p) when AR(1) whitening was used
     ar1_rho: Optional[np.ndarray] = None
+    X: Optional[np.ndarray] = None
+    names: Optional[list] = None
+    sst: Optional[np.ndarray] = None  # centred total sum of squares per voxel (raw space)
+    ssr: Optional[np.ndarray] = None  # residual sum of squares per voxel (raw space)
 
 
 def _ols(Y: np.ndarray, X: np.ndarray):
@@ -161,8 +218,21 @@ def _whiten(A: np.ndarray, rho: float) -> np.ndarray:
     return out
 
 
-def fit_glm(Y: np.ndarray, X: np.ndarray, *, ar1: bool = False) -> GLMResult:
+def fit_glm(Y: np.ndarray, X: np.ndarray, *, ar1: bool = False, names: Optional[Sequence[str]] = None,
+            progress: Any = None, cancel: Any = None) -> GLMResult:
     """Fit Y (t, n) = X beta by OLS, optionally with AR(1) prewhitening."""
+    from . import _tick
+
+    _tick(progress, cancel, "glm", 0.0)
+    r = _fit(Y, X, ar1, progress, cancel)
+    r.names = None if names is None else list(names)
+    _tick(progress, cancel, "glm", 1.0)
+    return r
+
+
+def _fit(Y, X, ar1, progress, cancel) -> GLMResult:
+    from . import _tick
+
     Y = np.asarray(Y, dtype=float)
     if Y.ndim == 1:
         Y = Y[:, None]
@@ -170,9 +240,10 @@ def fit_glm(Y: np.ndarray, X: np.ndarray, *, ar1: bool = False) -> GLMResult:
     t, n = Y.shape
     dof = float(t - np.linalg.matrix_rank(X))
     beta, res, xtx_inv = _ols(Y, X)
+    sst = ((Y - Y.mean(axis=0)) ** 2).sum(axis=0)
     if not ar1:
         sigma2 = (res ** 2).sum(axis=0) / dof
-        return GLMResult(beta, res, sigma2, dof, xtx_inv, None)
+        return GLMResult(beta, res, sigma2, dof, xtx_inv, None, X, None, sst, (res ** 2).sum(axis=0))
     num = (res[1:] * res[:-1]).sum(axis=0)
     den = (res ** 2).sum(axis=0)
     rho = np.clip(np.where(den > 0, num / np.where(den > 0, den, 1.0), 0.0), -0.99, 0.99)
@@ -180,7 +251,9 @@ def fit_glm(Y: np.ndarray, X: np.ndarray, *, ar1: bool = False) -> GLMResult:
     beta = np.zeros((X.shape[1], n))
     res = np.zeros((t, n))
     xinv = np.zeros((n, X.shape[1], X.shape[1]))
-    for r in np.unique(binned):
+    bins = np.unique(binned)
+    for i_bin, r in enumerate(bins):
+        _tick(progress, cancel, "glm", 0.1 + 0.9 * i_bin / max(len(bins), 1))
         sel = np.where(binned == r)[0]
         Xw = _whiten(X, float(r))
         Yw = _whiten(Y[:, sel], float(r))
@@ -189,7 +262,8 @@ def fit_glm(Y: np.ndarray, X: np.ndarray, *, ar1: bool = False) -> GLMResult:
         res[:, sel] = e
         xinv[sel] = xi
     sigma2 = (res ** 2).sum(axis=0) / dof
-    return GLMResult(beta, res, sigma2, dof, xinv, binned)
+    ssr = ((Y - X @ beta) ** 2).sum(axis=0)
+    return GLMResult(beta, res, sigma2, dof, xinv, binned, X, None, sst, ssr)
 
 
 def _quad(result: GLMResult, c: np.ndarray) -> np.ndarray:
@@ -228,11 +302,13 @@ def f_contrast(result: GLMResult, C: np.ndarray) -> dict:
     return {"F": F, "p": p, "z": z, "dof1": q, "dof2": result.dof}
 
 
-def fit_glm_4d(data: np.ndarray, mask: np.ndarray, X: np.ndarray, *, ar1: bool = False) -> GLMResult:
+def fit_glm_4d(data: np.ndarray, mask: np.ndarray, X: np.ndarray, *, ar1: bool = False,
+               names: Optional[Sequence[str]] = None, progress: Any = None,
+               cancel: Any = None) -> GLMResult:
     """Fit the GLM to the masked voxels of 4D data (x, y, z, t); columns follow C-order of mask."""
     mask = np.asarray(mask, dtype=bool)
     Y = np.asarray(data, dtype=float)[mask].T  # (t, n)
-    return fit_glm(Y, X, ar1=ar1)
+    return fit_glm(Y, X, ar1=ar1, names=names, progress=progress, cancel=cancel)
 
 
 def contrast_maps(result: GLMResult, mask: np.ndarray, c: np.ndarray) -> dict:
@@ -252,4 +328,106 @@ def contrast_maps(result: GLMResult, mask: np.ndarray, c: np.ndarray) -> dict:
         vol = np.full(mask.shape, fill.get(name, 0.0))
         vol[mask] = r[key]
         out[name] = vol
+    return out
+
+
+def describe_model(names: Sequence[str], *, hrf_params: Optional[dict] = None, hrf_model: str = "spm",
+                   drift_cutoff: Optional[float] = 1.0 / 128.0, ar1: bool = False,
+                   derivatives: Sequence[str] = (),
+                   confound_names: Optional[Sequence[str]] = None) -> list:
+    """Plain-language lines describing every regressor and the model options."""
+    names = list(names)
+    conf = set(confound_names or ())
+    lines = []
+    if hrf_model == "none":
+        lines.append("conditions: boxcar, no HRF convolution")
+    else:
+        lines.append(describe_hrf(**_kernel_params(hrf_params)))
+    if derivatives:
+        lines.append("HRF derivatives: " + ", ".join(derivatives))
+    for n in names:
+        if n == "constant":
+            kind = "constant"
+        elif re.fullmatch(r"drift\d+", n):
+            kind = "drift cosine"
+        elif n in conf:
+            kind = "confound"
+        elif n.endswith("_derivative") and n[: -len("_derivative")] in names:
+            kind = "derivative (time) of " + n[: -len("_derivative")]
+        elif n.endswith("_dispersion") and n[: -len("_dispersion")] in names:
+            kind = "derivative (dispersion) of " + n[: -len("_dispersion")]
+        elif hrf_model == "none":
+            kind = "condition (boxcar)"
+        else:
+            kind = "condition convolved with HRF"
+        lines.append(f"{n}: {kind}")
+    if drift_cutoff:
+        lines.append(f"drift: cosine high-pass, cutoff {1.0 / drift_cutoff:g} s")
+    else:
+        lines.append("drift: off")
+    lines.append("AR(1) prewhitening: " + ("on" if ar1 else "off"))
+    return lines
+
+
+def _column_fit(result: GLMResult, cols: Optional[Sequence[int]], ts, voxel):
+    if result.X is None:
+        raise ValueError("result has no design matrix")
+    if ts is not None:
+        beta = fit_glm(np.asarray(ts, dtype=float), result.X, ar1=result.ar1_rho is not None).beta[:, 0]
+    elif voxel is not None:
+        beta = result.beta[:, int(voxel)]
+    else:
+        beta = result.beta
+    X = result.X
+    if cols is not None:
+        X, beta = X[:, list(cols)], beta[list(cols)]
+    return X @ beta
+
+
+def fitted(result: GLMResult, ts: Optional[np.ndarray] = None, voxel: Optional[int] = None) -> np.ndarray:
+    """Fitted model X @ beta: (t,) for ``voxel`` (index into the fitted columns) or for ``ts``
+    (a series refit with the same X); all fitted voxels (t, n) when neither is given."""
+    return _column_fit(result, None, ts, voxel)
+
+
+def condition_fit(result: GLMResult, condition: str, ts: Optional[np.ndarray] = None,
+                  voxel: Optional[int] = None) -> np.ndarray:
+    """The part of the fit due to one condition (its column and derivative columns @ beta)."""
+    names = result.names
+    if names is None:
+        raise ValueError("result has no regressor names")
+    cols = [i for i, n in enumerate(names)
+            if n == condition or n in (condition + "_derivative", condition + "_dispersion")]
+    if not cols:
+        raise ValueError(f"no regressor for condition {condition!r}")
+    return _column_fit(result, cols, ts, voxel)
+
+
+def result_maps(result: GLMResult, mask: np.ndarray, contrasts: dict) -> dict:
+    """3D maps keyed "<contrast>:<kind>" plus "model:r2" and "model:residual_sd".
+
+    ``contrasts`` maps a name to a 1D vector (t contrast: beta, se, t, z, p, -log10p) or a 2D
+    matrix (F contrast: F, z, p, -log10p).
+    """
+    mask = np.asarray(mask, dtype=bool)
+
+    def vol(values, fill=0.0):
+        v = np.full(mask.shape, fill, dtype=float)
+        v[mask] = values
+        return v
+
+    out = {}
+    for name, c in contrasts.items():
+        maps = contrast_maps(result, mask, c)
+        for kind in MAP_KINDS:
+            if kind == "-log10p":
+                p = maps["p"]
+                out[f"{name}:{kind}"] = np.where(mask, -np.log10(np.maximum(p, 1e-300)), 0.0)
+            elif kind in maps:
+                out[f"{name}:{kind}"] = maps[kind]
+    if result.sst is not None and result.ssr is not None:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            r2 = np.where(result.sst > 0, 1.0 - result.ssr / np.where(result.sst > 0, result.sst, 1.0), 0.0)
+        out["model:r2"] = vol(r2)
+    out["model:residual_sd"] = vol(np.sqrt(result.sigma2))
     return out
