@@ -389,39 +389,27 @@ def test_brain_mask_subtab_with_niseg(tmp_path, fake, monkeypatch):
         tab.pack()
         v = tab.fmri_vars
         root.update()
-        assert set(v["niseg"]) == {"model", "device", "input", "match"}
+        assert set(v["niseg"]) == {"model", "device", "input"}
         assert v["niseg"]["model"].get() == "smallunet3d/r2"  # the last choice in the config
         assert "disabled" not in v["niseg_model_box"].state()
         assert tuple(v["niseg_model_box"].cget("values")) == ("smallunet3d/r1", "smallunet3d/r2")
         o = v["niseg_opts"]()
-        assert o == {"niseg_model": "smallunet3d/r2", "niseg_device": "cpu", "niseg_input": "mean", "niseg_match_func": False}
+        assert o == {"niseg_model": "smallunet3d/r2", "niseg_device": "cpu", "niseg_input": "mean"}
         assert "niseg" not in v["pp_opts"]()
     finally:
         root.destroy()
 
 
-# ---- underlay: match functional resolution
-def test_resample_image_nearest_onto_coarser_grid():
-    src_aff = np.diag([1.0, 1.0, 1.0, 1.0])
-    src_aff[:3, 3] = [-0.5, 0, 0]
-    vol = np.arange(8 * 8 * 4, dtype=float).reshape(8, 8, 4)
-    dst_aff = np.diag([2.0, 2.0, 2.0, 1.0])
-    out = niseg.resample_image_nearest(vol, src_aff, (4, 4, 2), dst_aff)
-    assert out.shape == (4, 4, 2) and out.dtype == np.float32
-    # dst voxel (i,j,k) world = 2*(i,j,k); source index = world + 0.5 -> rint
-    for i, j, k in ((0, 0, 0), (1, 2, 1), (3, 3, 1)):
-        want = vol[int(np.rint(2 * i + 0.5)), 2 * j, 2 * k] if int(np.rint(2 * i + 0.5)) < 8 else 0
-        assert out[i, j, k] == want
-    far = niseg.resample_image_nearest(vol, np.eye(4) + _shift(100), (4, 4, 2), dst_aff)
-    assert not far.any()
+# ---- underlay: niseg at native resolution, mask nearest to the functional grid
+def test_grids_helpers():
     assert niseg.grids_differ((8, 8, 4), AFFINE, (8, 8, 4), AFFINE) is False
     assert niseg.grids_differ((8, 8, 4), AFFINE, (8, 8, 4), AFFINE + 1e-3 * np.eye(4))
     assert niseg.grids_differ((8, 8, 4), AFFINE, (8, 8, 5), AFFINE)
     assert niseg.grid_text((8, 8, 4), AFFINE) == "8x8x4 @ 2x2x3 mm"
+    assert not hasattr(niseg, "resample_image_nearest")
 
 
-@pytest.mark.parametrize("match", [False, True])
-def test_underlay_match_option(tmp_path, fake, monkeypatch, match):
+def test_underlay_native_input_mask_nearest_to_functional(tmp_path, fake, monkeypatch):
     ctl = make_ctl(tmp_path)
     ctl.app.viewer_api.underlay = (np.random.default_rng(0).random((16, 16, 8)) + 1, np.diag([1.0, 1.0, 1.5, 1.0]))
     seen = []
@@ -432,32 +420,27 @@ def test_underlay_match_option(tmp_path, fake, monkeypatch, match):
         return real(img, aff, **kw)
 
     monkeypatch.setattr(niseg, "predict", spy)
-    ctl.run_niseg(opts(niseg_input="underlay", niseg_match_func=match))
+    ctl.run_niseg(opts(niseg_input="underlay"))
     ctl.wait()
     arr = next(v[1] for v in ctl.app.viewer_api.layers.overlays.values() if v[0] == "brain (niseg)")
     assert arr.shape == SHAPE[:3]
-    if match:
-        assert seen[0][0] == SHAPE[:3] and np.allclose(seen[0][1], AFFINE)
-        assert ctl.niseg_record["resample"] == "nearest-to-functional"
-    else:
-        assert seen[0][0] == (16, 16, 8)
-        assert ctl.niseg_record["resample"] == "native"
+    assert seen[0][0] == (16, 16, 8)
+    assert ctl.niseg_record["resample"] == "nearest-to-functional"
     assert ctl.niseg_record["input"] == "underlay"
-    assert "resample=" + ("nearest-to-functional" if match else "native") in ctl.status
+    assert "resample=nearest-to-functional" in ctl.status
 
 
-def test_match_ignored_for_mean_or_equal_grid_and_cache_key(tmp_path, fake, isolated):
+def test_underlay_equal_grid_and_mean_and_cache_key(tmp_path, fake, isolated):
     ctl = make_ctl(tmp_path)
-    ctl.run_niseg(opts(niseg_match_func=True))  # mean input: option has no effect
+    ctl.run_niseg(opts())
     ctl.wait()
     assert "resample" not in ctl.niseg_record
-    ctl.app.viewer_api.underlay = (np.ones(SHAPE[:3]), AFFINE)  # equal grid: no resampling needed
-    ctl.run_niseg(opts(niseg_input="underlay", niseg_match_func=True))
+    ctl.app.viewer_api.underlay = (np.ones(SHAPE[:3]), AFFINE)
+    ctl.run_niseg(opts(niseg_input="underlay"))
     ctl.wait()
-    assert ctl.niseg_record["resample"] == "native"
-    ctl.app.viewer_api.underlay = (np.ones((16, 16, 8)), np.diag([1.0, 1.0, 1.5, 1.0]))
+    assert ctl.niseg_record["resample"] == "none"
     n0 = len(list((isolated / "fmri").glob("*_mask-*.npy")))
-    for m in (False, True):
-        ctl.run_niseg(opts(niseg_input="underlay", niseg_match_func=m))
-        ctl.wait()
-    assert len(list((isolated / "fmri").glob("*_mask-*.npy"))) == n0 + 2  # on/off do not collide
+    ctl.app.viewer_api.underlay = (np.ones((16, 16, 8)), np.diag([1.0, 1.0, 1.5, 1.0]))
+    ctl.run_niseg(opts(niseg_input="underlay"))
+    ctl.wait()
+    assert len(list((isolated / "fmri").glob("*_mask-*.npy"))) == n0 + 1

@@ -13,7 +13,7 @@ import numpy as np
 from . import Cancelled, clusters
 
 __all__ = ["DEVICES", "DISABLED_MSG", "available", "device_support", "mask_qc", "models", "needs_torch", "predict",
-           "qc_line", "resample_nearest", "resample_image_nearest", "grids_differ", "grid_text", "settings", "torch_available"]
+           "qc_line", "resample_nearest", "grids_differ", "grid_text", "settings", "torch_available"]
 
 DEVICES = ("cpu", "gpu")
 DISABLED_MSG = 'niseg is not installed: pip install "brkraw-fmri[niseg]" (or install niseg in this environment)'
@@ -175,12 +175,6 @@ def _resample(vol: np.ndarray, src_affine: Any, dst_shape: Sequence[int], dst_af
 def resample_nearest(mask: np.ndarray, src_affine: Any, dst_shape: Sequence[int], dst_affine: Any) -> np.ndarray:
     """Nearest-neighbour resampling of a 3D bool mask from its grid to another through the affines."""
     return _resample(np.asarray(mask).astype(bool), src_affine, dst_shape, dst_affine)
-
-
-def resample_image_nearest(image: np.ndarray, src_affine: Any, dst_shape: Sequence[int],
-                           dst_affine: Any) -> np.ndarray:
-    """Nearest-neighbour resampling of a 3D image (float32) onto another grid; voxels outside the source are 0."""
-    return _resample(np.asarray(image, dtype=np.float32), src_affine, dst_shape, dst_affine)
 
 
 def grids_differ(shape_a: Sequence[int], affine_a: Any, shape_b: Sequence[int], affine_b: Any,
