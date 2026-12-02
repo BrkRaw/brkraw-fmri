@@ -10,7 +10,7 @@ from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 import numpy as np
 
 __all__ = ["epoch_average", "block_average", "condition_averages", "window_average",
-           "image_epoch_average", "single_block_events"]
+           "image_epoch_average", "single_block_events", "region_epoch_average"]
 
 Baseline = Optional[Tuple[Optional[float], Optional[float]]]
 
@@ -190,6 +190,7 @@ def image_epoch_average(
     time = np.arange(-n_pre, n_post + 1) * tr
     nt = arr.shape[3]
     acc = np.zeros(arr.shape[:3] + (n_time,))
+    m2 = np.zeros_like(acc)
     used = skipped = 0
     total = max(len(onsets), 1)
     _tick(progress, cancel, "epoch average", 0.0)
@@ -205,11 +206,66 @@ def image_epoch_average(
             base = ep[..., :n_pre].mean(axis=3, keepdims=True)
             with np.errstate(divide="ignore", invalid="ignore"):
                 ep = np.where(base != 0, 100.0 * (ep - base) / np.where(base != 0, base, 1.0), 0.0)
-        acc += ep
         used += 1
-    out = acc / used if used else np.full_like(acc, np.nan)
+        delta = ep - acc  # Welford: acc holds the running mean
+        acc += delta / used
+        m2 += delta * (ep - acc)
+    out = acc if used else np.full_like(acc, np.nan)
+    if used > 1:
+        sem = np.sqrt(np.maximum(m2, 0.0) / (used - 1)) / np.sqrt(used)
+    else:
+        sem = np.full_like(acc, np.nan)
     _tick(progress, cancel, "epoch average", 1.0)
-    return {"data": out, "time": time, "n_events": used, "n_skipped": skipped, "tr": float(tr)}
+    return {"data": out, "sem": sem, "time": time, "n_events": used, "n_skipped": skipped, "tr": float(tr)}
+
+
+def region_epoch_average(series_4d, region_mask_or_labels, onsets, tr, *, pre, post, percent=False):
+    """Event-locked average of region-mean signals with the SEM across EVENTS.
+
+    ``region_mask_or_labels`` is a 3D bool mask (one region, key 1) or an integer label volume
+    (one region per non-zero label). The region mean is taken per frame, windows are cut per
+    event, and SEM = SD across events / sqrt(n) of that region-mean signal (NaN below 2 events).
+    Returns {label: {"time", "mean", "sem", "n_events", "epochs"}}; ``percent`` gives percent
+    change from each event's pre-onset mean (needs pre > 0).
+    """
+    if tr <= 0:
+        raise ValueError("tr must be positive")
+    if pre < 0 or post < 0:
+        raise ValueError("pre and post must be >= 0")
+    arr = np.asarray(series_4d, dtype=float)
+    if arr.ndim != 4:
+        raise ValueError("series_4d must be 4D (x, y, z, t)")
+    reg = np.asarray(region_mask_or_labels)
+    if reg.shape != arr.shape[:3]:
+        raise ValueError("region volume must match the first three axes")
+    labels = reg.astype(np.int64)
+    n_pre, n_post = int(round(pre / tr)), int(round(post / tr))
+    if percent and n_pre < 1:
+        raise ValueError("percent needs pre > 0 (at least one pre-onset frame)")
+    n_time = n_pre + n_post + 1
+    time = np.arange(-n_pre, n_post + 1) * tr
+    nt = arr.shape[3]
+    out = {}
+    for lab in np.unique(labels):
+        if lab == 0:
+            continue
+        sig = arr[labels == lab].mean(axis=0)
+        eps = []
+        for onset in onsets:
+            start = int(round(float(onset) / tr)) - n_pre
+            if start < 0 or start + n_time > nt:
+                continue
+            ep = sig[start:start + n_time].copy()
+            if percent:
+                base = ep[:n_pre].mean()
+                ep = 100.0 * (ep - base) / base if base != 0 else np.zeros_like(ep)
+            eps.append(ep)
+        n = len(eps)
+        epochs = np.stack(eps) if n else np.empty((0, n_time))
+        mean = epochs.mean(axis=0) if n else np.full(n_time, np.nan)
+        sem = epochs.std(axis=0, ddof=1) / np.sqrt(n) if n > 1 else np.full(n_time, np.nan)
+        out[int(lab)] = {"time": time, "mean": mean, "sem": sem, "n_events": n, "epochs": epochs}
+    return out
 
 
 def single_block_events(pre: float, duration: float, trial_type: str = "block") -> list:
