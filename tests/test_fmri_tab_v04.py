@@ -156,7 +156,7 @@ def test_sem_is_cached_with_the_average(tmp_path):
 # ---- 3. motion corrected data
 def test_preprocess_keeps_the_motion_corrected_series(tmp_path):
     ctl = derived_ctl(tmp_path, _shifted_data())
-    ctl.run_preprocess({"discard": 1, "motion": True, "detrend": 1})
+    ctl.run_preprocess({"discard": 1, "motion": True, "detrend": 1, "smooth": 4.0})
     ctl.wait()
     assert ctl.data_kind == "Preprocessed" and ctl.motion_corrected is not None
     assert ctl.motion_corrected.shape == ctl.preprocessed.shape  # discarded volumes are gone in both
@@ -388,6 +388,7 @@ def test_tab_has_the_new_controls(tmp_path):
                 w.event_generate("<<ComboboxSelected>>")
         root.update()
         assert ctl.marker_mode == "lines"
+        ctl.tr = TR
         ctl.run_glm({})
         for _ in range(200):
             root.update()
