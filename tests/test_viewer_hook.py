@@ -1148,7 +1148,7 @@ def test_thresholded_layers_are_nan_below_threshold_and_outside_mask(tmp_path):
         a = arrs[name]
         assert a.dtype == np.float32
         assert np.isnan(a[~keep]).all() and np.isfinite(a[keep]).all()
-    assert np.isfinite(arrs["GLM beta: stim"]).all()  # not a t/z map: unthresholded
+    assert np.isnan(arrs["GLM beta: stim"][~keep]).all()  # every kind follows the same voxels
     assert np.isfinite(np.asarray(ctl.glm_maps["stim:z"])).all()  # saved maps stay unthresholded
 
 
@@ -1586,8 +1586,48 @@ def test_symmetric_and_from_data_on_a_toy_map(tmp_path):
     vol.ravel()[:101] = np.arange(-20, 81)  # 1st and 99th percentile of -20..80, plus zeros elsewhere
     vol.ravel()[101:] = np.nan
     ctl.glm_maps["stim:t"] = vol
+    ctl.glm_mask = np.ones(vol.shape, dtype=bool)
     ctl.update_layers(["stim:t"])
     assert ctl.symmetric_range() == (-80.0, 80.0)
     lo, hi = ctl.data_range()
     assert lo == pytest.approx(np.percentile(np.arange(-20, 81), 1))
     assert hi == pytest.approx(np.percentile(np.arange(-20, 81), 99))
+
+
+def _transparency_ctl(tmp_path):
+    ctl = derived_ctl(tmp_path)
+    shape = (3, 2, 2)
+    mask = np.ones(shape, dtype=bool)
+    mask[0, 0, 0] = False
+    z = np.full(shape, 5.0)
+    z[1, 0, 0] = 1.0  # inside the mask, below the threshold
+    ctl.glm_mask = mask
+    ctl.glm_maps = {"c:z": z, "c:beta": np.full(shape, 2.0), "c:p": np.full(shape, 0.01),
+                    "c:-log10p": np.full(shape, 2.0), "model:r2": np.full(shape, 0.5)}
+    return ctl, mask, z
+
+
+def test_every_map_kind_is_nan_outside_the_mask_without_a_threshold(tmp_path):
+    ctl, mask, _ = _transparency_ctl(tmp_path)
+    for key in ("c:z", "c:beta", "c:p", "c:-log10p", "model:r2"):
+        v = ctl._display_volume(key, 0.0)
+        assert np.isnan(v[~mask]).all() and np.isfinite(v[mask]).all()
+        assert np.allclose(v[mask], np.asarray(ctl.glm_maps[key])[mask])
+
+
+def test_threshold_hides_the_same_voxels_for_every_kind_of_a_contrast(tmp_path):
+    ctl, mask, z = _transparency_ctl(tmp_path)
+    keep = mask & (np.abs(z) >= 3.0)
+    assert keep.any() and (~keep).any() and (mask & ~keep).any()
+    for key in ("c:z", "c:beta", "c:p", "c:-log10p"):
+        v = ctl._display_volume(key, 3.0)
+        assert np.isnan(v[~keep]).all()
+        assert np.allclose(v[keep], np.asarray(ctl.glm_maps[key])[keep])
+
+
+def test_model_maps_keep_only_the_mask_rule_and_saved_maps_are_unchanged(tmp_path):
+    ctl, mask, z = _transparency_ctl(tmp_path)
+    v = ctl._display_volume("model:r2", 3.0)
+    assert np.isnan(v[~mask]).all() and np.isfinite(v[mask]).all()
+    assert np.isfinite(np.asarray(ctl.glm_maps["c:beta"])).all()
+    assert (np.asarray(ctl.glm_maps["c:z"]) == z).all()

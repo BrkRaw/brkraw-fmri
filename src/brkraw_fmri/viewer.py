@@ -2025,15 +2025,23 @@ class FmriController:
         return out + [k for k in glm.MODEL_MAPS if k in self.glm_maps]
 
     def _display_volume(self, key: str, threshold: float) -> np.ndarray:
-        """A GLM map as drawn: NaN where |z| is below the threshold or outside the mask (t and z maps)."""
+        """A GLM map as drawn: NaN outside the analysis mask for every kind (also without a threshold);
+        with threshold > 0 also NaN where |z| of the map's contrast is below it (the same voxels for
+        every kind of that contrast; model-level maps keep only the mask rule).
+
+        Only the drawn layer changes: the saved NIfTI result files keep their values (0, or 1 for p,
+        outside the mask)."""
         c, kind = key.split(":", 1)
         vol = np.array(self.glm_maps[key], dtype=np.float32)
-        if threshold > 0 and kind in ("t", "z") and (c + ":z") in self.glm_maps:
-            # NaN draws transparent in the viewer (0 would be coloured)
-            hide = np.abs(self.glm_maps[c + ":z"]) < threshold
-            if self.glm_mask is not None and np.shape(self.glm_mask) == vol.shape:
-                hide = hide | ~np.asarray(self.glm_mask, dtype=bool)
-            vol[hide] = np.nan
+        hide = np.zeros(vol.shape, dtype=bool)
+        if self.glm_mask is not None and np.shape(self.glm_mask) == vol.shape:
+            hide |= ~np.asarray(self.glm_mask, dtype=bool)
+        if threshold > 0 and c != "model" and (c + ":z") in self.glm_maps:
+            zmap = np.asarray(self.glm_maps[c + ":z"])
+            if zmap.shape == vol.shape:
+                hide |= np.abs(zmap) < threshold
+        # NaN draws transparent in the viewer (0 would be coloured)
+        vol[hide] = np.nan
         return vol
 
     @staticmethod
@@ -2091,7 +2099,7 @@ class FmriController:
         affine = self._affine if self._affine is not None else self.raw_image()[1]
         changed = threshold != self._map_threshold
         for key in list(self.map_layers):
-            if key not in selected or (changed and key.split(":", 1)[1] in ("t", "z")):
+            if key not in selected or (changed and key.split(":", 1)[0] != "model"):
                 self.remove_layer(self.map_layers.pop(key))
         self._map_threshold = threshold
         prev = (getattr(self, "_map_cmap", None), self.range_window)
