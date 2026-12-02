@@ -389,12 +389,12 @@ def test_brain_mask_subtab_with_niseg(tmp_path, fake, monkeypatch):
         tab.pack()
         v = tab.fmri_vars
         root.update()
-        assert set(v["niseg"]) == {"model", "device", "input"}
+        assert set(v["niseg"]) == {"model", "device", "input", "match"}
         assert v["niseg"]["model"].get() == "smallunet3d/r2"  # the last choice in the config
         assert "disabled" not in v["niseg_model_box"].state()
         assert tuple(v["niseg_model_box"].cget("values")) == ("smallunet3d/r1", "smallunet3d/r2")
         o = v["niseg_opts"]()
-        assert o == {"niseg_model": "smallunet3d/r2", "niseg_device": "cpu", "niseg_input": "mean"}
+        assert o == {"niseg_model": "smallunet3d/r2", "niseg_device": "cpu", "niseg_input": "mean", "niseg_match_func": False}
         assert "niseg" not in v["pp_opts"]()
     finally:
         root.destroy()

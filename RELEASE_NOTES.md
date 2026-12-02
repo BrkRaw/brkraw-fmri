@@ -13,8 +13,6 @@ Fourth beta of brkraw-fmri. Published to TestPyPI.
 
 fMRI tab:
 
-- Brain mask: new option **Match functional resolution (nearest)** for the underlay input; the underlay is
-  down-sampled with nearest neighbour to the functional grid before niseg runs.
 - The GLM tab is split into **GLM model** (design, HRF, contrasts) and **GLM results** (maps, clusters).
   Default contrasts are filled in from the events.
 - Clusters: one shared threshold and the GLM mask; a table with p (FWE); go to peak or centroid; readable
