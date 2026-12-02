@@ -196,7 +196,12 @@ def test_resting_state_calculates_maps_and_view_switches(tmp_path):
                   "reho_neighbours": 7, "seed": "crosshair"})
     ctl.wait()
     assert threading.get_ident() not in ctl.compute_threads
-    assert not ctl.app.viewer_api.layers.overlays  # calculation only: nothing becomes a layer
+    ov = ctl.app.viewer_api.layers.overlays
+    assert sorted(v[0] for v in ov.values()) == ["RS ALFF"]  # Calculate adds only the first metric's layer
+    for k in ("falff", "reho", "fc_strength", "seed_fc"):
+        ctl.rest_set(k, show=True)
+    names_ = sorted(v[0] for v in ov.values())
+    assert names_ == sorted(["RS ALFF", "RS fALFF", "RS ReHo", "RS FC strength", "RS seed FC: crosshair"])
     assert ctl.rest_view_names() == ["Data", "ALFF", "fALFF", "ReHo", "FC strength", "seed FC"]
     api = ctl.app.viewer_api
     ctl.rest_view("ALFF")
