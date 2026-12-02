@@ -247,7 +247,7 @@ def test_qc_with_motion_and_spike(tmp_path):
     assert r["fd"] is not None and 50 in r["spikes"]
     assert r["carpet"].shape[1] == SHAPE[3]
     names = sorted(v[0] for v in ctl.app.viewer_api.layers.overlays.values())
-    assert names == ["QC mean", "QC std", "QC tsnr"]
+    assert names == ["QC tSNR"]
 
 
 def test_qc_motion_length_mismatch(tmp_path):
