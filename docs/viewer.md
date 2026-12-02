@@ -34,7 +34,14 @@ Motion corrected data is kept and cached, and motion parameter and FD plots are 
 Computes a brain mask with the niseg Python API. The tab works only when niseg is installed in the same
 environment as the viewer; install niseg and its models there (models are looked up in `NISEG_HOME`, or
 `~/.niseg` when it is not set). Without niseg the tab is disabled and shows an install hint. Choose the
-**model** and **device** (cpu or gpu) and the **input** (temporal mean or underlay) in the tab, then **Run**.
+**model** and **device** (cpu or gpu) and the **input** in the tab, then **Run**.
+
+The input is **Mean of data** or **Underlay**. Underlay is enabled when the viewer offers
+`viewer_api.get_underlay` (brkraw-viewer >= 0.5.0b7) and an underlay is chosen. niseg always runs on the
+underlay at its native (higher) resolution. When that grid differs from the functional grid, the resulting
+mask is down-sampled with nearest neighbour to the functional grid. A hint line shows both grids, and the
+record and QC line states `resample=none` or `resample=nearest-to-functional`.
+
 The mask becomes a label layer, usable as **Mask** elsewhere, and a mask QC line reports the volume (mm3),
 the number of connected components and the fraction of the largest component.
 
@@ -64,6 +71,11 @@ Maps and clusters of the last GLM run. Clusters use one shared threshold and the
 table lists size, peak and p (FWE), and **go to peak** or **go to centroid** moves the crosshair. Clusters
 are named R1 / C1 (region and cluster), or by their label as `label #n`. The minimum cluster size is set
 automatically by a Monte Carlo cluster-extent test (FWE p < 0.05), or you can type a size.
+
+The **Range** row sets the display range of the shown maps: **Min** and **Max**, and **Auto** (on by
+default). With Auto on, choose **Symmetric** (-max..max of the absolute values) or **From data** (1st to 99th
+percentile of the shown maps). Changing the colour map or the range updates the shown layers in place,
+without refitting. Colour maps come from the viewer; **jet** needs brkraw-viewer >= 0.5.0b7.
 
 ## Resting state
 
