@@ -1,9 +1,7 @@
-"""Brain mask with niseg (subprocess): command, errors, config, step, underlay, cache, cancel, QC, layout."""
-import json
-import os
-import stat
+"""Brain mask with the niseg Python API (a fake niseg package): availability, models, predict, step, cache, layout."""
 import sys
-import time
+import threading
+import types
 
 import numpy as np
 import pytest
@@ -12,44 +10,69 @@ from brkraw.core import config as bconfig
 from brkraw_fmri import Cancelled, niseg, viewer
 from test_viewer_hook import AFFINE, SHAPE, TR, FakeApp, LabelAPI, _walk, gui, make_data
 
-FAKE = """#!{py}
-import json, sys
-args = sys.argv[1:]
-if args[:1] == ["-c"]:
-    print("9.9.9")
-    sys.exit(0)
-if {fail}:
-    sys.stderr.write("line1\\nCUDA exploded\\n")
-    sys.exit(3)
-import nibabel as nib
-import numpy as np
-out = args[args.index("-o") + 1]
-img = nib.load(args[-1])
-m = np.zeros(img.shape, dtype=np.uint8)
-m[: img.shape[0] // 2] = 1
-nib.save(nib.Nifti1Image(m, img.affine), out)
-json.dump(args, open(out + ".args.json", "w"))
-"""
 
-SLEEPER = """#!{py}
-import os, sys, time
-if sys.argv[1:2] == ["-c"]:
-    sys.exit(1)
-open({pid!r}, "w").write(str(os.getpid()))
-time.sleep(120)
-"""
+class Run:
+    def __init__(self, plugin, run_id, alias="", created="20261027T161020"):
+        self.plugin, self.run_id, self.alias, self.created_at = plugin, run_id, alias, created
+        self.ref = "%s/%s" % (plugin, run_id)
 
 
-def script(tmp_path, body, name="fake_python"):
-    p = tmp_path / name
-    p.write_text(body)
-    p.chmod(p.stat().st_mode | stat.S_IXUSR)
-    return str(p)
+class Fake:
+    """State of the fake niseg package."""
+
+    def __init__(self):
+        self.runs = [Run("smallunet3d", "r1", "best"), Run("smallunet3d", "r2")]
+        self.loaded = []
+        self.predicted = 0
+        self.fail = None
+        self.hook = None
 
 
 @pytest.fixture
-def fake(tmp_path):
-    return script(tmp_path, FAKE.format(py=sys.executable, fail=False))
+def fake(monkeypatch):
+    st = Fake()
+    pkg = types.ModuleType("niseg")
+    models = types.ModuleType("niseg.models")
+    store = types.ModuleType("niseg.models.store")
+    engine = types.ModuleType("niseg.engine")
+    pred = types.ModuleType("niseg.engine.predict")
+    store.list_runs = lambda *a, **k: list(st.runs)
+
+    def resolve(ref, root=None):
+        for r in st.runs:
+            if ref in (r.ref, r.alias):
+                return types.SimpleNamespace(ref=r.ref, plugin_name=r.plugin)
+        raise LookupError("no model %s" % ref)
+
+    store.resolve_model_ref = resolve
+
+    def load(model, device="cpu"):
+        st.loaded.append((model.ref, device))
+        return "predictor"
+
+    def run(predictor, image):
+        assert predictor == "predictor" and type(image).__name__ == "Nifti1Image"
+        st.predicted += 1
+        if st.hook:
+            st.hook()
+        if st.fail:
+            raise RuntimeError(st.fail)
+        m = np.zeros(image.shape, dtype=np.uint8)
+        m[: image.shape[0] // 2] = 1
+        return m
+
+    pred.load_predictor, pred.run_predictor = load, run
+    pkg.models, pkg.engine, models.store, engine.predict = models, engine, store, pred
+    for name, mod in (("niseg", pkg), ("niseg.models", models), ("niseg.models.store", store),
+                      ("niseg.engine", engine), ("niseg.engine.predict", pred)):
+        monkeypatch.setitem(sys.modules, name, mod)
+    return st
+
+
+@pytest.fixture
+def no_niseg(monkeypatch):
+    for name in ("niseg", "niseg.models", "niseg.models.store", "niseg.engine", "niseg.engine.predict"):
+        monkeypatch.setitem(sys.modules, name, None)  # import raises ImportError
 
 
 @pytest.fixture(autouse=True)
@@ -78,87 +101,70 @@ def make_ctl(tmp_path):
     return c
 
 
-def opts(fake, **kw):
-    return dict({"niseg_python": fake, "niseg_model": "model-a", "niseg_device": "cpu"}, **kw)
+def opts(**kw):
+    return dict({"niseg_model": "smallunet3d/r1", "niseg_device": "cpu"}, **kw)
 
 
 # ---- niseg module
-def test_build_command_and_device():
-    cmd = niseg.build_command("/p/python", "m1", "gpu", "/w/in.nii.gz", "/w/out.nii.gz")
-    assert cmd == ["/p/python", "-m", "niseg", "predict", "--model", "m1", "--device", "gpu",
-                   "-o", "/w/out.nii.gz", "/w/in.nii.gz"]
-    with pytest.raises(ValueError, match="device"):
-        niseg.build_command("p", "m", "tpu", "i", "o")
+def test_available_and_models(fake, no_niseg):
+    ok, why = niseg.available()
+    assert not ok and "pip install" in why and "brkraw-fmri[niseg]" in why
 
 
-def test_find_python_and_settings():
-    cfg = {"fmri": {"niseg": {"python": " ~/venv/bin/python ", "model": "m", "device": ""}}}
-    assert niseg.find_python(cfg) == os.path.expanduser("~/venv/bin/python")
-    assert niseg.settings(cfg) == {"python": " ~/venv/bin/python ".strip(), "model": "m", "device": "cpu", "home": ""}
-    assert niseg.find_python({}) is None
-    assert niseg.find_python({"fmri": {"niseg": {"python": ""}}}) is None
-    assert niseg.find_python(None) is None
+def test_available_with_fake_and_model_list(fake):
+    assert niseg.available() == (True, "")
+    assert niseg.models() == [("smallunet3d/r1", "smallunet3d", "20261027T161020", "best"),
+                              ("smallunet3d/r2", "smallunet3d", "20261027T161020", "")]
+    assert niseg.needs_torch("smallunet3d") and not niseg.needs_torch("other")
 
 
-def test_resolve_model(tmp_path):
-    run_dir = tmp_path / "run1"
-    run_dir.mkdir()
-    assert niseg.resolve_model(str(run_dir)) == str(run_dir)
-    assert niseg.resolve_model("some-model-id") == "some-model-id"
-    for bad in ("/no/such/dir", "./nope", "../nope", "~/nope-model-xyz"):
-        with pytest.raises(ValueError, match="model path not found: " + bad.replace(".", r"\.")):
-            niseg.resolve_model(bad)
-    with pytest.raises(ValueError, match="model"):
-        niseg.resolve_model("")
+def test_settings_from_config():
+    cfg = {"fmri": {"niseg": {"model": " m ", "device": ""}}}
+    assert niseg.settings(cfg) == {"model": "m", "device": "cpu"}
+    assert niseg.settings(None) == {"model": "", "device": "cpu"}
+    assert niseg.settings({"fmri": {"niseg": {"device": "gpu"}}})["device"] == "gpu"
 
 
-def test_run_reads_mask_back_and_records(tmp_path, fake):
+def test_predict_mask_record_and_device(fake):
     img = make_data().mean(axis=3)
     seen = []
-    mask, rec = niseg.run(img, AFFINE, python=fake, model="model-a", device="cpu", workdir=tmp_path / "w",
-                          progress=lambda a, b: seen.append(a))
-    assert mask.dtype == bool and mask.shape == img.shape
-    assert mask[:4].all() and not mask[4:].any()
-    assert rec["command"][1:6] == ["-m", "niseg", "predict", "--model", "model-a"]
-    assert rec["versions"]["niseg"] == "9.9.9" and rec["seconds"] >= 0
-    assert "niseg running" in seen
-    args = json.load(open(str(tmp_path / "w" / "niseg_mask.nii.gz") + ".args.json"))
-    assert args[:2] == ["-m", "niseg"] and args[-1].endswith("niseg_input.nii.gz")
+    mask, rec = niseg.predict(img, AFFINE, model="best", device="gpu", progress=lambda a, b: seen.append(a))
+    assert mask.dtype == bool and mask.shape == img.shape and mask[:4].all() and not mask[4:].any()
+    assert fake.loaded == [("smallunet3d/r1", "gpu")]  # the alias resolved; the device passed through
+    assert rec["model"] == "smallunet3d/r1" and rec["device"] == "gpu" and rec["seconds"] >= 0
+    assert "niseg running" in seen and "niseg" in rec["versions"]
 
 
-def test_run_errors(tmp_path, fake):
+def test_predict_errors(fake, no_niseg):
+    with pytest.raises(ValueError, match="pip install"):
+        niseg.predict(np.ones((4, 4, 2)), AFFINE, model="m")
+
+
+def test_predict_errors_with_niseg(fake):
     img = np.ones((4, 4, 2))
-    with pytest.raises(ValueError, match="niseg interpreter not found: /no/python"):
-        niseg.run(img, AFFINE, python="/no/python", model="m", workdir=tmp_path)
-    with pytest.raises(ValueError, match="model path not found: /no/model"):
-        niseg.run(img, AFFINE, python=fake, model="/no/model", workdir=tmp_path)
-    bad = script(tmp_path, FAKE.format(py=sys.executable, fail=True), "bad_python")
-    with pytest.raises(ValueError, match=r"(?s)exit 3.*CUDA exploded"):
-        niseg.run(img, AFFINE, python=bad, model="m", workdir=tmp_path)
-    nothing = script(tmp_path, "#!%s\nimport sys\nsys.exit(0)\n" % sys.executable, "none_python")
-    with pytest.raises(ValueError, match="wrote no mask"):
-        niseg.run(img, AFFINE, python=nothing, model="m", workdir=tmp_path)
     with pytest.raises(ValueError, match="3D"):
-        niseg.run(np.ones((2, 2, 2, 2)), AFFINE, python=fake, model="m", workdir=tmp_path)
+        niseg.predict(np.ones((2, 2, 2, 2)), AFFINE, model="m")
+    with pytest.raises(ValueError, match="device"):
+        niseg.predict(img, AFFINE, model="smallunet3d/r1", device="tpu")
+    with pytest.raises(ValueError, match="model: got none"):
+        niseg.predict(img, AFFINE, model=" ")
+    with pytest.raises(ValueError, match="niseg model nope"):
+        niseg.predict(img, AFFINE, model="nope")
+    fake.fail = "CUDA exploded"
+    with pytest.raises(ValueError, match="niseg failed: CUDA exploded"):
+        niseg.predict(img, AFFINE, model="smallunet3d/r1")
 
 
-def test_run_timeout_and_cancel_kill_the_process(tmp_path):
-    import threading
-
-    pid_file = tmp_path / "pid"
-    sleeper = script(tmp_path, SLEEPER.format(py=sys.executable, pid=str(pid_file)), "sleeper")
-    with pytest.raises(ValueError, match="timed out"):
-        niseg.run(np.ones((4, 4, 2)), AFFINE, python=sleeper, model="m", workdir=tmp_path / "a", timeout=1.0)
-    pid = int(pid_file.read_text())
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
+def test_predict_cancel(fake):
     ev = threading.Event()
-    threading.Timer(1.5, ev.set).start()
-    pid_file.unlink()
+    ev.set()
     with pytest.raises(Cancelled):
-        niseg.run(np.ones((4, 4, 2)), AFFINE, python=sleeper, model="m", workdir=tmp_path / "b", cancel=ev)
-    with pytest.raises(ProcessLookupError):
-        os.kill(int(pid_file.read_text()), 0)
+        niseg.predict(np.ones((4, 4, 2)), AFFINE, model="smallunet3d/r1", cancel=ev)
+    assert fake.predicted == 0
+    ev.clear()
+    fake.hook = ev.set  # cancel pressed during the prediction: honoured right after it
+    with pytest.raises(Cancelled):
+        niseg.predict(np.ones((4, 4, 2)), AFFINE, model="smallunet3d/r1", cancel=ev)
 
 
 def test_resample_nearest_through_affines():
@@ -191,27 +197,30 @@ def test_mask_qc_numbers():
 
 
 # ---- controller: config and disabled state
-def test_config_fallback_and_field_override(tmp_path, monkeypatch):
+def test_config_fallback_and_field_override(tmp_path, monkeypatch, fake, no_niseg):
     ctl = make_ctl(tmp_path)
     assert not ctl.niseg_enabled()
-    cfg = {"fmri": {"niseg": {"python": "/cfg/python", "model": "cfg-model", "device": "gpu", "home": ""}}}
+    cfg = {"fmri": {"niseg": {"model": "cfg-model", "device": "gpu"}}}
     monkeypatch.setattr(bconfig, "resolve_config", lambda root=None: cfg)
-    assert ctl.niseg_settings() == {"python": "/cfg/python", "model": "cfg-model", "device": "gpu", "home": ""}
-    assert ctl.niseg_enabled()
-    over = ctl.niseg_settings({"niseg_model": "other", "niseg_python": "  ", "niseg_device": "cpu"})
-    assert over == {"python": "/cfg/python", "model": "other", "device": "cpu", "home": ""}
-    # device defaults to cpu
-    monkeypatch.setattr(bconfig, "resolve_config", lambda root=None: {"fmri": {"niseg": {"python": "p", "model": "m"}}})
+    assert ctl.niseg_settings() == {"model": "cfg-model", "device": "gpu"}
+    over = ctl.niseg_settings({"niseg_model": "other", "niseg_device": "  "})
+    assert over == {"model": "other", "device": "gpu"}
+    monkeypatch.setattr(bconfig, "resolve_config", lambda root=None: {"fmri": {"niseg": {"model": "m"}}})
     assert ctl.niseg_settings()["device"] == "cpu"
 
 
-def test_disabled_without_config_refuses(tmp_path):
+def test_disabled_without_niseg_refuses(tmp_path, no_niseg):
     ctl = make_ctl(tmp_path)
-    with pytest.raises(ValueError, match="set fmri.niseg.python and fmri.niseg.model in the brkraw config"):
-        ctl.run_niseg({})
-    assert ctl.status == niseg.DISABLED_MSG
-    with pytest.raises(ValueError, match="fmri.niseg.python"):
-        ctl.run_preprocess({"niseg": True, "detrend": 1})
+    with pytest.raises(ValueError, match="niseg is not installed"):
+        ctl.run_niseg(opts())
+    assert ctl.status == niseg.DISABLED_MSG and not ctl.running
+    assert "niseg" not in [s["name"] for s in ctl.preprocess_steps({"detrend": 1})]
+
+
+def test_no_model_refuses(tmp_path, fake):
+    ctl = make_ctl(tmp_path)
+    with pytest.raises(ValueError, match="model: got none"):
+        ctl.run_niseg({"niseg_model": ""})
     assert not ctl.running
 
 
@@ -219,7 +228,7 @@ def test_disabled_without_config_refuses(tmp_path):
 def test_step_adds_layer_selects_mask_and_feeds_glm(tmp_path, fake):
     ctl = make_ctl(tmp_path)
     ctl.generate_blocks(20.0, 20.0, 20.0, 5, "stim")
-    ctl.run_niseg(opts(fake))
+    ctl.run_niseg(opts())
     assert ctl.running == "Brain mask"
     ctl.wait()
     api = ctl.app.viewer_api
@@ -235,94 +244,84 @@ def test_step_adds_layer_selects_mask_and_feeds_glm(tmp_path, fake):
     ctl.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})
     ctl.wait()
     assert int(np.asarray(ctl.glm_mask).sum()) == 4 * 8 * 4  # the GLM runs inside the brain mask
-    # a second run replaces the layer
-    ctl.run_niseg(opts(fake))
+    ctl.run_niseg(opts(niseg_model="smallunet3d/r2"))  # a second run replaces the layer
     ctl.wait()
     assert len([1 for v in api.layers.overlays.values() if v[0] == "brain (niseg)"]) == 1
 
 
-def test_step_failure_reports_in_status(tmp_path):
+def test_device_choice_reaches_niseg(tmp_path, fake):
     ctl = make_ctl(tmp_path)
-    ctl.run_niseg({"niseg_python": "/no/python", "niseg_model": "m"})
+    ctl.run_niseg(opts(niseg_device="gpu"))
     ctl.wait()
-    assert ctl.status == "error: niseg interpreter not found: /no/python"
+    assert fake.loaded == [("smallunet3d/r1", "gpu")]
+
+
+def test_step_failure_reports_in_status(tmp_path, fake):
+    fake.fail = "boom"
+    ctl = make_ctl(tmp_path)
+    ctl.run_niseg(opts())
+    ctl.wait()
+    assert ctl.status == "error: niseg failed: boom"
     assert ctl.mask_sel is None and not ctl.running
 
 
-def test_preprocess_runs_mask_first_then_the_other_steps(tmp_path, fake):
+def test_preprocess_has_no_mask_step(tmp_path, fake):
     ctl = make_ctl(tmp_path)
-    steps = ctl.preprocess_steps(dict(opts(fake), niseg=True, detrend=1))
-    assert [s["name"] for s in steps] == ["niseg", "detrend"]
-    ctl.run_preprocess(dict(opts(fake), niseg=True, detrend=1))
-    ctl.wait()  # the mask
-    assert ctl.mask_text() == "brain (niseg)" and ctl.preprocessed is None
-    ctl.wait()  # then the pipeline
-    assert ctl.data_kind == "Preprocessed" and ctl.preprocessed is not None
-    assert [s["name"] for s in ctl.pipeline_record] == ["detrend"]
-
-
-def test_mask_alone_is_a_valid_step(tmp_path, fake):
-    ctl = make_ctl(tmp_path)
-    ctl.run_preprocess(dict(opts(fake), niseg=True))
-    ctl.wait()
-    ctl.wait()
-    assert ctl.mask_text() == "brain (niseg)" and ctl.preprocessed is None
+    steps = ctl.preprocess_steps(dict(opts(), niseg=True, detrend=1))
+    assert [s["name"] for s in steps] == ["detrend"]
 
 
 # ---- controller: underlay, cache, cancel
 def test_underlay_input_is_resampled_to_the_functional_grid(tmp_path, fake):
     ctl = make_ctl(tmp_path)
     with pytest.raises(ValueError, match="underlay: got none"):
-        ctl.run_niseg(opts(fake, niseg_input="underlay"))
+        ctl.run_niseg(opts(niseg_input="underlay"))
     ctl.app.viewer_api.underlay = (np.random.default_rng(0).random((16, 16, 8)), np.diag([1.0, 1.0, 1.5, 1.0]))
-    ctl.run_niseg(opts(fake, niseg_input="underlay"))
+    ctl.run_niseg(opts(niseg_input="underlay"))
     ctl.wait()
     arr = next(v[1] for v in ctl.app.viewer_api.layers.overlays.values() if v[0] == "brain (niseg)")
     assert arr.shape == SHAPE[:3] and arr[:4].all() and not arr[4:].any()
     assert ctl.niseg_record["input"] == "underlay"
-    # the niseg input was the underlay grid, not the functional one
-    args = ctl.niseg_record["command"]
-    assert args[-1].endswith("niseg_input.nii.gz")
 
 
 def test_mask_is_cached_and_reused(tmp_path, fake, isolated):
     ctl = make_ctl(tmp_path)
-    ctl.run_niseg(opts(fake))
+    ctl.run_niseg(opts())
     ctl.wait()
     files = sorted((isolated / "fmri").glob("*_mask-*"))
     assert [f.suffix for f in files] == [".json", ".npy"]
+    import json
+
     rec = json.loads(files[0].read_text())
     assert rec["kind"] == "mask" and rec["record"]["qc"]["n_components"] == 1
     assert len(files[0].stem.split("_mask-")[1]) == 8
-    assert "cached" in ctl.status
-    # a new run with an interpreter that would fail still succeeds: the mask comes from the cache
-    broken = script(tmp_path, "#!%s\nimport sys\nsys.exit(9)\n" % sys.executable, "broken")
-    ctl.run_niseg(opts(broken))
+    assert "cached" in ctl.status and fake.predicted == 1
+    ctl.run_niseg(opts())  # the mask comes from the cache: niseg is not called again
     ctl.wait()
-    assert "from the cache" in ctl.status and ctl.mask_text() == "brain (niseg)"
-    # another model is another key
-    ctl.run_niseg(opts(fake, niseg_model="model-b"))
+    assert "from the cache" in ctl.status and ctl.mask_text() == "brain (niseg)" and fake.predicted == 1
+    ctl.run_niseg(opts(niseg_model="smallunet3d/r2"))  # another model is another key
     ctl.wait()
-    assert len(list((isolated / "fmri").glob("*_mask-*.npy"))) == 2
+    assert len(list((isolated / "fmri").glob("*_mask-*.npy"))) == 2 and fake.predicted == 2
+    ctl.run_niseg(opts(niseg_device="gpu"))  # and so is another device
+    ctl.wait()
+    assert len(list((isolated / "fmri").glob("*_mask-*.npy"))) == 3
 
 
-def test_cancel_kills_the_subprocess(tmp_path):
-    pid_file = tmp_path / "pid"
-    sleeper = script(tmp_path, SLEEPER.format(py=sys.executable, pid=str(pid_file)), "sleeper")
+def test_cancel_during_prediction(tmp_path, fake):
     ctl = make_ctl(tmp_path)
-    ctl.run_niseg({"niseg_python": sleeper, "niseg_model": "m"})
-    for _ in range(100):
-        if pid_file.exists() and pid_file.read_text():
-            break
-        time.sleep(0.1)
-    pid = int(pid_file.read_text())
-    os.kill(pid, 0)  # alive
+    started, release = threading.Event(), threading.Event()
+
+    def hook():
+        started.set()
+        release.wait(10)
+
+    fake.hook = hook
+    ctl.run_niseg(opts())
+    assert started.wait(10)
     ctl.cancel()
+    release.set()
     ctl.wait()
-    assert ctl.status == "Brain mask cancelled" and not ctl.running
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
-    assert ctl.mask_sel is None
+    assert ctl.status == "Brain mask cancelled" and not ctl.running and ctl.mask_sel is None
 
 
 # ---- layout (needs the GUI smoke switch)
@@ -350,29 +349,52 @@ def test_layout_average_data_on_top_and_one_mask_row(tmp_path):
         assert data_frame.grid_info()["row"] == 0
         others = [int(w.grid_info()["row"]) for w in data_frame.master.grid_slaves() if w is not data_frame]
         assert others and min(others) > 0 and rows
-        # the Preprocess tab has the three fields, prefilled and editable, and the step is disabled without config
-        assert set(v["niseg"]) == {"python", "model", "device", "home", "input"}
-        assert v["niseg"]["device"].get() == "cpu"
-        assert v["niseg_note"].get() == niseg.DISABLED_MSG
-        assert "disabled" in v["niseg_check"].state()
-        v["niseg"]["python"].set("/x/python")
-        v["niseg"]["model"].set("m")
-        root.update()
-        assert v["niseg_note"].get() == "" and "disabled" not in v["niseg_check"].state()
-        v["niseg_on"].set(True)
-        o = v["pp_opts"]()
-        assert o["niseg"] is True and o["niseg_python"] == "/x/python" and o["niseg_input"] == "mean"
     finally:
         root.destroy()
 
 
-def test_run_passes_niseg_home_env(tmp_path, monkeypatch):
-    body = FAKE.format(py=sys.executable, fail=False) + (
-        "import os\nopen(out + '.home', 'w').write(os.environ.get('NISEG_HOME', '-'))\n")
-    envfake = script(tmp_path, body, "env_python")
-    img = np.ones((4, 4, 2))
-    monkeypatch.delenv("NISEG_HOME", raising=False)
-    niseg.run(img, AFFINE, python=envfake, model="m", home=str(tmp_path / "h"), workdir=tmp_path / "w1")
-    assert open(str(tmp_path / "w1" / "niseg_mask.nii.gz") + ".home").read() == str(tmp_path / "h")
-    niseg.run(img, AFFINE, python=envfake, model="m", home="", workdir=tmp_path / "w2")
-    assert open(str(tmp_path / "w2" / "niseg_mask.nii.gz") + ".home").read() == "-"
+@gui
+def test_brain_mask_subtab_disabled_without_niseg(tmp_path, no_niseg):
+    tk = pytest.importorskip("tkinter")
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip("no display: %s" % exc)
+    try:
+        app = FakeApp(tmp_path)
+        app.viewer_api = LabelAPI(make_data(), tmp_path)
+        tab = viewer.hook.build_tab(root, app)
+        tab.pack()
+        v = tab.fmri_vars
+        root.update()
+        assert v["niseg_note"].get() == niseg.DISABLED_MSG
+        assert "disabled" in v["niseg_model_box"].state()
+    finally:
+        root.destroy()
+
+
+@gui
+def test_brain_mask_subtab_with_niseg(tmp_path, fake, monkeypatch):
+    tk = pytest.importorskip("tkinter")
+    monkeypatch.setattr(bconfig, "resolve_config",
+                        lambda root=None: {"fmri": {"niseg": {"model": "smallunet3d/r2", "device": "cpu"}}})
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip("no display: %s" % exc)
+    try:
+        app = FakeApp(tmp_path)
+        app.viewer_api = LabelAPI(make_data(), tmp_path)
+        tab = viewer.hook.build_tab(root, app)
+        tab.pack()
+        v = tab.fmri_vars
+        root.update()
+        assert set(v["niseg"]) == {"model", "device", "input"}
+        assert v["niseg"]["model"].get() == "smallunet3d/r2"  # the last choice in the config
+        assert "disabled" not in v["niseg_model_box"].state()
+        assert tuple(v["niseg_model_box"].cget("values")) == ("smallunet3d/r1", "smallunet3d/r2")
+        o = v["niseg_opts"]()
+        assert o == {"niseg_model": "smallunet3d/r2", "niseg_device": "cpu", "niseg_input": "mean"}
+        assert "niseg" not in v["pp_opts"]()
+    finally:
+        root.destroy()

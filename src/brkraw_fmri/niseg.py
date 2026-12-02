@@ -1,31 +1,26 @@
-"""Brain mask with niseg, run as a subprocess (niseg is never imported here).
+"""Brain mask with the niseg Python API (optional dependency; imported lazily, never at module load).
 
-A separate Python that has niseg installed is called as
-``<python> -m niseg predict --model <model> --device <cpu|gpu> -o <mask> <3D image>``.
-The model is not shipped and has no default. Only subprocess, nibabel and numpy are used.
+niseg runs in the same environment: ``niseg.models.store`` lists and resolves models, and
+``niseg.engine.predict`` loads a predictor and applies it to a nibabel image built in memory.
 """
 from __future__ import annotations
 
-import os
-import subprocess
 import time
-from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
 from . import Cancelled, clusters
 
-__all__ = ["DEVICES", "DISABLED_MSG", "build_command", "find_python", "mask_qc", "qc_line", "resample_nearest",
-           "resolve_model", "run", "settings"]
+__all__ = ["DEVICES", "DISABLED_MSG", "available", "device_support", "mask_qc", "models", "needs_torch", "predict",
+           "qc_line", "resample_nearest", "settings", "torch_available"]
 
 DEVICES = ("cpu", "gpu")
-DISABLED_MSG = "set fmri.niseg.python and fmri.niseg.model in the brkraw config (or the fields here)"
-_TAIL_LINES = 8
+DISABLED_MSG = 'niseg is not installed: pip install "brkraw-fmri[niseg]" (or install niseg in this environment)'
 
 
 def settings(cfg: Optional[Mapping[str, Any]]) -> Dict[str, str]:
-    """``fmri.niseg.{python,model,device,home}`` of a brkraw config dict (device defaults to cpu)."""
+    """``fmri.niseg.{model,device}`` of a brkraw config dict (device defaults to cpu; model may be empty)."""
     sec = (cfg or {}).get("fmri") if isinstance(cfg, Mapping) else None
     sec = sec.get("niseg") if isinstance(sec, Mapping) else None
     sec = sec if isinstance(sec, Mapping) else {}
@@ -34,146 +29,132 @@ def settings(cfg: Optional[Mapping[str, Any]]) -> Dict[str, str]:
         val = sec.get(key)
         return val.strip() if isinstance(val, str) else ""
 
-    return {"python": text("python"), "model": text("model"), "device": text("device") or "cpu",
-            "home": text("home")}
+    return {"model": text("model"), "device": text("device") or "cpu"}
 
 
-def find_python(cfg: Optional[Mapping[str, Any]]) -> Optional[str]:
-    """The interpreter set in ``fmri.niseg.python`` of the config, or None when it is empty."""
-    py = settings(cfg)["python"]
-    return os.path.expanduser(py) if py else None
-
-
-def build_command(python: Any, model: Any, device: str, image: Any, out: Any) -> List[str]:
-    """The niseg command line (a list; no shell)."""
-    if device not in DEVICES:
-        raise ValueError("device: got %r, expected cpu or gpu" % (device,))
-    return [str(python), "-m", "niseg", "predict", "--model", str(model), "--device", str(device),
-            "-o", str(out), str(image)]
-
-
-def resolve_model(model: Any) -> str:
-    """A model that exists as a path is a run folder; a path-like name that does not exist fails;
-    anything else is a model id."""
-    text = str(model or "").strip()
-    if not text:
-        raise ValueError("model: got none, expected a model id or a run folder")
-    path = os.path.expanduser(text)
-    if os.path.exists(path):
-        return path
-    if text.startswith(("/", "./", "../", "~")):
-        raise ValueError("model path not found: %s" % text)
-    return text
-
-
-def _tail(path: Path, n: int = _TAIL_LINES) -> str:
+def available() -> Tuple[bool, str]:
+    """(True, "") when niseg imports, else (False, why)."""
     try:
-        lines = path.read_text(errors="replace").strip().splitlines()
-    except OSError:
-        return ""
-    return "\n".join(lines[-n:])
+        import niseg  # noqa: F401
+        import niseg.engine.predict  # noqa: F401
+        import niseg.models.store  # noqa: F401
+    except ImportError:
+        return False, DISABLED_MSG
+    except Exception as exc:  # noqa: BLE001 - any other import failure also means unavailable
+        return False, "niseg cannot be imported: %s" % exc
+    return True, ""
 
 
-def _kill(proc: "subprocess.Popen[Any]") -> None:
-    proc.kill()
+def torch_available() -> bool:
     try:
-        proc.wait(timeout=10)
-    except subprocess.TimeoutExpired:  # pragma: no cover - a killed process ends
+        import torch  # noqa: F401
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+def needs_torch(plugin: str) -> bool:
+    """The builtin smallunet3d predictor needs torch."""
+    return str(plugin).startswith("smallunet")
+
+
+def device_support() -> Tuple[bool, str]:
+    """(gpu usable, note): torch reports CUDA or MPS."""
+    try:
+        import torch
+    except Exception:  # noqa: BLE001
+        return False, "gpu unavailable: torch is not installed"
+    try:
+        if torch.cuda.is_available():
+            return True, ""
+        mps = getattr(getattr(torch, "backends", None), "mps", None)
+        if mps is not None and mps.is_available():
+            return True, ""
+    except Exception:  # noqa: BLE001
         pass
+    return False, "gpu unavailable: torch reports no CUDA or MPS device"
 
 
-def _versions(python: str) -> Dict[str, Optional[str]]:
+def models() -> List[Tuple[str, str, str, str]]:
+    """Installed models as (ref, plugin, created, alias), from ``niseg.models.store.list_runs``."""
+    from niseg.models import store
+
+    out: List[Tuple[str, str, str, str]] = []
+    for run in store.list_runs():
+        ref = getattr(run, "ref", None) or "%s/%s" % (run.plugin, run.run_id)
+        out.append((str(ref), str(run.plugin), str(getattr(run, "created_at", "") or ""),
+                    str(getattr(run, "alias", "") or "")))
+    return out
+
+
+def _versions() -> Dict[str, Optional[str]]:
     from . import __version__
 
     ver: Optional[str] = None
     try:
-        res = subprocess.run(
-            [python, "-c", "import importlib.metadata as m; print(m.version('niseg'))"],
-            capture_output=True, text=True, timeout=30, check=False)
-        if res.returncode == 0 and res.stdout.strip():
-            ver = res.stdout.strip().splitlines()[-1]
-    except (OSError, subprocess.SubprocessError):
+        import importlib.metadata as md
+
+        ver = md.version("niseg")
+    except Exception:  # noqa: BLE001
         ver = None
     return {"niseg": ver, "brkraw_fmri": __version__}
 
 
-def run(image3d: np.ndarray, affine: Any, *, python: Any, model: Any, device: str = "cpu", workdir: Any, home: Any = "",
-        timeout: Optional[float] = None, cancel: Any = None,
-        progress: Optional[Callable[[str, float], None]] = None) -> Tuple[np.ndarray, Dict[str, Any]]:
-    """Write ``image3d`` as NIfTI in ``workdir``, run niseg, read the mask back.
+def predict(image3d: np.ndarray, affine: Any, *, model: Any, device: str = "cpu", cancel: Any = None,
+            progress: Optional[Callable[[str, float], None]] = None) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Brain mask of a 3D image through the niseg API.
 
-    Returns (bool mask on the input grid, record with command, versions and seconds).
-    Errors are ValueError; a set ``cancel`` event kills the process and raises Cancelled.
+    Returns (bool mask on the input grid, record with model, device, versions and seconds). Errors are
+    ValueError; niseg cannot be interrupted inside a prediction, so a set ``cancel`` event is honoured
+    between the steps and raises Cancelled.
     """
-    import nibabel as nib
-
     arr = np.asarray(image3d)
     if arr.ndim != 3:
         raise ValueError("image: got %dD, expected a 3D image" % arr.ndim)
-    py = os.path.expanduser(str(python or "").strip())
-    if not py:
-        raise ValueError(DISABLED_MSG)
-    if not (os.path.isfile(py) and os.access(py, os.X_OK)):
-        raise ValueError("niseg interpreter not found: %s" % py)
-    mdl = resolve_model(model)
-    work = Path(str(workdir))
-    work.mkdir(parents=True, exist_ok=True)
-    src, dst = work / "niseg_input.nii.gz", work / "niseg_mask.nii.gz"
-    log_out, log_err = work / "niseg_stdout.txt", work / "niseg_stderr.txt"
-    if dst.exists():
-        dst.unlink()
-    cmd = build_command(py, mdl, device, src, dst)
-    if progress is not None:
-        progress("writing image", 0.05)
-    nib.save(nib.Nifti1Image(np.asarray(arr, dtype=np.float32), np.asarray(affine, dtype=float)), str(src))
-    if cancel is not None and cancel.is_set():
-        raise Cancelled("niseg")
-    env = dict(os.environ)
-    home_dir = os.path.expanduser(str(home or "").strip())
-    if home_dir:
-        env["NISEG_HOME"] = home_dir
+    if device not in DEVICES:
+        raise ValueError("device: got %r, expected cpu or gpu" % (device,))
+    ref = str(model or "").strip()
+    if not ref:
+        raise ValueError("model: got none, expected an installed niseg model")
+    ok, why = available()
+    if not ok:
+        raise ValueError(why)
+    import nibabel as nib
+    from niseg.engine import predict as engine
+    from niseg.models import store
+
+    def step(text: str, frac: float) -> None:
+        if cancel is not None and cancel.is_set():
+            raise Cancelled("niseg")
+        if progress is not None:
+            progress(text, frac)
+
+    step("resolving model", 0.05)
+    try:
+        resolved = store.resolve_model_ref(ref)
+    except Exception as exc:  # noqa: BLE001 - ModelNotFound and friends
+        raise ValueError("niseg model %s: %s" % (ref, exc))
     t0 = time.monotonic()
-    if progress is not None:
-        progress("niseg running", 0.1)
-    with open(log_out, "wb") as fo, open(log_err, "wb") as fe:
-        try:
-            proc = subprocess.Popen(cmd, stdout=fo, stderr=fe, stdin=subprocess.DEVNULL, env=env)
-        except OSError as exc:
-            raise ValueError("niseg interpreter not found: %s (%s)" % (py, exc))
-        try:
-            while True:
-                try:
-                    proc.wait(timeout=0.1)
-                    break
-                except subprocess.TimeoutExpired:
-                    pass
-                if cancel is not None and cancel.is_set():
-                    _kill(proc)
-                    raise Cancelled("niseg")
-                if timeout is not None and time.monotonic() - t0 > float(timeout):
-                    _kill(proc)
-                    raise ValueError("niseg timed out after %g s" % float(timeout))
-        except BaseException:
-            if proc.poll() is None:
-                _kill(proc)
-            raise
-    seconds = time.monotonic() - t0
-    if proc.returncode != 0:
-        raise ValueError("niseg failed (exit %d): %s" % (proc.returncode, _tail(log_err) or "no output"))
-    if not dst.is_file():
-        raise ValueError("niseg wrote no mask: expected %s; %s" % (dst, _tail(log_err) or "no output"))
-    if progress is not None:
-        progress("reading mask", 0.9)
-    img = nib.load(str(dst))
-    data = np.asarray(img.dataobj)
+    step("loading model", 0.15)
+    try:
+        predictor = engine.load_predictor(resolved, device)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError("niseg could not load %s on %s: %s" % (ref, device, exc))
+    step("niseg running", 0.5)
+    img = nib.Nifti1Image(np.asarray(arr, dtype=np.float32), np.asarray(affine, dtype=float))
+    try:
+        out = engine.run_predictor(predictor, img)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError("niseg failed: %s" % exc)
+    step("reading mask", 0.9)
+    data = np.asarray(out)
     if data.ndim == 4 and data.shape[3] == 1:
         data = data[..., 0]
     if data.shape != arr.shape:
         raise ValueError("niseg mask: got shape %s, expected %s" % (tuple(data.shape), tuple(arr.shape)))
-    mask = np.asarray(data) > 0
-    record = {"command": cmd, "versions": _versions(py), "seconds": round(seconds, 3), "model": mdl,
-              "device": device}
-    return mask, record
+    record = {"model": str(getattr(resolved, "ref", ref)), "device": device, "versions": _versions(),
+              "seconds": round(time.monotonic() - t0, 3)}
+    return data > 0, record
 
 
 def resample_nearest(mask: np.ndarray, src_affine: Any, dst_shape: Sequence[int], dst_affine: Any) -> np.ndarray:

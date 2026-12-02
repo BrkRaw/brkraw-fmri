@@ -1488,12 +1488,6 @@ class FmriController:
     def preprocess_steps(self, opts: Dict[str, Any]) -> List[dict]:
         """Selected steps in their fixed order (discard, motion, detrend, filter, regress, smooth)."""
         steps: List[dict] = []
-        if opts.get("niseg"):
-            st = self.niseg_settings(opts)
-            if not (st["python"] and st["model"]):
-                raise ValueError(niseg_mod.DISABLED_MSG)
-            steps.append({"name": "niseg", "input": str(opts.get("niseg_input", "mean")), "model": st["model"],
-                          "device": st["device"]})
         if opts.get("discard"):
             steps.append({"name": "discard", "n": int(opts["discard"])})
         if opts.get("motion"):
@@ -1527,7 +1521,7 @@ class FmriController:
             raise ValueError("steps: got none, expected at least one preprocessing step")
         return steps
 
-    # ---- brain mask (niseg subprocess)
+    # ---- brain mask (niseg Python API)
     def _brkraw_config(self) -> Dict[str, Any]:
         try:
             from brkraw.core import config as config_core
@@ -1537,18 +1531,18 @@ class FmriController:
             return {}
 
     def niseg_settings(self, opts: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
-        """python, model, device: the brkraw config (fmri.niseg.*), each overridden by a non-empty field
-        of ``opts`` (niseg_python, niseg_model, niseg_device)."""
+        """model, device: the brkraw config (fmri.niseg.*), each overridden by a non-empty field of ``opts``
+        (niseg_model, niseg_device)."""
         out = niseg_mod.settings(self._brkraw_config())
-        for key in ("python", "model", "device", "home"):
+        for key in ("model", "device"):
             val = (opts or {}).get("niseg_" + key)
             if isinstance(val, str) and val.strip():
                 out[key] = val.strip()
         return out
 
     def niseg_enabled(self, opts: Optional[Dict[str, Any]] = None) -> bool:
-        st = self.niseg_settings(opts)
-        return bool(st["python"] and st["model"])
+        """niseg is importable in this environment (the Brain mask sub-tab is disabled otherwise)."""
+        return niseg_mod.available()[0]
 
     def underlay_image(self) -> Optional[Tuple[np.ndarray, np.ndarray]]:
         """The anatomical underlay shown in the viewer as (3D array, affine), None when there is none
@@ -1569,20 +1563,23 @@ class FmriController:
             return None
         return folder / ("%s_%s.npy" % (did, key)), folder / ("%s_%s.json" % (did, key))
 
-    def run_niseg(self, opts: Dict[str, Any], then: Optional[Callable[[], Any]] = None) -> threading.Thread:
+    def run_niseg(self, opts: Dict[str, Any]) -> threading.Thread:
         """Brain mask with niseg: the input is the temporal mean of the Raw scan, or the underlay
         (``niseg_input`` = "underlay"; the mask is resampled to the functional grid). The result becomes the
-        label layer "brain (niseg)" and the Mask choice; ``then`` runs after it."""
+        label layer "brain (niseg)" and the Mask choice."""
         import hashlib
         import json
         import os
-        import tempfile
         import time
 
+        ok, why = niseg_mod.available()
+        if not ok:
+            self.set_status(why)
+            raise ValueError(why)
         st = self.niseg_settings(opts)
-        if not (st["python"] and st["model"]):
-            self.set_status(niseg_mod.DISABLED_MSG)
-            raise ValueError(niseg_mod.DISABLED_MSG)
+        if not st["model"]:
+            self.set_status("choose a niseg model")
+            raise ValueError("model: got none, expected an installed niseg model")
         data, affine = self.raw_image()
         source = str(opts.get("niseg_input", "mean") or "mean")
         if source not in ("mean", "underlay"):
@@ -1596,7 +1593,6 @@ class FmriController:
         did = self._data_id()
         shape3 = tuple(int(v) for v in np.shape(data)[:3])
         vox = voxel_size_from_affine(affine)
-        timeout = opts.get("niseg_timeout")
 
         def job(progress: Callable[[str, float], None], cancel: threading.Event
                 ) -> Tuple[np.ndarray, Dict[str, Any], str]:
@@ -1619,9 +1615,8 @@ class FmriController:
                         return cached, crec, "from the cache"
                 except Exception as exc:  # noqa: BLE001 - recompute
                     logging.getLogger(__name__).warning("fmri cache read (mask): %s", exc)
-            with tempfile.TemporaryDirectory(prefix="fmri-niseg-") as wd:
-                mask, rec = niseg_mod.run(img, iaff, python=st["python"], model=st["model"], device=st["device"],
-                                          home=st["home"], workdir=wd, timeout=timeout, cancel=cancel, progress=progress)
+            mask, rec = niseg_mod.predict(img, iaff, model=st["model"], device=st["device"], cancel=cancel,
+                                          progress=progress)
             if under is not None:
                 progress("resampling to the functional grid", 0.93)
                 mask = niseg_mod.resample_nearest(mask, iaff, shape3, affine)
@@ -1660,23 +1655,12 @@ class FmriController:
             self._done_status("Brain mask (niseg)%s; Mask set to brain (niseg); %s"
                               % (" (%s)" % note if note else "", qc_text))
             self.on_change("source")
-            if then is not None:
-                then()
 
         return self.job("Brain mask", job, done)
 
     def run_preprocess(self, opts: Dict[str, Any]) -> threading.Thread:
-        """Run the selected steps on the Raw scan; the result becomes the Preprocessed data. The brain mask
-        (niseg) is the first step when ticked: it runs as its own job, then the other steps."""
-        steps = self.preprocess_steps(opts)
-        if steps[0]["name"] != "niseg":
-            return self._run_preprocess(opts)
-        rest = {k: v for k, v in opts.items() if k != "niseg"}
-        if len(steps) == 1:
-            return self.run_niseg(opts)
-        self.need_tr(opts)
-        self.preprocess_steps(rest)  # refuse bad options before the mask runs
-        return self.run_niseg(opts, then=lambda: self._run_preprocess(rest))
+        """Run the selected steps on the Raw scan; the result becomes the Preprocessed data."""
+        return self._run_preprocess(opts)
 
     def _run_preprocess(self, opts: Dict[str, Any]) -> threading.Thread:
         data, affine = self.raw_image()
@@ -3241,48 +3225,7 @@ class FmriViewerHook:
         pp = {k: tk.StringVar(value=v) for k, v in dict(
             discard="4", ref="mean", order="1", filt="none", cutoff="128", unit="s", low="0.01", high="0.1",
             nuis="6", fwhm="0.5", norm="none").items()}
-        # brain mask (niseg): the first step when ticked; fields prefilled from the brkraw config
-        ns_cfg = ctl.niseg_settings()
-        ns_on = tk.BooleanVar(value=False)
-        ns = {"python": tk.StringVar(value=ns_cfg["python"]), "model": tk.StringVar(value=ns_cfg["model"]),
-              "home": tk.StringVar(value=ns_cfg.get("home", "")),
-              "device": tk.StringVar(value=ns_cfg["device"] if ns_cfg["device"] in niseg_mod.DEVICES else "cpu"),
-              "input": tk.StringVar(value=NISEG_INPUTS[0])}
-        nf = frame(ppf, "Brain mask (first step)", 0)
-        ns_check = ttk.Checkbutton(nf, text="Brain mask (niseg)", variable=ns_on)
-        ns_check.grid(row=0, column=0, sticky="w", **PAD)
-        ttk.Label(nf, text="input").grid(row=0, column=1, sticky="e", **PAD)
-        ns_input_box = ttk.Combobox(nf, textvariable=ns["input"], values=NISEG_INPUTS, width=14, state="readonly")
-        ns_input_box.grid(row=0, column=2, sticky="w", **PAD)
-        ttk.Label(nf, text="device").grid(row=0, column=3, sticky="e", **PAD)
-        ttk.Combobox(nf, textvariable=ns["device"], values=niseg_mod.DEVICES, width=5,
-                     state="readonly").grid(row=0, column=4, sticky="w", **PAD)
-        ttk.Label(nf, text="niseg python").grid(row=1, column=0, sticky="w", **PAD)
-        ttk.Entry(nf, textvariable=ns["python"], width=40).grid(row=1, column=1, columnspan=4, sticky="ew", **PAD)
-        ttk.Label(nf, text="model").grid(row=2, column=0, sticky="w", **PAD)
-        ttk.Entry(nf, textvariable=ns["model"], width=40).grid(row=2, column=1, columnspan=4, sticky="ew", **PAD)
-        ns_note = tk.StringVar(value="")
-        ttk.Label(nf, text="NISEG_HOME").grid(row=3, column=0, sticky="w", **PAD)
-        ttk.Entry(nf, textvariable=ns["home"], width=40).grid(row=3, column=1, columnspan=4, sticky="ew", **PAD)
-        ttk.Label(nf, textvariable=ns_note, foreground=GREY, wraplength=440, justify="left").grid(
-            row=4, column=0, columnspan=5, sticky="w", **PAD)
-
-        def ns_opts() -> Dict[str, Any]:
-            return {"niseg_python": ns["python"].get(), "niseg_model": ns["model"].get(),
-                    "niseg_device": ns["device"].get(), "niseg_home": ns["home"].get(),
-                    "niseg_input": "underlay" if ns["input"].get() == NISEG_INPUTS[1] else "mean"}
-
-        def refresh_niseg(*_a: Any) -> None:
-            ok = ctl.niseg_enabled(ns_opts())
-            if not ok:
-                ns_on.set(False)
-            ns_check.state(["!disabled"] if ok else ["disabled"])
-            ns_note.set("" if ok else niseg_mod.DISABLED_MSG)
-
-        for var_ in (ns["python"], ns["model"]):
-            var_.trace_add("write", refresh_niseg)
-        refresh_niseg()
-        sf = frame(ppf, "Steps (run in this order)", 1)
+        sf = frame(ppf, "Steps (run in this order)", 0)
         ttk.Checkbutton(sf, text="Discard first N volumes", variable=pp_on["discard"]).grid(
             row=0, column=0, sticky="w", **PAD)
         ttk.Entry(sf, textvariable=pp["discard"], width=6).grid(row=0, column=1, sticky="w", **PAD)
@@ -3333,13 +3276,83 @@ class FmriViewerHook:
                     "nuisance": int(num(pp["nuis"], 6)) if pp_on["nuisance"].get() else 0,
                     "global_signal": bool(pp_on["glob"].get()),
                     "smooth": num(pp["fwhm"], 0.0) if pp_on["smooth"].get() else 0.0,
-                    "normalise": pp["norm"].get(), "tr": ctl.tr, "niseg": bool(ns_on.get()), **ns_opts()}
+                    "normalise": pp["norm"].get(), "tr": ctl.tr}
 
         pp_hint = tk.StringVar(value="Preprocessing applies to task and resting-state runs alike.")
-        action(ppf, 2, "Run", lambda: guarded(lambda: ctl.run_preprocess(pp_opts())), hint=pp_hint)
+        action(ppf, 1, "Run", lambda: guarded(lambda: ctl.run_preprocess(pp_opts())), hint=pp_hint)
         pp_res = tk.StringVar(value="")
-        rf0 = frame(ppf, "Result", 3)
+        rf0 = frame(ppf, "Result", 2)
         ttk.Label(rf0, textvariable=pp_res, wraplength=440, justify="left").grid(row=0, column=0, sticky="w")
+
+        # ---- Brain mask (niseg Python API; disabled when niseg is not installed)
+        nsf = scrolled("Brain mask")
+        ns_ok, ns_why = niseg_mod.available()
+        ns_cfg = ctl.niseg_settings()
+        ns = {"model": tk.StringVar(value=""),
+              "device": tk.StringVar(value=ns_cfg["device"] if ns_cfg["device"] in niseg_mod.DEVICES else "cpu"),
+              "input": tk.StringVar(value=NISEG_INPUTS[0])}
+        ns_note = tk.StringVar(value="" if ns_ok else ns_why)
+        ns_res = tk.StringVar(value="")
+        ns_models: List[Tuple[str, str, str, str]] = []
+        if ns_ok:
+            try:
+                ns_models = niseg_mod.models()
+            except Exception as exc:  # noqa: BLE001 - a broken model store disables nothing else
+                ns_note.set("niseg models cannot be listed: %s" % exc)
+        ns_refs = tuple(m[0] for m in ns_models)
+        if ns_refs:
+            ns["model"].set(ns_cfg["model"] if ns_cfg["model"] in ns_refs else ns_refs[0])
+        elif ns_ok and not ns_note.get():
+            ns_note.set("no niseg model is installed")
+        ns_base = ns_note.get()
+        nmf = frame(nsf, "Model and input", 0)
+        ttk.Label(nmf, text="model").grid(row=0, column=0, sticky="w", **PAD)
+        ns_model_box = ttk.Combobox(nmf, textvariable=ns["model"], values=ns_refs, width=34, state="readonly")
+        ns_model_box.grid(row=0, column=1, columnspan=3, sticky="w", **PAD)
+        ttk.Label(nmf, text="device").grid(row=1, column=0, sticky="w", **PAD)
+        ns_device_box = ttk.Combobox(nmf, textvariable=ns["device"], values=niseg_mod.DEVICES, width=6,
+                                     state="readonly")
+        ns_device_box.grid(row=1, column=1, sticky="w", **PAD)
+        ttk.Label(nmf, text="input").grid(row=1, column=2, sticky="e", **PAD)
+        ns_input_box = ttk.Combobox(nmf, textvariable=ns["input"], values=NISEG_INPUTS, width=14, state="readonly")
+        ns_input_box.grid(row=1, column=3, sticky="w", **PAD)
+        ttk.Label(nmf, textvariable=ns_note, foreground=GREY, wraplength=440, justify="left").grid(
+            row=2, column=0, columnspan=4, sticky="w", **PAD)
+        ns_gpu_ok = ns_ok and niseg_mod.device_support()[0]
+        ns_mdl = {m[0]: m for m in ns_models}
+
+        def ns_opts() -> Dict[str, Any]:
+            return {"niseg_model": ns["model"].get(), "niseg_device": ns["device"].get(),
+                    "niseg_input": "underlay" if ns["input"].get() == NISEG_INPUTS[1] else "mean"}
+
+        def refresh_niseg(*_a: Any) -> None:
+            notes = [ns_base] if not ns_refs else []
+            if ns_ok:
+                if not ns_gpu_ok:
+                    notes.append(niseg_mod.device_support()[1])
+                    if ns["device"].get() == "gpu":
+                        ns["device"].set("cpu")
+                ent = ns_mdl.get(ns["model"].get())
+                if ent is not None and niseg_mod.needs_torch(ent[1]) and not niseg_mod.torch_available():
+                    notes.append("%s needs torch, which is not installed" % ent[0])
+                ns_note.set("; ".join(n for n in notes if n))
+            ns_device_box.configure(values=niseg_mod.DEVICES if ns_gpu_ok else ("cpu",))
+            ns_device_box.state(["!disabled"] if ns_ok else ["disabled"])
+            ns_model_box.state(["!disabled"] if ns_ok and ns_refs else ["disabled"])
+            ns_input_box.state(["!disabled"] if ns_ok else ["disabled"])
+
+        ns["model"].trace_add("write", refresh_niseg)
+        refresh_niseg()
+        action(nsf, 1, "Run", lambda: guarded(lambda: ctl.run_niseg(ns_opts())),
+               gate=lambda: ns_ok and bool(ns["model"].get()))
+        rfn = frame(nsf, "Result", 2)
+        ttk.Label(rfn, textvariable=ns_res, wraplength=440, justify="left").grid(row=0, column=0, sticky="w")
+
+        def refresh_niseg_result() -> None:
+            rec = ctl.niseg_record
+            if rec is not None and ctl.niseg_layer is not None and "qc" in rec:
+                ns_res.set("brain (niseg): %s" % niseg_mod.qc_line(rec["qc"]))
+
 
         # ---- Paradigm
         pf = scrolled("Paradigm")
@@ -3952,8 +3965,8 @@ class FmriViewerHook:
             "results_hint": res_hint_label, "results_hint_text": res_hint, "results_body": results_frame, "contrast": cl_con, "map": cl_map,
             "tp_source": tp_src, "tp_number": tp_idx, "tp_box": tp_box, "find_clusters": find_clusters_gui,
             "run_glm": run_glm_gui, "notebook": nb, "min_size": cl_min, "cluster_auto": cl_auto,
-            "niseg_on": ns_on, "niseg": ns, "niseg_check": ns_check, "niseg_note": ns_note,
-            "niseg_opts": ns_opts, "pp_opts": pp_opts, "mask_box": mask_box, "marker_box": marker_box,
+            "niseg": ns, "niseg_note": ns_note, "niseg_result": ns_res, "niseg_opts": ns_opts,
+            "niseg_model_box": ns_model_box, "niseg_device_box": ns_device_box, "pp_opts": pp_opts, "mask_box": mask_box, "marker_box": marker_box,
             "marker_mode": marker_var, "data_var": data_var, "report_format": rep_fmt}
         root.fmri_glm_opts = glm_opts  # type: ignore[attr-defined]
 
@@ -4013,6 +4026,8 @@ class FmriViewerHook:
                 pass
             if what == "tr" and ctl.tr is not None:
                 tr_var.set("%g" % ctl.tr)
+            if what == "source":
+                refresh_niseg_result()
             if what in ("source", "label_layers", "invalidated", "header_tr"):
                 refresh_mask_lists()
                 refresh_ids()
