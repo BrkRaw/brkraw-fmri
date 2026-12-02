@@ -214,6 +214,7 @@ def test_qc_with_motion_and_spike(tmp_path):
     data = make_data()
     data[..., 50] += 30.0
     ctl = viewer.FmriController(FakeApp(tmp_path, data))
+    ctl.tr = TR
     rng = np.random.default_rng(1)
     motion = rng.normal(0, 0.01, (SHAPE[3], 6))
     motion[50, 0] += 2.0
@@ -231,6 +232,7 @@ def test_qc_with_motion_and_spike(tmp_path):
 
 def test_qc_motion_length_mismatch(tmp_path):
     ctl = viewer.FmriController(FakeApp(tmp_path))
+    ctl.tr = TR
     ctl.motion = np.zeros((5, 6))
     ctl.run_qc({})
     ctl.wait()
@@ -257,12 +259,14 @@ def test_save_writes_expected_names_and_confirms_overwrite(ctl, tmp_path):
 
 def test_save_rejects_empty(tmp_path):
     ctl = viewer.FmriController(FakeApp(tmp_path))
+    ctl.tr = TR
     with pytest.raises(ValueError):
         ctl.save()
 
 
 def test_qc_save_tables(tmp_path):
     ctl = viewer.FmriController(FakeApp(tmp_path))
+    ctl.tr = TR
     ctl.run_qc({})
     ctl.wait()
     paths = ctl.save()
@@ -273,6 +277,7 @@ def test_qc_save_tables(tmp_path):
 
 def test_3d_scan_refused(tmp_path):
     ctl = viewer.FmriController(FakeApp(tmp_path, np.zeros((4, 4, 4))))
+    ctl.tr = TR
     with pytest.raises(ValueError):
         ctl.run_glm({})
 
@@ -293,6 +298,7 @@ def test_roi_and_label_series(tmp_path):
 
     api.rois = Rois()
     ctl = viewer.FmriController(app)
+    ctl.tr = TR
     ts, title = ctl.timeseries("roi")
     assert list(ts) == [1, 2, 3] and "r1" in title
     ts, title = ctl.timeseries("label", layer="Lx", label=7)
@@ -366,6 +372,7 @@ def _shifted_data():
 
 def test_qc_with_motion_correction_and_save(tmp_path):
     ctl = viewer.FmriController(FakeApp(tmp_path, _shifted_data()))
+    ctl.tr = TR
     ctl.run_qc({"motion_correct": True})
     ctl.wait()
     r = ctl.qc_result
@@ -382,6 +389,7 @@ def test_qc_with_motion_correction_and_save(tmp_path):
 
 def test_rest_with_motion_correction_saves_motion(tmp_path):
     ctl = viewer.FmriController(FakeApp(tmp_path, _shifted_data()))
+    ctl.tr = TR
     ctl.tr = TR
     ctl.run_rest({"discard": 0, "detrend": 0, "nuisance": 6, "metrics": ["alff"], "motion_correct": True,
                   "low": 0.01, "high": 0.2})
@@ -427,6 +435,7 @@ def ext_ctl(tmp_path):
     app = FakeApp(tmp_path)
     app.viewer_api = ExtAPI(tmp_path)
     c = viewer.FmriController(app)
+    c.tr = TR
     return c
 
 
@@ -437,6 +446,7 @@ def test_nifti_opens_external_and_results_become_layers(tmp_path):
     _write_nifti(p, make_data(), AFFINE, tr=TR)
     assert ctl.load_nifti(p) == pytest.approx(TR)
     assert ctl.app.viewer_api.opened == ("func.nii.gz", pytest.approx(TR))
+    ctl.tr = TR
     assert ctl.external
     ctl.generate_blocks(20.0, 20.0, 20.0, 5, "stim")
     ctl.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})
@@ -502,6 +512,7 @@ def test_external_roi_without_geometry_uses_crosshair(tmp_path):
 
 def test_old_viewer_without_open_external_gives_message(tmp_path):
     ctl = viewer.FmriController(FakeApp(tmp_path))
+    ctl.tr = TR
     p = tmp_path / "f.nii.gz"
     _write_nifti(p, make_data(), AFFINE)
     with pytest.raises(RuntimeError, match="too old"):
@@ -523,7 +534,8 @@ def test_nifti_refuses_3d_and_mask_grid(tmp_path):
     p4 = tmp_path / "f.nii.gz"
     _write_nifti(p4, make_data(), AFFINE)  # pixdim[4] = 1 by default
     ctl.load_nifti(p4)
-    assert ctl.tr == pytest.approx(1.0)
+    assert ctl.tr is None  # the file's TR is never put in the entry
+    assert ctl.header_tr() == pytest.approx(1.0)
     bad = tmp_path / "m.nii.gz"
     _write_nifti(bad, np.ones((4, 4, 4)), AFFINE)
     with pytest.raises(ValueError):
@@ -581,15 +593,56 @@ def test_glm_uses_full_series_and_caches_it(tmp_path):
     assert api.series_calls == 2
 
 
-def test_repetition_time_fills_tr(tmp_path):
+def test_repetition_time_is_a_hint_only(tmp_path):
     c, api = _series_ctl(tmp_path, tr=1.5)
-    seen = []
-    c.on_change = seen.append
+    c.tr = None
     c.attach()
-    assert c.tr == 1.5 and "tr" in seen
+    assert c.tr is None and c.header_tr() == 1.5
     api.repetition_time = 0.5
     api.events.emit("scan_changed", scan_id=5, reco_id=1)
+    assert c.tr is None and c.header_tr() == 0.5
+    c.use_header_tr()
     assert c.tr == 0.5
+    api.events.emit("scan_changed", scan_id=6, reco_id=1)
+    assert c.tr == 0.5  # a scan change does not clear the typed value
+
+
+def test_no_header_tr(tmp_path):
+    c, _ = _series_ctl(tmp_path, tr=None)
+    c.tr = None
+    assert c.header_tr() is None
+    c.use_header_tr()
+    assert c.tr is None
+
+
+def test_nifti_load_does_not_fill_tr(tmp_path):
+    ctl = ext_ctl(tmp_path)
+    p = tmp_path / "f.nii.gz"
+    _write_nifti(p, make_data(), AFFINE, tr=2.0)
+    assert ctl.load_nifti(p) == pytest.approx(2.0)
+    assert ctl.tr is None and ctl.header_tr() == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize("bad", [None, 0, -1.0, float("nan"), "x"])
+def test_glm_without_valid_tr_is_refused(tmp_path, bad):
+    c, _ = _series_ctl(tmp_path)
+    c.tr = bad
+    with pytest.raises(ValueError, match="enter the volume TR"):
+        c.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})
+    with pytest.raises(ValueError, match="enter the volume TR"):
+        c.run_qc({})
+    with pytest.raises(ValueError, match="enter the volume TR"):
+        c.compute_average({})
+    with pytest.raises(ValueError, match="enter the volume TR"):
+        c.run_rest({})
+
+
+def test_glm_with_typed_tr_runs(tmp_path):
+    c, _ = _series_ctl(tmp_path)
+    c.tr = TR
+    c.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})
+    c.wait()
+    assert c.results
 
 
 def test_older_viewer_with_one_frame_is_refused(tmp_path):

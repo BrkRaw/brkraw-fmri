@@ -31,6 +31,7 @@ __all__ = [
 ]
 
 Row = Dict[str, Any]
+TR_MSG = "enter the volume TR (s) first"
 Result = Tuple[str, Optional[str], np.ndarray]  # (result name, label, 3D volume)
 
 
@@ -279,7 +280,8 @@ class FmriController:
         self.confirm = confirm or (lambda msg: False)
         self.on_change = on_change or (lambda what: None)
         self.events: List[Row] = []
-        self.tr: float = 1.0
+        self.tr: Optional[float] = None  # entered by the user; never filled automatically
+        self.file_tr: Optional[float] = None
         self.motion: Optional[np.ndarray] = None
         self.estimated_motion: Optional[np.ndarray] = None  # from "Motion correction" runs
         self.results: List[Result] = []
@@ -328,7 +330,7 @@ class FmriController:
             return False
 
     def load_nifti(self, path: Any) -> float:
-        """Show a 4D NIfTI file in the Viewer tab (external image mode); returns the TR in use."""
+        """Show a 4D NIfTI file in the Viewer tab (external image mode); returns the file's TR (0 when it has none); the TR entry is not touched."""
         import nibabel as nib
 
         api = self.api
@@ -351,10 +353,10 @@ class FmriController:
         self.label_path = None
         self.results = []
         self.layer_ids = []
-        if tr > 0:
-            self.tr = tr
+        self.file_tr = tr if tr > 0 else None
         self.on_change("source")
-        return self.tr
+        self.on_change("header_tr")
+        return tr
 
     def _load_3d(self, path: Any, what: str) -> np.ndarray:
         import nibabel as nib
@@ -409,15 +411,34 @@ class FmriController:
         self._affine = np.asarray(affine, dtype=float)
         return data, self._affine
 
-    def sync_tr(self) -> None:
-        """Take the shown scan's repetition time from the viewer when it has one."""
+    def header_tr(self) -> Optional[float]:
+        """Repetition time from the shown scan or NIfTI header (a hint only, never applied)."""
+        if self.external and self.file_tr:
+            return float(self.file_tr)
         try:
             tr = getattr(self.api, "repetition_time", None)
         except Exception:  # noqa: BLE001
-            return
+            return None
         if isinstance(tr, (int, float)) and not isinstance(tr, bool) and tr > 0:
-            self.tr = float(tr)
+            return float(tr)
+        return None
+
+    def use_header_tr(self) -> None:
+        tr = self.header_tr()
+        if tr is not None:
+            self.tr = tr
             self.on_change("tr")
+
+    def need_tr(self, opts: Optional[Dict[str, Any]] = None) -> float:
+        """The user's volume TR; refuses while it is empty, not a number or <= 0."""
+        tr = self.tr
+        if opts is not None and "tr" in opts:
+            tr = opts["tr"]
+        ok = isinstance(tr, (int, float)) and not isinstance(tr, bool) and tr == tr and tr > 0
+        if not ok:
+            self.set_status(TR_MSG)
+            raise ValueError(TR_MSG)
+        return float(tr)
 
     def _done_status(self, text: str) -> None:
         self.set_status(text)
@@ -486,7 +507,6 @@ class FmriController:
         self._tokens.append(ev.subscribe("viewer_invalidated", self._on_invalidated))
         for name in ("scan_changed", "external_opened", "external_closed"):
             self._tokens.append(ev.subscribe(name, self._on_scan))
-        self.sync_tr()
 
     def detach(self) -> None:
         ev = getattr(getattr(self.app, "viewer_api", None), "events", None)
@@ -502,7 +522,7 @@ class FmriController:
 
     def _on_scan(self, **kwargs: Any) -> None:
         self._series = None
-        self.sync_tr()
+        self.on_change("header_tr")
 
     def _on_invalidated(self, **kwargs: Any) -> None:
         self._series = None
@@ -558,7 +578,7 @@ class FmriController:
     def run_glm(self, opts: Dict[str, Any]) -> threading.Thread:
         data, _ = self.image()
         events = [dict(r) for r in self.events]
-        tr = float(opts.get("tr", self.tr))
+        tr = self.need_tr(opts)
         check_events_in_run(events, int(np.shape(data)[3]), tr)
         cmap, alpha = str(opts.get("cmap", "hot")), float(opts.get("alpha", 0.7))
 
@@ -632,9 +652,10 @@ class FmriController:
         return np.asarray(data[mask].mean(axis=0), dtype=float), title
 
     def compute_average(self, opts: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+        tr = self.need_tr(opts)
         ts, title = self.timeseries(str(opts.get("source", "crosshair")), opts.get("layer"),
                                     opts.get("label"))
-        self.average = compute_averages(ts, self.events, float(opts.get("tr", self.tr)), opts)
+        self.average = compute_averages(ts, self.events, tr, opts)
         self.average_title = title
         self.on_change("average")
         return self.average
@@ -771,7 +792,7 @@ class FmriController:
         events = [r for r in self.events if not cond or cond == "all" or str(r.get("trial_type")) == cond]
         if not events:
             raise ValueError("condition %r: got no events" % cond)
-        tr = float(opts.get("tr", self.tr))
+        tr = self.need_tr(opts)
         entries = []
         time = None
         series_list = self.source_series(str(opts.get("source", "crosshair")), opts.get("layer"))
@@ -806,7 +827,7 @@ class FmriController:
     def run_rest(self, opts: Dict[str, Any]) -> threading.Thread:
         data, affine = self.image()
         opts = dict(opts)
-        tr = float(opts.get("tr", self.tr))
+        tr = self.need_tr(opts)
         vox = voxel_size_from_affine(affine)
         motion = self.motion
         seed_ts = None
@@ -847,6 +868,7 @@ class FmriController:
 
     # ---- QC
     def run_qc(self, opts: Dict[str, Any]) -> threading.Thread:
+        self.need_tr(opts)
         data, affine = self.image()
         motion = self.motion
         vox = voxel_size_from_affine(affine)
@@ -1033,7 +1055,8 @@ class FmriViewerHook:
         root.fmri_controller = ctl  # type: ignore[attr-defined]
         top = ttk.Frame(root)
         top.pack(fill="x", padx=4, pady=2)
-        tr_var = tk.StringVar(value="1.0")
+        tr_var = tk.StringVar(value="")
+        hdr_var = tk.StringVar(value="")
         status_var = tk.StringVar(value="")
         nii_var = tk.StringVar(value="")
         dsrc = ttk.Frame(root)
@@ -1042,8 +1065,17 @@ class FmriViewerHook:
         ttk.Label(dsrc, textvariable=nii_var).pack(side="left", padx=4)
         top.pack_forget()
         top.pack(fill="x", padx=4, pady=2)
-        ttk.Label(top, text="TR (s)").pack(side="left")
+        ttk.Label(top, text="Volume TR (s)").pack(side="left")
         ttk.Entry(top, textvariable=tr_var, width=7).pack(side="left", padx=4)
+        ttk.Label(top, textvariable=hdr_var).pack(side="left")
+        use_btn = ttk.Button(top, text="Use", command=lambda: ctl.use_header_tr())
+        use_btn.pack(side="left", padx=2)
+        use_btn.state(["disabled"])
+
+        def refresh_hdr() -> None:
+            h = ctl.header_tr()
+            hdr_var.set("header: %g s" % h if h is not None else "")
+            use_btn.state(["!disabled"] if h is not None else ["disabled"])
         ttk.Button(dsrc, text="NIfTI file...", command=lambda: guarded_browse("data")).pack(side="left")
         ttk.Button(dsrc, text="Mask...", command=lambda: guarded_browse("mask")).pack(side="left", padx=2)
         ttk.Button(dsrc, text="Labels...", command=lambda: guarded_browse("labels")).pack(side="left")
@@ -1063,7 +1095,7 @@ class FmriViewerHook:
             if kind == "data":
                 path = filedialog.askopenfilename(parent=root, filetypes=[("NIfTI", "*.nii *.nii.gz")])
                 if path:
-                    tr_var.set("%g" % ctl.load_nifti(path))
+                    ctl.load_nifti(path)
                     nii_var.set(Path(path).name)
             else:
                 path = filedialog.askopenfilename(parent=root, filetypes=[("NIfTI", "*.nii *.nii.gz")])
@@ -1072,11 +1104,15 @@ class FmriViewerHook:
 
         def guarded(fn: Callable[[], Any]) -> None:
             try:
-                ctl.tr = num(tr_var, 1.0)
+                try:
+                    v: Optional[float] = float(tr_var.get())
+                except (ValueError, tk.TclError):
+                    v = None
+                ctl.tr = v if v is not None and v == v and v > 0 else None
                 fn()
             except Exception as exc:  # noqa: BLE001 - show, never break the viewer
                 logger.warning("fMRI action failed: %s", exc)
-                status_var.set("error: %s" % exc)
+                status_var.set(str(exc) if str(exc) == TR_MSG else "error: %s" % exc)
 
         def guarded_browse(kind: str) -> None:
             try:
@@ -1374,8 +1410,10 @@ class FmriViewerHook:
                         status_var.set("error: %s" % exc)
                         return
                 draw_avg()
-            if what == "tr":
+            if what == "tr" and ctl.tr is not None:
                 tr_var.set("%g" % ctl.tr)
+            if what in ("header_tr", "source"):
+                refresh_hdr()
             if what == "window_canvas":
                 draw_window()
             if what in ("results", "source"):
