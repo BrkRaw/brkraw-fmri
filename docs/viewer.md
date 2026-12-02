@@ -1,19 +1,23 @@
 # Viewer tab
 
-With brkraw-viewer >= 0.5.0b5 installed (`pip install "brkraw-fmri[viewer]"`) the viewer shows an
+With brkraw-viewer >= 0.5.0b6 installed (`pip install "brkraw-fmri[viewer]"`) the viewer shows an
 **fMRI** tab for the loaded scan. The tab reads the whole 4D series of the raw scan shown in the viewer
 (not only NIfTI); events outside the run are refused with a clear message. Errors appear in the status
 line; the viewer keeps running.
 
 ## Top bar
 
-One row holds the TR (s) field with a **Use** button, the **Data** selector (Raw, Preprocessed, Averaged),
-the action buttons, a progress indicator and **Cancel**, which stops the running job. The volume TR is
+One row holds the TR (s) field with a **Use** button, the **View** selector (Raw, Preprocessed, Averaged;
+what is shown in the viewer), the action buttons, a progress indicator and **Cancel**, which stops the running job. The volume TR is
 entered by the user and is not filled in automatically, because header TR values can be per excitation;
 **Use** copies the header value, so check it before you run an analysis. **Save results** writes what is
 shown (see [Save](#save)).
 
-Sub-tabs, in order: **Preprocess**, **Paradigm**, **Average**, **GLM**, **Resting state**, **QC**.
+Sub-tabs, in order: **Preprocess**, **Brain mask**, **Paradigm**, **Average**, **GLM model**,
+**GLM results**, **Resting state**, **QC**.
+
+Each analysis action (Average, GLM, Resting state, QC) has its own **Input data** choice, so the data an
+action reads does not depend on the View selector. The GLM on Averaged data is set up automatically.
 
 When the scan changes, the layers and results of the previous scan are removed.
 
@@ -21,8 +25,18 @@ When the scan changes, the layers and results of the previous scan are removed.
 
 Works for task and resting-state data. Steps: discard volumes, motion correction (see
 [Methods](methods.md#motion)), detrend, high-pass or band-pass filtering, nuisance regression and
-smoothing. Cutoffs are shown in Hz; a warning appears when a cutoff cycle clashes with the cycle of the
-task events. The result is selectable as **Preprocessed** in the Data selector.
+smoothing, and a final **Normalise** step (none, grand-mean, % signal change or z-score). Cutoffs are shown in Hz; a warning appears when a cutoff cycle clashes with the cycle of the
+task events. The result is selectable as **Preprocessed** in the View selector and as input data of the other actions.
+Motion corrected data is kept and cached, and motion parameter and FD plots are shown.
+
+## Brain mask
+
+Computes a brain mask with the niseg Python API. The tab works only when niseg is installed in the same
+environment as the viewer; install niseg and its models there (models are looked up in `NISEG_HOME`, or
+`~/.niseg` when it is not set). Without niseg the tab is disabled and shows an install hint. Choose the
+**model** and **device** (cpu or gpu) and the **input** (temporal mean or underlay) in the tab, then **Run**.
+The mask becomes a label layer, usable as **Mask** elsewhere, and a mask QC line reports the volume (mm3),
+the number of connected components and the fraction of the largest component.
 
 ## Paradigm
 
@@ -32,16 +46,24 @@ on, off, repeats, condition), **Load events.tsv**, **Save events.tsv**.
 ## Average
 
 Image-level epoch average: pre + onset + post seconds around each event, shown in the viewer as % change.
-The result is selectable as **Averaged** in the Data selector, and can be passed to the GLM
-("GLM on averaged block").
+The result is selectable as **Averaged** in the View selector, and can be used as input data of the GLM.
+The average image also shows its SEM, and plots show the SEM across events and event markers.
 
-## GLM
+## GLM model
 
 Shows its model and HRF. The HRF peak, undershoot and ratio are editable; the SPM canonical HRF has its
 own label, and a block (boxcar) option is available. Other options: drift cutoff, AR(1), display
-threshold and contrasts, one per line as `name: v1 v2 ...`. **Run** computes and saves all maps but adds
-only the chosen maps as layers. The threshold and the mask are applied as NaN, so masked voxels are
-transparent. The time plot shows the data with the fitted model.
+threshold and contrasts, one per line as `name: v1 v2 ...`; default contrasts are filled in from the
+events. **Run** computes and saves all maps but adds only the chosen maps as layers. The threshold and the
+mask are applied as NaN, so masked voxels are transparent. The time plot shows the data with the fitted
+model.
+
+## GLM results
+
+Maps and clusters of the last GLM run. Clusters use one shared threshold and the GLM mask. The cluster
+table lists size, peak and p (FWE), and **go to peak** or **go to centroid** moves the crosshair. Clusters
+are named R1 / C1 (region and cluster), or by their label as `label #n`. The minimum cluster size is set
+automatically by a Monte Carlo cluster-extent test (FWE p < 0.05), or you can type a size.
 
 ## Resting state
 
@@ -53,6 +75,9 @@ layers.
 
 FD radius, **Run QC** (FD and DVARS traces, spikes, tSNR/mean/SD maps, summary) and **Carpet**.
 Motion parameters can be loaded from a file.
+
+**QC report** writes a PDF or PNG report of the QC results; it needs matplotlib
+(`pip install "brkraw-fmri[report]"`).
 
 ## Cache
 
