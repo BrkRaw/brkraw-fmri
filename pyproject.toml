@@ -1,6 +1,6 @@
 [project]
 name = "brkraw-fmri"
-version = "0.1.0b6"
+version = "0.1.0b7"
 description = "Functional MRI add-on for brkraw: BIDS sidecar specs, paradigm events and analyses"
 readme = "README.md"
 requires-python = ">=3.9"
