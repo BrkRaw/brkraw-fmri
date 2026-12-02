@@ -1417,7 +1417,10 @@ def test_results_tab_default_contrasts_and_cluster_table_in_tk(tmp_path):
         ctl.generate_blocks(20.0, 20.0, 20.0, 5, "stim")
         root.update()
         assert v["contrasts_text"]() == ""  # grey example only
+        v["notebook"].select(v["results_tab"])
+        root.update()
         assert not v["results_body"].winfo_ismapped()
+        assert v["results_hint"].winfo_manager() != ""
         assert v["results_hint"].winfo_ismapped()
         assert v["results_hint_text"].get() == "Run the GLM in GLM model first"
         v["run_glm"]()
