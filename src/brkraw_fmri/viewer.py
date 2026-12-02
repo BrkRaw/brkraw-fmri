@@ -358,7 +358,7 @@ LABELS_NONE = "none"
 MISSING = "(missing)"
 
 
-# ---- file cache of Preprocessed / Averaged data (int16 with linear scaling)
+# ---- file cache of Preprocessed / Averaged data (int16 .npy with linear scaling)
 CACHE_NAME = "fmri"
 CACHE_VERSION = 1
 
@@ -390,53 +390,6 @@ def int16_decode(stored: np.ndarray, slope: float, inter: float) -> np.ndarray:
     return out.astype(np.float32)
 
 
-def write_int16_nifti(path: Any, data: np.ndarray, affine: Any, tr: Optional[float] = None) -> None:
-    """Write a 3D/4D array as an uncompressed int16 NIfTI with scl_slope / scl_inter (atomic)."""
-    import os
-
-    import nibabel as nib
-
-    arr = np.asarray(data)
-    stored, slope, inter = int16_encode(arr)
-    hdr = nib.Nifti1Header()
-    hdr.set_data_dtype(np.int16)
-    hdr.set_data_shape(arr.shape)
-    aff = np.asarray(affine, dtype=float)
-    hdr.set_qform(aff, code=1)
-    hdr.set_sform(aff, code=1)
-    zooms = list(hdr.get_zooms())
-    if len(zooms) > 3 and tr is not None and float(tr) > 0:
-        zooms[3] = float(tr)
-        hdr.set_zooms(zooms)
-    hdr.set_slope_inter(slope, inter)
-    hdr.set_data_offset(352)
-    target = Path(str(path))
-    tmp = target.with_name(target.name + ".part")
-    try:
-        with open(tmp, "wb") as fh:
-            hdr.write_to(fh)
-            pad = 352 - fh.tell()
-            if pad > 0:
-                fh.write(b"\x00" * pad)
-            fh.write(np.asfortranarray(stored).astype("<i2", copy=False).tobytes(order="F"))
-        os.replace(tmp, target)
-    finally:
-        if tmp.exists():
-            tmp.unlink()
-
-
-def read_int16_nifti(path: Any) -> Tuple[np.ndarray, np.ndarray]:
-    """(float32 array, affine) of a file written by :func:`write_int16_nifti`."""
-    import nibabel as nib
-
-    img = nib.load(str(path))
-    slope, inter = img.dataobj.slope, img.dataobj.inter  # a loaded image's header no longer holds them
-    slope = 1.0 if slope is None or not np.isfinite(slope) else float(slope)
-    inter = 0.0 if inter is None or not np.isfinite(inter) else float(inter)
-    raw = np.asarray(img.dataobj.get_unscaled())
-    return int16_decode(raw, slope, inter), np.asarray(img.affine, dtype=float)
-
-
 def _jsonable(obj: Any) -> Any:
     if isinstance(obj, np.ndarray):
         return obj.tolist()
@@ -447,13 +400,13 @@ def _jsonable(obj: Any) -> Any:
     raise TypeError("not JSON serialisable: %s" % type(obj).__name__)
 
 
-def params_hash(params: Any) -> str:
+def params_hash(params: Any, n: int = 12) -> str:
     """Short stable hash of step parameters (and TR): the cache key part that changes with them."""
     import hashlib
     import json
 
     text = json.dumps(params, sort_keys=True, default=_jsonable)
-    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:n]
 
 
 class FmriController:
@@ -724,9 +677,9 @@ class FmriController:
         if had:
             self.set_status("another image: Preprocessed/Averaged data and results discarded, Data is Raw")
 
-    # ---- file cache (Preprocessed / Averaged of each scan; int16 NIfTI, see int16_encode)
+    # ---- file cache (Preprocessed / Averaged of each scan; int16 .npy + .json in brkraw's cache folder)
     def cache_available(self) -> bool:
-        return callable(getattr(getattr(self.app, "viewer_api", None), "cache_dir", None))
+        return self._data_id() is not None
 
     def _dataset_id(self) -> str:
         """Text that names the opened dataset (its path), or "" when the viewer does not tell."""
@@ -741,25 +694,46 @@ class FmriController:
             path = obj
         return str(path) if path is not None else ""
 
-    def scan_cache_folder(self) -> Optional[Path]:
-        """Cache folder of the shown scan (``cache_dir("fmri") / <dataset-hash> / scan<id>_reco<id>``).
+    def _data_id(self) -> Optional[str]:
+        """First 12 hex of sha256 over the identity of the shown scan/reco; None when it cannot be told."""
+        try:
+            api = self.api
+            ident = None
+            fn = getattr(api, "scan_identity", None)
+            if callable(fn):
+                ident = fn()
+            if not isinstance(ident, dict):
+                ident = None
+            if self.external or (ident and ident.get("external")):
+                path = (ident or {}).get("path") or self.nifti_path
+                if not path:
+                    return None
+                return params_hash({"external": str(path)})
+            if ident:
+                scan, reco = ident.get("scan_id"), ident.get("reco_id")
+                if ident.get("study_uid") and ident.get("visu_uid"):
+                    return params_hash({"study_uid": ident["study_uid"], "visu_uid": ident["visu_uid"],
+                                        "scan_id": scan, "reco_id": reco})
+                ds = ident.get("dataset_path") or self._dataset_id()
+            else:
+                scan, reco = getattr(api, "scan_id", None), getattr(api, "reco_id", None)
+                ds = self._dataset_id()
+            if not ds:
+                return None
+            return params_hash({"dataset_path": str(ds), "scan_id": scan, "reco_id": reco})
+        except Exception as exc:  # noqa: BLE001 - never break the tab for the cache
+            logging.getLogger(__name__).warning("fmri cache identity: %s", exc)
+            return None
 
-        None when the viewer has no ``cache_dir`` (older viewer) or it fails: the tab then works without a cache.
-        """
-        fn = getattr(getattr(self.app, "viewer_api", None), "cache_dir", None)
-        if not callable(fn):
+    def scan_cache_folder(self) -> Optional[Path]:
+        """``brkraw.core.config.cache_dir() / "fmri"``; None without a scan identity or when brkraw fails."""
+        if self._data_id() is None:
             return None
         try:
-            root = Path(fn(CACHE_NAME))
-            api = self.api
-            if self.external:
-                ident = "external:%s" % (self.nifti_path or getattr(api, "scan_id", ""))
-                leaf = "external"
-            else:
-                ident = self._dataset_id()
-                leaf = "scan%s_reco%s" % (getattr(api, "scan_id", None), getattr(api, "reco_id", None))
-            return root / params_hash({"dataset": ident}) / leaf
-        except Exception as exc:  # noqa: BLE001 - never break the tab for the cache
+            from brkraw.core import config as bconfig
+
+            return Path(bconfig.cache_dir()) / CACHE_NAME
+        except Exception as exc:  # noqa: BLE001
             logging.getLogger(__name__).warning("fmri cache folder: %s", exc)
             return None
 
@@ -767,42 +741,70 @@ class FmriController:
         return [list(self.mask_sel) if self.mask_sel else None, self.mask_value,
                 str(self.mask_path) if self.mask_path else None]
 
+    @staticmethod
+    def _proc_key(kind: str, record: Any) -> str:
+        return ("pp-" if kind == "preprocessed" else "avg-") + params_hash(record, 8)
+
     def cache_files(self, kind: str, folder: Optional[Path] = None) -> List[Path]:
-        """Cached NIfTI files of ``kind`` ("preprocessed" / "averaged") of the shown scan, newest first."""
+        """Cached .npy files of ``kind`` ("preprocessed" / "averaged") of the shown scan, newest first."""
         folder = folder if folder is not None else self.scan_cache_folder()
-        if folder is None or not folder.is_dir():
+        did = self._data_id()
+        if folder is None or did is None or not folder.is_dir():
             return []
-        files = [f for f in folder.glob("%s_*.nii" % kind) if f.with_suffix(".json").is_file()]
+        tag = "pp-" if kind == "preprocessed" else "avg-"
+        files = []
+        for js in folder.glob("%s_*.json" % did):
+            npy = js.with_suffix(".npy")
+            if js.stem[len(did) + 1:].startswith(tag) and npy.is_file():
+                files.append(npy)
         return sorted(files, key=lambda f: f.stat().st_mtime, reverse=True)
 
     @staticmethod
-    def _cache_paths(folder: Path, kind: str, key: str) -> Tuple[Path, Path]:
-        return folder / ("%s_%s.nii" % (kind, key)), folder / ("%s_%s.json" % (kind, key))
+    def _cache_paths(folder: Path, did: str, proc: str) -> Tuple[Path, Path]:
+        return folder / ("%s_%s.npy" % (did, proc)), folder / ("%s_%s.json" % (did, proc))
 
     @staticmethod
-    def _cache_write(folder: Path, kind: str, key: str, data: np.ndarray, affine: Any, tr: float,
+    def _cache_write(folder: Path, did: str, proc: str, data: np.ndarray, affine: Any, tr: float,
                      meta: Dict[str, Any]) -> None:
         import json
+        import os
+        import time
 
         folder.mkdir(parents=True, exist_ok=True)
-        nii, js = FmriController._cache_paths(folder, kind, key)
-        write_int16_nifti(nii, data, affine, tr)
-        tmp = js.with_name(js.name + ".part")
-        tmp.write_text(json.dumps(dict(meta, version=CACHE_VERSION, kind=kind, key=key, tr=tr),
-                                  default=_jsonable, indent=1))
-        tmp.replace(js)
+        npy, js = FmriController._cache_paths(folder, did, proc)
+        arr = np.asarray(data)
+        stored, slope, inter = int16_encode(arr)
+        tmp = npy.with_name(npy.name + ".part")
+        try:
+            with open(tmp, "wb") as fh:
+                np.save(fh, np.ascontiguousarray(stored))
+            os.replace(tmp, npy)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+        try:
+            from . import __version__ as ver
+        except Exception:  # noqa: BLE001
+            ver = None
+        doc = dict(meta, version=CACHE_VERSION, kind=proc.split("-", 1)[0], key=proc, data_id=did, tr=tr,
+                   slope=slope, inter=inter, shape=list(arr.shape), dtype="int16",
+                   affine=np.asarray(affine, dtype=float).tolist(), created=time.time(),
+                   brkraw_fmri_version=ver)
+        tmpj = js.with_name(js.name + ".part")
+        tmpj.write_text(json.dumps(doc, default=_jsonable, indent=1))
+        tmpj.replace(js)  # the JSON goes last: a file without it is ignored
 
     @staticmethod
-    def _cache_read(nii: Path) -> Tuple[np.ndarray, Dict[str, Any]]:
+    def _cache_read(npy: Path) -> Tuple[np.ndarray, Dict[str, Any]]:
         import json
 
-        data, _affine = read_int16_nifti(nii)
-        meta = json.loads(nii.with_suffix(".json").read_text())
-        return data, meta
+        meta = json.loads(npy.with_suffix(".json").read_text())
+        raw = np.load(str(npy), mmap_mode="r")
+        return int16_decode(raw, float(meta["slope"]), float(meta["inter"])), meta
 
     def _cache_note(self, folder: Optional[Path]) -> str:
         if folder is None:
-            return "no cache: this viewer has no cache folder" if not self.cache_available() else "no cache"
+            return "no cache: this viewer does not identify the scan"
         return ""
 
     def _read_cached_preprocessed(self, nii: Path) -> Tuple[np.ndarray, List[dict]]:
@@ -1317,12 +1319,13 @@ class FmriController:
                     "regress": "nuisance regression", "smooth": "smoothing"}
         n_left = n_vol - sum(int(st["n"]) for st in steps if st["name"] == "discard")  # discard runs first
         folder = self.scan_cache_folder()
-        key = params_hash({"kind": "preprocessed", "steps": steps, "tr": tr, "mask": self._mask_key()})
+        did = self._data_id()
+        key = self._proc_key("preprocessed", {"steps": steps, "tr": tr, "mask": self._mask_key()})
         note0 = self._cache_note(folder)
 
         def job(progress: Callable[[str, float], None], cancel: threading.Event) -> Tuple[Any, List[dict], str, str]:
             if folder is not None:
-                nii = self._cache_paths(folder, "preprocessed", key)[0]
+                nii = self._cache_paths(folder, did, key)[0]
                 if nii.is_file() and nii.with_suffix(".json").is_file():
                     try:
                         progress("reading cache", 0.5)
@@ -1348,7 +1351,7 @@ class FmriController:
             if folder is not None:
                 try:
                     progress("writing cache", 0.95)
-                    self._cache_write(folder, "preprocessed", key, np.asarray(out), affine, tr,
+                    self._cache_write(folder, did, key, np.asarray(out), affine, tr,
                                       {"record": record, "discarded": sum(int(st["n"]) for st in record
                                                                            if st["name"] == "discard"),
                                        "n_volumes": int(np.shape(out)[3])})
@@ -1405,7 +1408,8 @@ class FmriController:
         duration = durations[len(durations) // 2]
         um = self.user_mask(np.shape(data))
         folder = self.scan_cache_folder()
-        key = params_hash({"kind": "averaged", "source": pp_key if from_pp else "raw", "cond": cond or "all",
+        did = self._data_id()
+        key = self._proc_key("averaged", {"source": pp_key if from_pp else "raw", "cond": cond or "all",
                            "pre": pre, "post": post, "percent": percent, "tr": tr, "shift": shift,
                            "events": [[float(r["onset"]), float(r["duration"]), str(r["trial_type"])]
                                       for r in rows], "mask": self._mask_key()})
@@ -1413,7 +1417,7 @@ class FmriController:
 
         def job(progress: Callable[[str, float], None], cancel: threading.Event) -> Dict[str, Any]:
             if folder is not None:
-                nii = self._cache_paths(folder, "averaged", key)[0]
+                nii = self._cache_paths(folder, did, key)[0]
                 if nii.is_file() and nii.with_suffix(".json").is_file():
                     try:
                         progress("reading cache", 0.5)
@@ -1434,7 +1438,7 @@ class FmriController:
             if folder is not None:
                 try:
                     progress("writing cache", 0.95)
-                    self._cache_write(folder, "averaged", key, np.asarray(res["data"]), affine, tr,
+                    self._cache_write(folder, did, key, np.asarray(res["data"]), affine, tr,
                                       {"result": {k: v for k, v in res.items() if k != "data"},
                                        "n_events": res["n_events"]})
                     note = "cached"
