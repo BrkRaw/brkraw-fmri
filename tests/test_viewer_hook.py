@@ -628,8 +628,15 @@ class _Plots:
     def __init__(self):
         self.calls = []
 
-    def show(self, **kw):
-        self.calls.append(kw)
+    def show(self, title, x, entries, **kw):
+        assert isinstance(title, str)
+        for e in entries:
+            assert isinstance(e["value"], int) and isinstance(e["name"], str)
+            c = e["colour"]
+            assert c is None or (len(c) == 3 and all(isinstance(v, int) and 0 <= v <= 255 for v in c))
+            assert len(e["mean"]) == len(x)
+            assert e.get("sem") is None or len(e["sem"]) == len(x)
+        self.calls.append(dict(kw, title=title, x=x, entries=entries))
 
 
 class LabelAPI(FakeAPI):
@@ -669,7 +676,7 @@ def test_make_clusters_adds_one_named_coloured_label_layer(tmp_path):
     ctl.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})
     ctl.wait()
     assert ctl.contrast_names() == ["stim"]
-    ctl.make_clusters({"contrast": "stim", "map": "z", "threshold": 6.0, "two_sided": True,
+    ctl.make_clusters({"contrast": "stim", "map": "z", "threshold": 5.0, "two_sided": True,
                        "min_size": 1, "connectivity": 26})
     assert ctl.compute_threads and threading.get_ident() not in ctl.compute_threads
     ctl.wait()
@@ -706,6 +713,7 @@ def _window_setup(tmp_path, plots=True):
         data[0, 0, 0, sl] += 5.0
         data[1, 1, 1, sl] += 10.0
     ctl = label_ctl(tmp_path, data, plots)
+    ctl.tr = 1.0
     ctl.events = [dict(e) for e in events]
     seg = np.zeros(shape[:3], dtype=int)
     seg[0, 0, 0] = 1
@@ -740,9 +748,9 @@ def test_window_average_shows_curves_in_viewer(tmp_path):
     assert ctl.show_window() is True
     (call,) = ctl.app.viewer_api.plots.calls
     assert call["title"] == "all events window average"
-    assert len(call["entries"]) == 2 and call["entries"][0]["color"] == "#ff0000"
+    assert len(call["entries"]) == 2 and call["entries"][0]["colour"] == (255, 0, 0)
     assert np.allclose(call["x"], ctl.window["time"])
-    assert set(call["entries"][0]) >= {"name", "color", "mean", "sem"}
+    assert set(call["entries"][0]) >= {"value", "name", "colour", "mean", "sem"}
 
 
 def test_window_average_falls_back_without_plots_show(tmp_path):

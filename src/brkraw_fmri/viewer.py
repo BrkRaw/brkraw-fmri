@@ -719,8 +719,10 @@ class FmriController:
                       ) -> List[Tuple[str, Tuple[int, int, int], np.ndarray]]:
         """Curves to average: (name, rgb, series (t,)) for the crosshair, each ROI or each label."""
         data, _ = self.image()
+        self._values = []
         if source == "crosshair":
             x, y, z = self._ijk()
+            self._values = [1]
             return [("voxel %d,%d,%d" % (x, y, z), _rgb(_COLOURS[0]), np.asarray(data[x, y, z, :], float))]
         if source == "roi":
             rois = self.api.rois.list()
@@ -740,6 +742,7 @@ class FmriController:
                     tc = self.api.rois.timecourse(roi["id"], wait=True, timeout=10.0)
                     ts = np.asarray(tc["mean"], dtype=float)
                 out.append((name, rgb, ts))
+                self._values.append(i + 1)
             return out
         if source == "label":
             if not layer:
@@ -754,6 +757,7 @@ class FmriController:
                 name = entry.get("name") or "label %d" % value
                 rgb = tuple(int(c) for c in entry.get("rgb", _rgb(_COLOURS[value % len(_COLOURS)])))
                 out.append((name, rgb, np.asarray(data[arr == value].mean(axis=0), dtype=float)))
+                self._values.append(value)
             if not out:
                 raise ValueError("label layer: got no labelled voxels")
             return out
@@ -770,11 +774,12 @@ class FmriController:
         tr = float(opts.get("tr", self.tr))
         entries = []
         time = None
-        for name, rgb, ts in self.source_series(str(opts.get("source", "crosshair")), opts.get("layer")):
+        series_list = self.source_series(str(opts.get("source", "crosshair")), opts.get("layer"))
+        for (name, rgb, ts), value in zip(series_list, self._values):
             res = epochs.window_average(ts, events, tr, pre=float(opts.get("pre", 2.0)),
                                         post=float(opts.get("post", 10.0)))
             time = res["time"]
-            entries.append({"name": name, "color": "#%02x%02x%02x" % tuple(rgb), "rgb": tuple(rgb),
+            entries.append({"value": int(value), "name": name, "colour": tuple(int(c) for c in rgb), "color": "#%02x%02x%02x" % tuple(rgb), "rgb": tuple(rgb),
                             "mean": res["mean"], "sem": res["sem"], "n": res["n"]})
         self.window = {"title": "%s window average" % (cond if cond and cond != "all" else "all events"),
                        "time": time, "entries": entries}
@@ -790,7 +795,10 @@ class FmriController:
             self.set_status("viewer has no plots.show (needs brkraw-viewer 0.5.0b4+); drawn in the tab")
             self.on_change("window_canvas")
             return False
-        show(title=self.window["title"], x=self.window["time"], entries=self.window["entries"])
+        entries = [{"value": e["value"], "name": e["name"], "colour": tuple(e["colour"]),
+                    "mean": [float(v) for v in e["mean"]], "sem": [float(v) for v in e["sem"]]}
+                   for e in self.window["entries"]]
+        show(self.window["title"], [float(v) for v in self.window["time"]], entries)
         self.set_status("window average shown in the viewer")
         return True
 
