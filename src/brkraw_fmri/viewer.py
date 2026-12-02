@@ -2094,11 +2094,13 @@ class FmriController:
             if key not in selected or (changed and key.split(":", 1)[1] in ("t", "z")):
                 self.remove_layer(self.map_layers.pop(key))
         self._map_threshold = threshold
+        prev = (getattr(self, "_map_cmap", None), self.range_window)
         self.range_auto, self.range_window = bool(range_auto), window
+        self._map_cmap = cmap
         set_overlay = getattr(self.layers, "set_overlay", None)
         for key in selected:
             if key in self.map_layers:
-                if callable(set_overlay):  # in place: no refit, no re-add
+                if callable(set_overlay) and prev != (cmap, window):  # in place: no refit, no re-add
                     set_overlay(self.map_layers[key], cmap=cmap, window=window)
                 continue
             c, kind = key.split(":", 1)
