@@ -109,7 +109,7 @@ def compute_glm(data: np.ndarray, tr: float, events: Sequence[Row], opts: Dict[s
 
     ``opts``: ``derivatives`` ("none", "time", "time+dispersion"), ``drift_cutoff`` (s), ``ar1``
     (bool), ``contrasts`` (list of {name, vector over the sorted conditions}; default one per
-    condition), ``threshold`` (|z| below it is set to 0 in the t and z maps).
+    condition), ``threshold`` (|z| below it, and voxels outside the mask, are NaN in the t and z maps).
     """
     data = np.asarray(data, dtype=float)
     if data.ndim != 4:
@@ -129,9 +129,10 @@ def compute_glm(data: np.ndarray, tr: float, events: Sequence[Row], opts: Dict[s
     for cname, c in _contrast_vectors(opts, names, conds):
         maps = glm.contrast_maps(fit, mask, c)
         for key in ("beta", "t", "z", "p"):
-            vol = np.array(maps[key], dtype=float)
+            vol = np.array(maps[key], dtype=np.float32 if thr > 0 and key in ("t", "z") else float)
             if thr > 0 and key in ("t", "z"):
-                vol[np.abs(maps["z"]) < thr] = 0.0
+                # NaN draws transparent in the viewer; 0 would be coloured
+                vol[(np.abs(maps["z"]) < thr) | ~np.asarray(mask, dtype=bool)] = np.nan
             out.append((key, cname, vol))
     return out
 
@@ -428,7 +429,18 @@ class FmriController:
         self.preproc_motion = None
         self.data_kind = "Raw"
         self.remove_tab_layers()
+        # results belong to one image: no cache across scans (saved files stay on disk)
+        had = bool(self.results or self.rest_results or self.glm_maps)
+        self.results = []
+        self.rest_results = {}
+        self.glm_result, self.glm_mask, self.glm_maps = None, None, {}
+        self.glm_contrasts, self.glm_names, self.glm_model = [], [], []
+        self.cluster_table, self.cluster_labels = [], None
+        self.qc_result = None
+        self.pipeline_record = []
         self.on_change("data")
+        if had:
+            self.set_status("another image: Preprocessed/Averaged data and results discarded, Data is Raw")
 
     def available_data(self) -> List[str]:
         out = ["Raw"]
@@ -1017,9 +1029,13 @@ class FmriController:
             if key in self.map_layers:
                 continue
             c, kind = key.split(":", 1)
-            vol = np.array(self.glm_maps[key], dtype=float)
+            vol = np.array(self.glm_maps[key], dtype=np.float32)
             if threshold > 0 and kind in ("t", "z") and (c + ":z") in self.glm_maps:
-                vol[np.abs(self.glm_maps[c + ":z"]) < threshold] = 0.0
+                # NaN draws transparent in the viewer (0 would be coloured)
+                hide = np.abs(self.glm_maps[c + ":z"]) < threshold
+                if self.glm_mask is not None and np.shape(self.glm_mask) == vol.shape:
+                    hide = hide | ~np.asarray(self.glm_mask, dtype=bool)
+                vol[hide] = np.nan
             name = "GLM %s: %s" % (kind, c) if c != "model" else "GLM %s" % kind
             self.map_layers[key] = self.add_tagged(vol, affine, name=name, kind="image", cmap=cmap,
                                                    alpha=alpha)

@@ -58,9 +58,9 @@ class FakeEvents:
     def unsubscribe(self, tok):
         del self.subs[tok]
 
-    def emit(self, name, **kw):
+    def emit(self, event, /, **kw):
         for n, cb in list(self.subs.values()):
-            if n == name:
+            if n == event:
                 cb(**kw)
 
 
@@ -1071,7 +1071,13 @@ def test_time_plot_sends_data_and_fit_entries(tmp_path):
     assert [e["name"] for e in call["entries"]] == ["data", "fitted model", "fit: stim"]
     assert len(call["x"]) == SHAPE[3] and call["x"][1] == TR
     data, fit = call["entries"][0]["mean"], call["entries"][1]["mean"]
-    assert np.corrcoef(data, fit)[0, 1] > 0.8
+    ts, _ = ctl.glm_series("crosshair")
+    X = ctl.glm_result.X
+    beta = np.linalg.lstsq(X, ts, rcond=None)[0]
+    assert np.allclose(fit, X @ beta)  # the plotted fit is exactly X @ beta for this series
+    assert np.allclose(data, ts)
+    # a boxcar activation seen through a lagged HRF model plus drift columns, with noise: measured 0.56
+    assert np.corrcoef(data, fit)[0, 1] > 0.5
     ctl.make_clusters({"contrast": "stim", "map": "z", "threshold": 5.0, "min_size": 1})
     ctl.wait()
     assert ctl.show_time_plot("cluster", 1) is True
@@ -1091,7 +1097,8 @@ def test_layers_of_the_previous_image_are_removed_automatically(tmp_path):
     api.scan_id = 9
     api.events.emit("scan_changed", scan_id=9, reco_id=1)
     assert list(api.layers.overlays) == [mine]  # the user's layer stays, ours are gone
-    assert ctl.results and ctl.map_layers == {} and ctl.cluster_layer is None  # results stay in memory
+    assert ctl.results == [] and ctl.glm_maps == {} and ctl.map_layers == {} and ctl.cluster_layer is None
+    assert ctl.data_kind == "Raw" and "discarded" in ctl.status
     ctl.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})
     ctl.wait()
     assert len(api.layers.overlays) == 2
@@ -1122,3 +1129,22 @@ def test_old_viewer_without_show_derived_falls_back_to_a_layer(tmp_path):
     ctl.run_preprocess({"detrend": 1})
     ctl.wait()
     assert len(ctl.app.viewer_api.layers.overlays) == 1  # a re-run replaces it
+
+
+def test_thresholded_layers_are_nan_below_threshold_and_outside_mask(tmp_path):
+    ctl = derived_ctl(tmp_path)
+    ctl.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})
+    ctl.wait()
+    ctl.update_layers(["stim:z", "stim:t", "stim:beta"], threshold=3.0)
+    lay = ctl.app.viewer_api.layers
+    arrs = {v[0]: v[1] for v in lay.overlays.values()}
+    z = np.asarray(ctl.glm_maps["stim:z"])
+    mask = np.asarray(ctl.glm_mask, dtype=bool)
+    keep = (np.abs(z) >= 3.0) & mask
+    assert keep.any() and (~keep).any()
+    for name in ("GLM z: stim", "GLM t: stim"):
+        a = arrs[name]
+        assert a.dtype == np.float32
+        assert np.isnan(a[~keep]).all() and np.isfinite(a[keep]).all()
+    assert np.isfinite(arrs["GLM beta: stim"]).all()  # not a t/z map: unthresholded
+    assert np.isfinite(np.asarray(ctl.glm_maps["stim:z"])).all()  # saved maps stay unthresholded
