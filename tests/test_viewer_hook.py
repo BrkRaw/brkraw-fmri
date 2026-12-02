@@ -1526,7 +1526,7 @@ def test_rerun_glm_on_preprocessed_keeps_clusters_and_uses_full_series(tmp_path)
     assert ctl.cluster_table and ctl.cluster_layer
     layer = ctl.cluster_layer
     n_avg = int(ctl.glm_result.X.shape[0])
-    ctl.select_data("Preprocessed")
+    ctl.set_input("glm", "Preprocessed")
     ctl.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})
     ctl.wait()
     assert ctl.glm_maps, ctl.status
