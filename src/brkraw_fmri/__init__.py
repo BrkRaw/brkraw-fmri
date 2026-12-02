@@ -1,6 +1,6 @@
 """brkraw-fmri."""
 
-__version__ = "0.1.0b2"
+__version__ = "0.1.0b3"
 
 
 class Cancelled(RuntimeError):

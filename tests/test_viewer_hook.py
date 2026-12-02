@@ -1282,3 +1282,45 @@ def test_tab_fixes_in_tk(tmp_path):
         assert "disabled" in v["avg_glm_button"].state()
     finally:
         root.destroy()
+
+
+class _FakeCanvas:
+    def __init__(self):
+        self.rects, self.texts = [], []
+
+    def delete(self, *a):
+        pass
+
+    def winfo_width(self):
+        return 300
+
+    def winfo_height(self):
+        return 150
+
+    def winfo_reqwidth(self):
+        return 300
+
+    def winfo_reqheight(self):
+        return 150
+
+    def create_rectangle(self, *a, **k):
+        self.rects.append(a)
+
+    def create_text(self, x, y, **k):
+        self.texts.append((x, y, k))
+
+    def create_line(self, *a, **k):
+        pass
+
+    def create_polygon(self, *a, **k):
+        pass
+
+
+def test_line_plot_y_labels_left_of_frame():
+    cv = _FakeCanvas()
+    x = np.linspace(0, 30, 31)
+    viewer._line_plot(cv, [(x, x * 12345.678, None, "#000")], "HRF")
+    frame_x = cv.rects[0][0]
+    ylabels = [t for t in cv.texts if t[2].get("anchor") in ("se", "ne") and t[0] < frame_x + 1]
+    assert len(ylabels) == 2
+    assert all(t[0] < frame_x for t in ylabels)
