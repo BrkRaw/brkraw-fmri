@@ -9,7 +9,8 @@ from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
-__all__ = ["epoch_average", "block_average", "condition_averages", "window_average"]
+__all__ = ["epoch_average", "block_average", "condition_averages", "window_average",
+           "image_epoch_average", "single_block_events"]
 
 Baseline = Optional[Tuple[Optional[float], Optional[float]]]
 
@@ -154,3 +155,63 @@ def window_average(
         mean = np.full(shape[1:], np.nan)
         sem = np.full(shape[1:], np.nan)
     return {"time": time, "mean": mean, "sem": sem, "n": n, "epochs": epochs}
+
+
+def image_epoch_average(
+    data4d: np.ndarray,
+    onsets: Sequence[float],
+    tr: float,
+    *,
+    pre: float,
+    post: float,
+    percent: bool = False,
+    progress: Any = None,
+    cancel: Any = None,
+) -> Dict[str, Any]:
+    """Voxel-wise mean over events of the windows [onset - pre, onset + post] of a 4D series.
+
+    Returns ``data`` (x, y, z, n_time), ``time`` (s from -pre to +post), ``n_events``,
+    ``n_skipped`` (windows outside the run) and ``tr``. With ``percent`` each voxel is the
+    percent change from that event's pre-onset mean (``pre`` must be > 0).
+    """
+    from . import _tick
+
+    if tr <= 0:
+        raise ValueError("tr must be positive")
+    if pre < 0 or post < 0:
+        raise ValueError("pre and post must be >= 0")
+    arr = np.asarray(data4d, dtype=float)
+    if arr.ndim != 4:
+        raise ValueError("data4d must be 4D (x, y, z, t)")
+    n_pre, n_post = int(round(pre / tr)), int(round(post / tr))
+    if percent and (pre <= 0 or n_pre < 1):
+        raise ValueError("percent needs pre > 0 (at least one pre-onset frame)")
+    n_time = n_pre + n_post + 1
+    time = np.arange(-n_pre, n_post + 1) * tr
+    nt = arr.shape[3]
+    acc = np.zeros(arr.shape[:3] + (n_time,))
+    used = skipped = 0
+    total = max(len(onsets), 1)
+    _tick(progress, cancel, "epoch average", 0.0)
+    for i, onset in enumerate(onsets):
+        _tick(progress, cancel, "epoch average", i / total)
+        c = int(round(float(onset) / tr))
+        start = c - n_pre
+        if start < 0 or start + n_time > nt:
+            skipped += 1
+            continue
+        ep = arr[..., start:start + n_time]
+        if percent:
+            base = ep[..., :n_pre].mean(axis=3, keepdims=True)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                ep = np.where(base != 0, 100.0 * (ep - base) / np.where(base != 0, base, 1.0), 0.0)
+        acc += ep
+        used += 1
+    out = acc / used if used else np.full_like(acc, np.nan)
+    _tick(progress, cancel, "epoch average", 1.0)
+    return {"data": out, "time": time, "n_events": used, "n_skipped": skipped, "tr": float(tr)}
+
+
+def single_block_events(pre: float, duration: float, trial_type: str = "block") -> list:
+    """Events table with one block at onset ``pre`` (s into the averaged series)."""
+    return [{"onset": float(pre), "duration": float(duration), "trial_type": trial_type}]

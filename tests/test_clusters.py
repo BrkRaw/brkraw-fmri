@@ -77,5 +77,6 @@ def test_speed():
     mask = rng.random((128, 128, 64)) > 0.5
     t0 = time.time()
     labels, n = connected_components(mask, 26)
-    assert time.time() - t0 < 10
+    # guards against pathological slowness, not node speed
+    assert time.time() - t0 < 60
     assert n >= 1 and (labels > 0).sum() == mask.sum()
