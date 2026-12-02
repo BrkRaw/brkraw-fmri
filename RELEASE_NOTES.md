@@ -1,3 +1,41 @@
+# Release v0.1.0b3
+
+Third beta of brkraw-fmri. Published to TestPyPI.
+
+## Requirements
+
+- brkraw >= 0.6.1rc2, < 0.7 (unchanged)
+- Optional viewer tab: `pip install "brkraw-fmri[viewer]"` (needs brkraw-viewer >= 0.5.0b5, for `show_derived` and `scan_identity`)
+
+## Changes since 0.1.0b2
+
+fMRI tab v0.3:
+
+- Sub-tabs: Preprocess | Paradigm | Average | GLM | Resting state | QC.
+- One-row action bar with progress and a Cancel button.
+- Data selector: Raw, Preprocessed or Averaged.
+- Preprocess for task and rest data: discard volumes, motion correction, detrend, high-pass or band-pass
+  (cutoffs shown in Hz, with a warning when a cutoff cycle clashes with the task cycle), nuisance
+  regression and smoothing.
+- Image-level epoch average (pre + onset + post) with % change, shown in the viewer; "GLM on averaged block".
+- GLM shows its model and HRF: editable peak, undershoot and ratio, the SPM canonical label, and a block
+  (boxcar) option. It computes and saves all maps, adds only the chosen maps as layers, and applies the
+  threshold and mask as NaN (transparent). The time plot shows the fitted model.
+- Resting state is calculation only; results are opened from a View list, like brkraw-dti.
+- Mask, Labels and seed are taken from the viewer's label layers.
+- Layers and results of the previous scan are removed when the scan changes.
+- File cache in the brkraw cache folder (`<brkraw cache>/fmri/<data>_<proc>.npy` + `.json`, int16 with
+  slope/intercept); inspect or clear it with `brkraw cache info` and `brkraw cache clear`.
+
+Library:
+
+- Progress and cancel support.
+- `image_epoch_average`.
+- `glm.hrf`, `glm.describe_hrf`, `glm.describe_model`, `glm.result_maps`, `glm.fitted`.
+- `metrics.calculate`.
+
+Packaging: version 0.1.0b3; viewer extra requires brkraw-viewer >= 0.5.0b5.
+
 # Release v0.1.0b2
 
 Second beta of brkraw-fmri. Published to TestPyPI.
