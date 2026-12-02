@@ -1418,6 +1418,8 @@ def test_results_tab_default_contrasts_and_cluster_table_in_tk(tmp_path):
         root.update()
         assert v["contrasts_text"]() == ""  # grey example only
         assert not v["results_body"].winfo_ismapped()
+        assert v["results_hint"].winfo_ismapped()
+        assert v["results_hint_text"].get() == "Run the GLM in GLM model first"
         v["run_glm"]()
         for _ in range(200):
             root.update()
@@ -1439,6 +1441,99 @@ def test_results_tab_default_contrasts_and_cluster_table_in_tk(tmp_path):
         tree.selection_set(tree.get_children()[0])
         root.update()
         assert tuple(app.viewer_api.view.crosshair) == (4, 4, 2)
-        assert v["tp_source"].get() == "cluster" and v["tp_number"].get() == "1"
+        assert v["tp_source"].get() == "cluster" and v["tp_number"].get().startswith("C1 (+, ")
+        assert "vox)" in v["tp_number"].get()
+        assert tuple(v["tp_box"].cget("values"))[0] == v["tp_number"].get()
+        # choosing the cluster in the drop-down moves the crosshair too
+        app.viewer_api.view.crosshair = (0, 0, 0)
+        v["tp_box"].event_generate("<<ComboboxSelected>>")
+        root.update()
+        assert tuple(app.viewer_api.view.crosshair) == (4, 4, 2)
     finally:
         root.destroy()
+
+
+def test_cluster_choices_are_readable_and_go_to_centroid(tmp_path):
+    ctl = _stim_ctl(tmp_path)
+    ctl.run_glm({})
+    ctl.wait()
+    ctl.make_clusters({"threshold": 0.1, "min_size": 1})
+    ctl.wait()
+    texts = ctl.cluster_choices()
+    assert texts and texts[0][1] == ctl.cluster_table[0]["label"]
+    row = ctl.cluster_table[0]
+    assert texts[0][0] == "C%d (%s, %d vox)" % (row["label"], "+" if row["sign"] > 0 else "-", row["size"])
+    ctl.app.viewer_api.view.crosshair = (0, 0, 0)
+    ijk = ctl.select_cluster(row["label"], "centroid")
+    assert ctl.cluster_labels[ijk] == row["label"]
+    assert tuple(ctl.app.viewer_api.view.crosshair) == tuple(ijk)
+    with pytest.raises(ValueError, match="go to"):
+        ctl.select_cluster(row["label"], "middle")
+
+
+def test_label_choices_use_names_else_placeholders(tmp_path):
+    ctl = _stim_ctl(tmp_path)
+    ctl.run_glm({})
+    ctl.wait()
+    ctl.make_clusters({"threshold": 5.0, "min_size": 1})
+    ctl.wait()
+    lid = ctl.cluster_layer
+    # cluster labels carry the table names; an unnamed label falls back to "label #n"
+    api = ctl.app.viewer_api
+    api.names.pop((lid, 1), None)
+    assert ctl.label_choices(lid)[0] == ("label #1", 1)
+    api.names[(lid, 1)] = "motor"
+    assert ctl.label_choices(lid)[0] == ("motor", 1)
+
+
+def test_roi_choices_and_time_plot_of_a_chosen_roi(tmp_path):
+    ctl = _stim_ctl(tmp_path)
+    ctl.run_glm({})
+    ctl.wait()
+
+    class Rois:
+        def list(self):
+            return [{"id": "R1", "shape": "rect"}, {"id": "R2", "shape": "ellipse"}]
+
+        def timecourse(self, rid, wait=True, timeout=10.0):
+            n = SHAPE[3]
+            return {"mean": [float(rid[1:])] * n}
+
+    ctl.app.viewer_api.rois = Rois()
+    assert ctl.roi_choices() == [("R1 (rect)", "R1"), ("R2 (ellipse)", "R2")]
+    ts, title = ctl.timeseries("roi", None, "R2")
+    assert title == "ROI R2" and ts[0] == 2.0
+    assert ctl.timeseries("roi")[1] == "ROI R1"
+
+
+def test_rerun_glm_on_preprocessed_keeps_clusters_and_uses_full_series(tmp_path):
+    ctl = derived_ctl(tmp_path)
+    ctl.run_preprocess({"detrend": 1})
+    ctl.wait()
+    assert ctl.data_kind == "Preprocessed", ctl.status
+    ctl.run_average({"pre": 2.0, "post": 20.0, "condition": "all", "percent": True})
+    ctl.wait()
+    assert ctl.data_kind == "Averaged", ctl.status
+    ctl.glm_on_averaged_block()
+    ctl.run_glm({"contrasts": [{"name": "block", "vector": "1"}]})
+    ctl.wait()
+    assert ctl.glm_maps, ctl.status
+    ctl.make_clusters({"contrast": "block", "threshold": 0.1, "min_size": 1})
+    ctl.wait()
+    assert ctl.cluster_table and ctl.cluster_layer
+    layer = ctl.cluster_layer
+    n_avg = int(ctl.glm_result.X.shape[0])
+    ctl.select_data("Preprocessed")
+    ctl.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})
+    ctl.wait()
+    assert ctl.glm_maps, ctl.status
+    assert ctl.cluster_layer == layer and ctl.cluster_table
+    n_pp = int(np.shape(ctl.preprocessed)[3])
+    assert int(ctl.glm_result.X.shape[0]) == n_pp != n_avg
+    assert ctl.show_time_plot("cluster", 1) is True
+    entries = ctl.app.viewer_api.plots.calls[-1]["entries"]
+    sel = ctl.cluster_labels == 1
+    expect = np.asarray(ctl.preprocessed[sel].mean(axis=0), dtype=float)
+    assert len(entries[0]["mean"]) == n_pp
+    assert np.allclose(entries[0]["mean"], expect)
+    assert np.allclose(entries[1]["mean"], viewer.glm.fitted(ctl.glm_result, ts=expect))
