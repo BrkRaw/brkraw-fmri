@@ -916,7 +916,7 @@ def test_preprocess_runs_selected_steps_in_order_and_reports_progress(tmp_path, 
     api = ctl.app.viewer_api
     assert api.derived[-1][0] == "Preprocessed" and api.derived[-1][1].shape[3] == 5
     assert ctl.data_kind == "Preprocessed" and ctl.discarded == 1
-    assert ctl.available_data() == ["Raw", "Preprocessed"]
+    assert ctl.available_data() == ["Raw", "Motion corrected", "Preprocessed"]  # motion correction is kept
     assert ctl.shift_seconds() == pytest.approx(TR)
 
 
