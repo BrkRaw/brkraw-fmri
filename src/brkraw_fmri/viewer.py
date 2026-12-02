@@ -359,6 +359,44 @@ def hrf_option(label: Any) -> str:
     return "none" if str(label) in (HRF_BLOCK, "none", "boxcar") else "double-gamma"
 
 
+MAP_TABLE_HEAD = ("Show", "Map", "Colour map", "Min", "Max", "Auto", "Sym")
+
+
+def map_table_header(table: Any, pad: Dict[str, int], **font: Any) -> None:
+    """The header row shared by the GLM Maps table and the Resting state Results table."""
+    for c_, title in enumerate(MAP_TABLE_HEAD):
+        ttk.Label(table, text=title, **font).grid(row=0, column=c_, sticky="w" if c_ == 1 else "", **pad)
+
+
+def map_table_row(table: Any, r_: int, label: str, cmaps: Any, handlers: Dict[str, Any],
+                  pad: Dict[str, int], combo_w: int, ent_w: int, tip: Optional[Any] = None) -> Dict[str, Any]:
+    """One row of a per-layer style table (Show | Map | Colour map | Min | Max | Auto | Sym), used by
+    both the GLM Maps table and the Resting state Results table. `handlers` holds show, cmap, range,
+    auto and sym callables; the returned dict has the Tk variables and the name label ("name")."""
+    rv: Dict[str, Any] = {"show": tk.BooleanVar(value=False), "cmap": tk.StringVar(value=""),
+                          "vmin": tk.StringVar(value=""), "vmax": tk.StringVar(value=""),
+                          "auto": tk.BooleanVar(value=True)}
+    ttk.Checkbutton(table, variable=rv["show"], command=handlers["show"]).grid(row=r_, column=0, **pad)
+    lab = ttk.Label(table, text=label)
+    lab.grid(row=r_, column=1, sticky="w", **pad)
+    rv["name"] = lab
+    if tip is not None:
+        tip(lab, label if isinstance(label, str) else "")
+    cb = ttk.Combobox(table, textvariable=rv["cmap"], values=cmaps, width=combo_w, state="readonly")
+    cb.grid(row=r_, column=2, **pad)
+    rv["cmap_box"] = cb
+    for col_, name_ in ((3, "vmin"), (4, "vmax")):
+        e_ = ttk.Entry(table, textvariable=rv[name_], width=ent_w)
+        e_.grid(row=r_, column=col_, **pad)
+        e_.bind("<Return>", lambda e: handlers["range"]())
+        e_.bind("<FocusOut>", lambda e: handlers["range"]())
+        rv[name_ + "_entry"] = e_
+    ttk.Checkbutton(table, variable=rv["auto"], command=handlers["auto"]).grid(row=r_, column=5, **pad)
+    ttk.Button(table, text="Sym", width=5, command=handlers["sym"]).grid(row=r_, column=6, **pad)
+    return rv
+
+
+
 def layer_cmaps(app: Any = None) -> Tuple[str, ...]:
     """Colour maps of the viewer's layers (LAYER_CMAPS); the default list when it does not expose them."""
     for src in (app, getattr(app, "viewer_api", None)):
@@ -416,6 +454,8 @@ def highpass_warning(cutoff_s: Optional[float], cycles: Dict[str, float]) -> Opt
 MASK_AUTO = "auto (intensity)"
 MASK_FILE = "file..."
 LABELS_NONE = "none"
+SEED_CROSSHAIR = "crosshair voxel"
+SEED_LABEL = "label (ROI)"
 MISSING = "(missing)"
 
 
@@ -572,6 +612,12 @@ class FmriController:
         self.range_window: Optional[Tuple[float, float]] = None
         self.map_layers: Dict[str, str] = {}
         self.rest_results: Dict[str, Result] = {}
+        self.rest_layers: Dict[str, str] = {}  # metric key -> layer id of its "RS ..." overlay
+        self.rest_style: Dict[str, Dict[str, Any]] = {}  # metric key -> show, cmap, vmin, vmax, auto, sym
+        self.rest_masks: Dict[str, Optional[np.ndarray]] = {}  # metric key -> mask it was restricted to
+        self.rest_names: Dict[str, str] = {}  # metric key -> layer name
+        self.rest_visible: Optional[str] = None  # the metric whose result is the visible one
+        self.fc_result: Optional[Dict[str, Any]] = None
         self.derived_layer: Optional[str] = None
         self.layer_tags: Dict[str, Any] = {}
         self.pipeline_record: List[dict] = []
@@ -789,6 +835,8 @@ class FmriController:
         had = bool(self.results or self.rest_results or self.glm_maps)
         self.results = []
         self.rest_results = {}
+        self.rest_style, self.rest_names, self.rest_visible = {}, {}, None
+        self.rest_masks, self.fc_result = {}, None
         self.glm_result, self.glm_mask, self.glm_maps = None, None, {}
         self.glm_contrasts, self.glm_names, self.glm_model = [], [], []
         self.map_styles, self.glm_labels = {}, {}
@@ -1351,10 +1399,12 @@ class FmriController:
     def remove_tab_layers(self) -> None:
         """Remove every layer this tab added (GLM maps, QC maps, clusters); others stay."""
         ids = list(self.map_layers.values()) + list(self.layer_ids) + list(self.layer_tags)
+        ids += list(self.rest_layers.values())
         ids += [x for x in (self.cluster_layer, self.derived_layer, self.niseg_layer) if x]
         for lid in dict.fromkeys(ids):
             self.remove_layer(lid)
         self.map_layers = {}
+        self.rest_layers = {}
         self.layer_ids = []
         self.cluster_layer = None
         self.derived_layer = None
@@ -2882,7 +2932,8 @@ class FmriController:
             return self._run_rest(opts)
 
     def _run_rest(self, opts: Dict[str, Any]) -> threading.Thread:
-        """ALFF, fALFF, ReHo, FC strength and seed FC of the Preprocessed (or Averaged) data."""
+        """ALFF, fALFF, ReHo, FC strength, seed FC and the FC matrix of the Preprocessed (or Averaged) data;
+        every map becomes an overlay layer ("RS ...") and a row of the Results table."""
         opts = dict(opts)
         tr = self.need_tr(opts)
         data, affine = self.image()
@@ -2897,27 +2948,261 @@ class FmriController:
             else:
                 seed_ts, title = self.timeseries(src, opts.get("seed_layer"), opts.get("seed_label_index"))
                 seed_name = title.replace(" ", "")
-        if not which and seed_ts is None:
+        fc_in = None
+        if opts.get("fc_matrix"):
+            fc_in = self._fc_inputs(opts.get("fc_layer"), np.shape(data))
+        if not which and seed_ts is None and fc_in is None:
             raise ValueError("metrics: got none, expected at least one")
         low, high = float(opts.get("low", 0.01)), float(opts.get("high", 0.1))
         k = int(opts.get("reho_neighbours", 27))
-        mask = self.analysis_mask(data) if opts.get("mask", True) else np.ones(np.shape(data)[:3], bool)
+        restrict = bool(opts.get("mask", True))
+        mask = self.analysis_mask(data) if restrict else np.ones(np.shape(data)[:3], bool)
+        mask_name = self.mask_text() if restrict else "none"
+        fisher = bool(opts.get("fc_fisher", False))
         label_of = {"alff": ("alff", None), "falff": ("falff", None), "reho": ("reho", "n%d" % k),
                     "fc_strength": ("fcstrength", None), "seed_fc": ("seedfc", seed_name)}
 
-        def job(progress: Callable[[str, float], None], cancel: threading.Event) -> Dict[str, np.ndarray]:
-            return metrics.calculate(data, tr, mask, which=tuple(which), low=low, high=high,
-                                     neighbours=k, seed_ts=seed_ts, progress=progress, cancel=cancel)
+        def job(progress: Callable[[str, float], None], cancel: threading.Event) -> Tuple[Dict[str, np.ndarray], Any]:
+            res = metrics.calculate(data, tr, mask, which=tuple(which), low=low, high=high,
+                                    neighbours=k, seed_ts=seed_ts, progress=progress, cancel=cancel)
+            fc = None
+            if fc_in is not None:
+                progress("FC matrix", 0.95)
+                fc = self._fc_build(data, fc_in, mask, fisher, mask_name)
+            return res, fc
 
-        def done(res: Dict[str, np.ndarray]) -> None:
-            self.rest_results = {}
-            for name, vol in res.items():
-                result, label = label_of[name]
-                self.rest_results[name] = (result, label, vol)
+        def done(out: Tuple[Dict[str, np.ndarray], Any]) -> None:
+            res, fc = out
+            keys = list(res)
+            for key, vol in res.items():
+                result, label = label_of[key]
+                self.rest_results[key] = (result, label, vol)
+                self.rest_masks[key] = mask if restrict else None
+                self.rest_names[key] = self._rest_layer_name(key, seed_name)
+                self.rest_style.setdefault(key, self._rest_default_style(key))
+                self.rest_style[key]["show"] = False
+                self.remove_layer(self.rest_layers.pop(key, None))
+            for key in keys[1:]:
+                self._rest_add(key)
+            if fc is not None:
+                self.fc_result = fc
+                for lab, why in fc["skipped"]:
+                    self.log("FC matrix: label %d left out (%s)" % (lab, why))
+            if keys:
+                self.rest_select(keys[0])
             self.on_change("rest")
-            self._done_status("resting state done: %d maps (choose one in View)" % len(res))
+            if fc is not None:
+                self.on_change("fc")
+            self._done_status("resting state done: %d maps%s (see the Results table)"
+                              % (len(keys), " and the FC matrix" if fc is not None else ""))
 
         return self.job("Resting state", job, done)
+
+    # ---- resting-state result layers
+    REST_LAYER = {"alff": "RS ALFF", "falff": "RS fALFF", "reho": "RS ReHo", "fc_strength": "RS FC strength",
+                  "seed_fc": "RS seed FC"}
+    REST_KEYS = ("alff", "falff", "reho", "fc_strength", "seed_fc")
+
+    def _rest_layer_name(self, key: str, seed_name: str = "") -> str:
+        base = self.REST_LAYER[key]
+        return "%s: %s" % (base, seed_name) if key == "seed_fc" and seed_name else base
+
+    def rest_cmap(self, diverging: bool) -> str:
+        cmaps = layer_cmaps(self.app)
+        if diverging:
+            return next((c for c in ("RdBu_r", "bwr", "coolwarm", "jet") if c in cmaps), cmaps[0])
+        return "hot" if "hot" in cmaps else cmaps[0]
+
+    def _rest_default_style(self, key: str) -> Dict[str, Any]:
+        div = key == "seed_fc"
+        return {"show": False, "cmap": self.rest_cmap(div), "vmin": -1.0 if div else None,
+                "vmax": 1.0 if div else None, "auto": not div, "sym": div}
+
+    def rest_keys(self) -> List[str]:
+        """The computed maps in table order."""
+        return [k for k in self.REST_KEYS if k in self.rest_results]
+
+    def rest_volume(self, key: str) -> np.ndarray:
+        """A result as drawn: NaN outside the analysis mask when Calculate restricted to it (the saved
+        NIfTI files keep their values)."""
+        vol = np.array(self.rest_results[key][2], dtype=np.float32)
+        m = self.rest_masks.get(key)
+        if m is not None and np.shape(m) == vol.shape:
+            vol[~np.asarray(m, dtype=bool)] = np.nan
+        return vol
+
+    def _rest_window(self, key: str) -> Optional[Tuple[float, float]]:
+        """The display range of a result; with Auto the 1-99 % range is stored back into the style."""
+        st = self.rest_style[key]
+        if st["auto"]:
+            vals = self.rest_volume(key).ravel()
+            vals = vals[np.isfinite(vals)]
+            if vals.size == 0:
+                return None
+            lo, hi = (float(v) for v in np.percentile(vals, [1, 99]))
+        else:
+            lo, hi = float(st["vmin"]), float(st["vmax"])
+        if st["sym"]:
+            m = max(abs(lo), abs(hi))
+            lo, hi = -m, m
+        if st["auto"] or st["sym"]:
+            st["vmin"], st["vmax"] = lo, hi
+        return (lo, hi) if hi > lo else None
+
+    def _rest_add(self, key: str) -> str:
+        st = self.rest_style[key]
+        affine = self._affine if self._affine is not None else self.raw_image()[1]
+        fields: Dict[str, Any] = {"name": self.rest_names.get(key, self.REST_LAYER[key]), "kind": "image",
+                                  "cmap": st["cmap"], "alpha": 0.8}
+        window = self._rest_window(key)
+        if window is not None:
+            fields["window"] = window
+        lid = self.add_tagged(self.rest_volume(key), affine, **fields)
+        self.rest_layers[key] = lid
+        if not st["show"]:
+            self._rest_set_layer(lid, visible=False)
+        return lid
+
+    def _rest_set_layer(self, lid: str, **fields: Any) -> None:
+        set_overlay = getattr(self.layers, "set_overlay", None)
+        if callable(set_overlay):
+            try:
+                set_overlay(lid, **fields)
+            except Exception as exc:  # noqa: BLE001 - an older viewer without that field
+                logger.warning("resting-state layer: %s", exc)
+
+    def _rest_apply(self, key: str) -> None:
+        st = self.rest_style[key]
+        lid = self.rest_layers.get(key)
+        if lid is None:
+            if not st["show"]:
+                return
+            self._rest_add(key)
+            return
+        self._rest_set_layer(lid, cmap=st["cmap"], window=self._rest_window(key), visible=bool(st["show"]))
+
+    def rest_set(self, key: str, **style: Any) -> None:
+        """Change one result's layer at once: show, cmap, vmin, vmax, auto, sym (a refused range is
+        reported in the status line and changes nothing)."""
+        if key not in self.rest_results:
+            raise ValueError("results: got %r, expected one of %s" % (key, ", ".join(self.rest_keys())))
+        new = dict(self.rest_style[key])
+        for k, v in style.items():
+            if k not in new:
+                raise ValueError("style: got %r, expected one of %s" % (k, ", ".join(sorted(new))))
+            new[k] = v
+        if ("vmin" in style or "vmax" in style) and "auto" not in style:
+            new["auto"] = False
+        if not new["auto"]:
+            try:
+                new["vmin"], new["vmax"] = self.check_range(new["vmin"], new["vmax"])
+            except ValueError as exc:
+                self.set_status(str(exc))
+                self.on_change("rest_style")
+                return
+        self.rest_style[key] = new
+        if style.get("show") and key != self.rest_visible:
+            self.rest_visible = key
+        self._rest_apply(key)
+        self.on_change("rest_style")
+
+    def rest_select(self, key: str) -> None:
+        """Make one result the visible one: its layer is shown, raised to the top and selected in the
+        Layers list; the other resting-state layers are hidden."""
+        if key not in self.rest_results:
+            raise ValueError("results: got %r, expected one of %s" % (key, ", ".join(self.rest_keys())))
+        for other in self.rest_keys():
+            if other != key and self.rest_style[other]["show"]:
+                self.rest_style[other]["show"] = False
+                self._rest_apply(other)
+        self.rest_style[key]["show"] = True
+        self.remove_layer(self.rest_layers.pop(key, None))  # a fresh layer is the topmost one
+        lid = self._rest_add(key)
+        self.rest_visible = key
+        for src in (self.api, self.layers):
+            pick = getattr(src, "select_layer", None)
+            if callable(pick):
+                try:
+                    pick(lid)
+                except Exception:  # noqa: BLE001 - selection is a convenience
+                    continue
+                break
+        self.on_change("rest_style")
+
+    # ---- FC matrix
+    def _fc_inputs(self, layer: Optional[str], shape: Sequence[int]) -> Tuple[np.ndarray, Dict[int, str], str]:
+        if not layer:
+            raise ValueError("FC matrix: got no label layer, expected a label layer of the viewer")
+        arr = self.layer_array(("layer", layer, self._layer_name(layer)), "FC matrix", shape)
+        names = {int(v): str(t) for t, v in self.label_choices(layer)}
+        return arr, names, self._layer_name(layer)
+
+    def _fc_build(self, data: np.ndarray, fc_in: Tuple[np.ndarray, Dict[int, str], str], mask: np.ndarray,
+                  fisher: bool, mask_name: str) -> Dict[str, Any]:
+        labels, names, layer_name = fc_in
+        series, skipped = metrics.label_timeseries(data, labels, mask)
+        used = sorted(series)
+        if not used:
+            raise ValueError("FC matrix: got no usable label, expected a label with a varying time course "
+                             "inside the mask")
+        matrix, _ = metrics.fc_matrix(data, labels, mask, fisher)
+        band = next(([float(s["low"]), float(s["high"])] for s in reversed(self.pipeline_record or [])
+                     if s.get("name") == "bandpass"), None)
+        return {"matrix": matrix, "labels": used, "names": [names.get(v, "label #%d" % v) for v in used],
+                "ts": np.stack([series[k] for k in used], axis=1), "fisher": bool(fisher),
+                "layer": layer_name, "mask": mask_name, "band": band, "skipped": skipped}
+
+    def compute_fc_matrix(self, opts: Dict[str, Any]) -> Dict[str, Any]:
+        """The FC matrix of the working data (main thread, the matrix is small); keeps it as ``fc_result``."""
+        if self.input_for("rest") is None:
+            self.set_status(REST_MSG)
+            raise ValueError(REST_MSG)
+        with self.input_scope("rest"):
+            data, _ = self.image()
+            fc_in = self._fc_inputs(opts.get("fc_layer"), np.shape(data))
+            restrict = bool(opts.get("mask", True))
+            mask = self.analysis_mask(data) if restrict else np.ones(np.shape(data)[:3], bool)
+            res = self._fc_build(data, fc_in, mask, bool(opts.get("fc_fisher", False)),
+                                 self.mask_text() if restrict else "none")
+        for lab, why in res["skipped"]:
+            self.log("FC matrix: label %d left out (%s)" % (lab, why))
+        self.fc_result = res
+        self.on_change("fc")
+        return res
+
+    def fc_rows(self) -> List[List[Any]]:
+        fc = self.fc_result
+        if fc is None:
+            raise ValueError("FC matrix: got none, expected Calculate or Plot FC matrix first")
+        rows: List[List[Any]] = [[""] + list(fc["names"])]
+        for name, row in zip(fc["names"], np.asarray(fc["matrix"])):
+            rows.append([name] + ["nan" if not np.isfinite(v) else repr(float(v)) for v in row])
+        return rows
+
+    def fc_series_rows(self) -> List[List[Any]]:
+        fc = self.fc_result
+        if fc is None:
+            raise ValueError("FC matrix: got none, expected Calculate or Plot FC matrix first")
+        rows: List[List[Any]] = [list(fc["names"])]
+        rows += [[repr(float(v)) for v in r] for r in np.asarray(fc["ts"])]
+        return rows
+
+    def fc_sidecar(self) -> Dict[str, Any]:
+        fc = self.fc_result or {}
+        return {"Generator": "brkraw-fmri", "LabelLayer": fc.get("layer"), "Labels": list(fc.get("labels", [])),
+                "LabelNames": list(fc.get("names", [])), "FisherZ": bool(fc.get("fisher")),
+                "Band": fc.get("band"), "Mask": fc.get("mask"),
+                "Skipped": [{"label": int(a), "reason": b} for a, b in fc.get("skipped", [])]}
+
+    def save_fc_csv(self, path: Any) -> Path:
+        import csv
+
+        rows = self.fc_rows()
+        out = Path(path)
+        with open(out, "w", newline="", encoding="utf-8") as fh:
+            csv.writer(fh).writerows(rows)
+        self.set_status("saved %s" % out.name)
+        return out
 
     def rest_view_names(self) -> List[str]:
         extra = [SEM_NAME] if self.averaged is not None and self.averaged.get("sem") is not None else []
@@ -3144,9 +3429,9 @@ class FmriController:
             self.set_status(msg)
             raise ValueError(msg)
         if only == "rest":
-            if not self.rest_results:
+            if not self.rest_results and self.fc_result is None:
                 raise ValueError("results: got no resting-state maps, expected a finished Calculate")
-        elif (not self.results and not self.rest_results and self.qc_result is None and not self.average
+        elif (not self.results and not self.rest_results and self.fc_result is None and self.qc_result is None and not self.average
               and self.estimated_motion is None):
             raise ValueError("results: got none, expected a finished run")
         api = self.api
@@ -3172,6 +3457,10 @@ class FmriController:
         for result, label, vol in maps:
             attempt(lambda ow, r=result, lb=label, v=vol: outputs.write_map(
                 v, affine, base, r, sidecar=sidecar, compress=compress, overwrite=ow, label=lb))
+        if self.fc_result is not None:
+            attempt(lambda ow: outputs.write_csv(self.fc_rows(), base, "fc_matrix", overwrite=ow))
+            attempt(lambda ow: outputs.write_csv(self.fc_series_rows(), base, "fc_timeseries", overwrite=ow))
+            attempt(lambda ow: outputs.write_table(self.fc_sidecar(), base, "fc_matrix.json", overwrite=ow))
         if only == "rest":
             self.set_status("saved %d files" % len(written))
             return written
@@ -3275,6 +3564,186 @@ def _line_plot(canvas: Any, series: Sequence[Tuple[np.ndarray, np.ndarray, Optio
             canvas.create_line(*pts, fill=colour, width=1.5)
 
 
+# --------------------------------------------------------------------------- FC matrix figure
+def fc_vmax(matrix: np.ndarray, fisher: bool) -> float:
+    """Half range of the colour scale: 1 for r, the largest |z| (symmetric) for Fisher z."""
+    if not fisher:
+        return 1.0
+    vals = np.abs(np.asarray(matrix, dtype=float))
+    vals = vals[np.isfinite(vals)]
+    return float(vals.max()) if vals.size and vals.max() > 0 else 1.0
+
+
+def fc_rgb(values: np.ndarray, vmax: float) -> np.ndarray:
+    """Diverging colours (blue - white - red) of ``values`` in -vmax..vmax as uint8 (..., 3); NaN is grey."""
+    v = np.clip(np.asarray(values, dtype=float) / max(float(vmax), 1e-12), -1.0, 1.0)
+    out = np.empty(v.shape + (3,), dtype=float)
+    neg, pos = v < 0, v >= 0
+    a = np.abs(np.where(np.isfinite(v), v, 0.0))
+    out[..., 0] = np.where(neg, 255 * (1 - a), 255)
+    out[..., 1] = 255 * (1 - a)
+    out[..., 2] = np.where(pos, 255 * (1 - a), 255)
+    out[~np.isfinite(v)] = 200.0
+    return np.rint(out).astype(np.uint8)
+
+
+def _png_bytes(rgb: np.ndarray) -> bytes:
+    import struct
+    import zlib
+
+    h, w = rgb.shape[:2]
+    raw = b"".join(b"\x00" + rgb[r].tobytes() for r in range(h))
+
+    def chunk(tag: bytes, body: bytes) -> bytes:
+        return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body) & 0xFFFFFFFF)
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+def write_fc_png(path: Any, fc: Dict[str, Any], use_matplotlib: bool = True) -> Path:
+    """Write the FC matrix figure as PNG: with matplotlib (labels, colour bar) when installed, else the
+    heatmap with its colour bar drawn with numpy alone."""
+    matrix = np.asarray(fc["matrix"], dtype=float)
+    vmax = fc_vmax(matrix, bool(fc.get("fisher")))
+    out = Path(path)
+    if use_matplotlib:
+        try:
+            from matplotlib.backends.backend_agg import FigureCanvasAgg
+            from matplotlib.figure import Figure
+        except ImportError:
+            pass
+        else:
+            n = len(fc["names"])
+            side = max(4.0, min(14.0, 0.35 * n + 2.5))
+            fig = Figure(figsize=(side, side * 0.9))
+            FigureCanvasAgg(fig)
+            ax = fig.add_subplot(1, 1, 1)
+            im = ax.imshow(matrix, cmap="RdBu_r", vmin=-vmax, vmax=vmax)
+            ax.set_xticks(range(n))
+            ax.set_yticks(range(n))
+            ax.set_xticklabels(fc["names"], rotation=90, fontsize=7)
+            ax.set_yticklabels(fc["names"], fontsize=7)
+            fig.colorbar(im, ax=ax, label="Fisher z" if fc.get("fisher") else "r")
+            fig.tight_layout()
+            fig.savefig(str(out), format="png", dpi=150)
+            return out
+    n = matrix.shape[0]
+    cell = max(1, 400 // max(n, 1))
+    img = np.kron(fc_rgb(matrix, vmax), np.ones((cell, cell, 1), dtype=np.uint8))
+    bar = fc_rgb(np.linspace(vmax, -vmax, img.shape[0])[:, None] * np.ones((1, 16)), vmax)
+    gap = np.full((img.shape[0], 8, 3), 255, dtype=np.uint8)
+    out.write_bytes(_png_bytes(np.concatenate([img, gap, bar], axis=1)))
+    return out
+
+
+def open_fc_window(root: Any, ctl: Any, previous: Any = None) -> Any:
+    """The FC matrix window (one instance: pass the previous one back to refresh it)."""
+    import tkinter as tk
+    from tkinter import filedialog, ttk
+
+    if previous is not None and previous.winfo_exists():
+        previous.refresh()
+        previous.deiconify()
+        previous.lift()
+        return previous
+    top = tk.Toplevel(root)
+    top.title("FC matrix")
+    top.geometry("640x600")
+    top.minsize(320, 300)
+    try:
+        from brkraw_viewer.ui.assets import apply_window_icon
+
+        apply_window_icon(top)
+    except Exception:  # noqa: BLE001 - a viewer without the icon helper
+        pass
+    top.rowconfigure(0, weight=1)
+    top.columnconfigure(0, weight=1)
+    canvas = tk.Canvas(top, background="white", highlightthickness=0)
+    canvas.grid(row=0, column=0, columnspan=3, sticky="nsew")
+    status = tk.StringVar(value="")
+    ttk.Label(top, textvariable=status, anchor="w").grid(row=1, column=0, sticky="ew", padx=4, pady=3)
+    state: Dict[str, Any] = {"geom": None, "images": []}
+
+    def draw(_e: Any = None) -> None:
+        fc = ctl.fc_result
+        canvas.delete("all")
+        state["geom"] = None
+        if fc is None:
+            canvas.create_text(20, 20, anchor="nw", text="no FC matrix yet")
+            return
+        matrix = np.asarray(fc["matrix"], dtype=float)
+        n = matrix.shape[0]
+        vmax = fc_vmax(matrix, bool(fc.get("fisher")))
+        names = list(fc["names"])
+        w, h = max(canvas.winfo_width(), 200), max(canvas.winfo_height(), 200)
+        font_h = 12
+        left = min(150, 8 + 7 * max((len(s) for s in names), default=1))
+        topm = left
+        bar_w, right = 16, 70
+        side = max(n, min(w - left - right, h - topm - 10))
+        cell = max(1, side // n)
+        size = cell * n
+        rgb = fc_rgb(matrix, vmax)
+        img = tk.PhotoImage(data=b"P6 %d %d 255\n" % (n, n) + rgb.tobytes(), format="PPM").zoom(cell, cell)
+        bar_rgb = fc_rgb(np.linspace(vmax, -vmax, size)[:, None] * np.ones((1, bar_w)), vmax)
+        bar = tk.PhotoImage(data=b"P6 %d %d 255\n" % (bar_w, size) + bar_rgb.tobytes(), format="PPM")
+        state["images"] = [img, bar]
+        canvas.create_image(left, topm, anchor="nw", image=img)
+        bx = left + size + 14
+        canvas.create_image(bx, topm, anchor="nw", image=bar)
+        for v, y in ((vmax, topm), (0.0, topm + size // 2), (-vmax, topm + size)):
+            canvas.create_text(bx + bar_w + 4, y, anchor="w", text="%.3g" % v, font=("TkDefaultFont", 8))
+        skip = max(1, int(np.ceil(font_h / cell)))
+        for i, name in enumerate(names):
+            if i % skip:
+                continue
+            c = topm + i * cell + cell / 2
+            canvas.create_text(left - 4, c, anchor="e", text=name, font=("TkDefaultFont", 8))
+            try:
+                canvas.create_text(left + i * cell + cell / 2, topm - 4, anchor="w", text=name, angle=90,
+                                   font=("TkDefaultFont", 8))
+            except tk.TclError:  # a Tk without text rotation
+                pass
+        state["geom"] = (left, topm, cell, n)
+
+    def motion(e: Any) -> None:
+        geom, fc = state["geom"], ctl.fc_result
+        if geom is None or fc is None:
+            return
+        left, topm, cell, n = geom
+        j, i = int((e.x - left) // cell), int((e.y - topm) // cell)
+        if 0 <= i < n and 0 <= j < n:
+            v = float(np.asarray(fc["matrix"])[i, j])
+            status.set("%s x %s: %s = %s" % (fc["names"][i], fc["names"][j],
+                                             "z" if fc.get("fisher") else "r", "nan" if v != v else "%.4f" % v))
+        else:
+            status.set("")
+
+    def save_png() -> None:
+        path = filedialog.asksaveasfilename(parent=top, defaultextension=".png", filetypes=[("PNG", "*.png")])
+        if path and ctl.fc_result is not None:
+            write_fc_png(path, ctl.fc_result)
+            status.set("saved %s" % Path(path).name)
+
+    def save_csv() -> None:
+        path = filedialog.asksaveasfilename(parent=top, defaultextension=".csv", filetypes=[("CSV", "*.csv")])
+        if path:
+            ctl.save_fc_csv(path)
+            status.set("saved %s" % Path(path).name)
+
+    ttk.Button(top, text="Save", command=save_png).grid(row=1, column=1, sticky="e", padx=2, pady=3)
+    ttk.Button(top, text="Save CSV", command=save_csv).grid(row=1, column=2, sticky="e", padx=(2, 6), pady=3)
+    canvas.bind("<Configure>", draw)
+    canvas.bind("<Motion>", motion)
+    top.refresh = draw  # type: ignore[attr-defined]
+    top.fc_canvas = canvas  # type: ignore[attr-defined]
+    top.fc_status = status  # type: ignore[attr-defined]
+    top.fc_save_buttons = [w for w in top.winfo_children() if w.winfo_class() == "TButton"]  # type: ignore[attr-defined]
+    draw()
+    return top
+
+
 class FmriViewerHook:
     """Viewer hook: ``name`` and ``build_tab(parent, app)`` (see brkraw-viewer docs/dev/hooks.md)."""
 
@@ -3346,6 +3815,34 @@ class FmriViewerHook:
         mask_help.bind("<Enter>", tip_show)
         mask_help.bind("<Leave>", tip_hide)
         mask_help.tooltip_text = mask_tip  # type: ignore[attr-defined]
+        restrict_text = tk.StringVar(value="restrict to mask: %s" % MASK_AUTO)
+
+        def sync_restrict_text(*_a: Any) -> None:
+            name = mask_var.get()
+            restrict_text.set("restrict to mask: %s" % (ctl.mask_text() if name == MASK_FILE else name))
+
+        mask_var.trace_add("write", sync_restrict_text)
+
+        def _tooltip(widget: Any, text: str) -> None:
+            wins: List[Any] = []
+
+            def show(e: Any) -> None:
+                while wins:
+                    wins.pop().destroy()
+                w = tk.Toplevel(widget)
+                w.wm_overrideredirect(True)
+                w.wm_geometry("+%d+%d" % (e.x_root + 12, e.y_root + 12))
+                ttk.Label(w, text=text, wraplength=360, justify="left", relief="solid", padding=4).pack()
+                wins.append(w)
+
+            def hide(_e: Any = None) -> None:
+                while wins:
+                    wins.pop().destroy()
+
+            widget.bind("<Enter>", show)
+            widget.bind("<Leave>", hide)
+            widget.tooltip_text = text
+
         marker_var = tk.StringVar(value="bands")
         ttk.Label(mk, text="Plot markers").pack(side="left", **PAD)
         marker_box = ttk.Combobox(mk, textvariable=marker_var, values=MARKER_MODES, width=8, state="readonly")
@@ -3414,6 +3911,7 @@ class FmriViewerHook:
             mask_box.configure(values=tuple(ctl.mask_choices()))
             labels_box.configure(values=tuple(ctl.labels_choices()))
             mask_var.set(ctl.mask_text())
+            sync_restrict_text()
             labels_var.set(ctl.labels_text())
             names = tuple(n for _i, n in ctl.label_layers())
             for box in seed_boxes:
@@ -4084,9 +4582,7 @@ class FmriViewerHook:
             row_text.clear()
             if not ctl.glm_maps:
                 return
-            for c_, title in enumerate(("Show", "Map", "Colour map", "Min", "Max", "Auto", "Sym")):
-                ttk.Label(map_table, text=title, font=("TkDefaultFont", 9, "bold")).grid(
-                    row=0, column=c_, sticky="w" if c_ == 1 else "", **PAD0)
+            map_table_header(map_table, PAD0, font=("TkDefaultFont", 9, "bold"))
             con = current_contrast()
             keys = [k for k in ctl.map_keys() if k.startswith(con + ":")]
             model = [k for k in ctl.map_keys() if k.startswith("model:")]
@@ -4098,28 +4594,13 @@ class FmriViewerHook:
                     r_ += 1
                 for key in items:
                     short, tip = MAP_NAMES.get(key.split(":", 1)[1], (key, key))
-                    rv = {"show": tk.BooleanVar(value=False), "cmap": tk.StringVar(value=""),
-                          "vmin": tk.StringVar(value=""), "vmax": tk.StringVar(value=""),
-                          "auto": tk.BooleanVar(value=True)}
+                    rv = map_table_row(
+                        map_table, r_, short, cmaps,
+                        {"show": lambda k=key: on_show(k), "range": lambda k=key: on_range(k),
+                         "auto": lambda k=key: on_auto(k), "sym": lambda k=key: on_sym(k)},
+                        PAD0, COMBO_W, ENT_W, tip=lambda w, _t, tt=tip: add_tip(w, tt))
                     row_vars[key] = rv
-                    ttk.Checkbutton(map_table, variable=rv["show"], command=lambda k=key: on_show(k)).grid(
-                        row=r_, column=0, **PAD0)
-                    lab = ttk.Label(map_table, text=short)
-                    lab.grid(row=r_, column=1, sticky="w", **PAD0)
-                    add_tip(lab, tip)
-                    cb = ttk.Combobox(map_table, textvariable=rv["cmap"], values=cmaps, width=COMBO_W,
-                                      state="readonly")
-                    cb.grid(row=r_, column=2, **PAD0)
                     rv["cmap"].trace_add("write", lambda *_a, k=key: on_cmap(k))
-                    for col_, name_ in ((3, "vmin"), (4, "vmax")):
-                        e_ = ttk.Entry(map_table, textvariable=rv[name_], width=ENT_W)
-                        e_.grid(row=r_, column=col_, **PAD0)
-                        e_.bind("<Return>", lambda e, k=key: on_range(k))
-                        e_.bind("<FocusOut>", lambda e, k=key: on_range(k))
-                    ttk.Checkbutton(map_table, variable=rv["auto"], command=lambda k=key: on_auto(k)).grid(
-                        row=r_, column=5, **PAD0)
-                    ttk.Button(map_table, text="Sym", width=5, command=lambda k=key: on_sym(k)).grid(
-                        row=r_, column=6, **PAD0)
                     load_row(key)
                     r_ += 1
 
@@ -4301,33 +4782,74 @@ class FmriViewerHook:
         # ---- Resting state
         rf = scrolled("Resting state")
         input_box(rf, "rest")
-        mtf = frame(rf, "Metrics", 1)
         rb = {k: tk.BooleanVar(value=v) for k, v in dict(
-            mask=True, alff=True, falff=True, reho=False, fc=False, seed=False).items()}
-        rv = {k: tk.StringVar(value=v) for k, v in dict(low="0.01", high="0.1", reho="27", seed="crosshair",
-                                                        layer="", label="label #1").items()}
-        for i, (key, text) in enumerate((("alff", "ALFF"), ("falff", "fALFF"), ("reho", "ReHo"),
-                                         ("fc", "FC strength"), ("seed", "Seed FC"))):
-            ttk.Checkbutton(mtf, text=text, variable=rb[key]).grid(row=i // 3, column=i % 3, sticky="w", **PAD)
-        entry(mtf, "band low (Hz)", rv["low"], 2, 0, 6)
-        entry(mtf, "high (Hz)", rv["high"], 2, 2, 6)
-        ttk.Label(mtf, text="ReHo neighbours").grid(row=3, column=0, sticky="w", **PAD)
-        ttk.Combobox(mtf, textvariable=rv["reho"], values=("7", "19", "27"), width=5, state="readonly").grid(
-            row=3, column=1, sticky="w", **PAD)
-        ttk.Checkbutton(mtf, text="brain mask", variable=rb["mask"]).grid(row=3, column=2, sticky="w", **PAD)
-        ttk.Label(mtf, text="seed from").grid(row=4, column=0, sticky="w", **PAD)
-        ttk.Combobox(mtf, textvariable=rv["seed"], values=("crosshair", "roi", "label"), width=10,
-                     state="readonly").grid(row=4, column=1, sticky="w", **PAD)
-        ttk.Label(mtf, text="label layer").grid(row=5, column=0, sticky="w", **PAD)
-        seed_box = ttk.Combobox(mtf, textvariable=rv["layer"], values=(), width=14, state="readonly",
+            mask=True, alff=True, falff=True, reho=False, fc=False, seed=False, fcm=False, fisher=False).items()}
+        rv = {k: tk.StringVar(value=v) for k, v in dict(
+            low="0.01", high="0.1", reho="27", seed=SEED_CROSSHAIR, layer="", label="label #1",
+            fclayer="").items()}
+        rw: Dict[str, Any] = {}  # widgets, exposed for tests
+        wbf = frame(rf, "Whole-brain maps", 1)
+        wbf.columnconfigure(0, weight=1)
+        ttk.Label(wbf, text="voxel-wise maps over the whole brain (inside the analysis mask when "
+                            "'restrict to mask' is on)", foreground=GREY, wraplength=420,
+                  justify="left").grid(row=0, column=0, sticky="w", **PAD)
+
+        def group(title: str, row: int) -> Any:
+            g_ = ttk.LabelFrame(wbf, text=title, padding=3)
+            g_.grid(row=row, column=0, sticky="ew", padx=2, pady=2)
+            return g_
+
+        af = group("ALFF / fALFF", 1)
+        ttk.Checkbutton(af, text="ALFF", variable=rb["alff"]).grid(row=0, column=0, sticky="w", **PAD)
+        ttk.Checkbutton(af, text="fALFF", variable=rb["falff"]).grid(row=0, column=1, sticky="w", **PAD)
+        ttk.Label(af, text="band low (Hz)").grid(row=1, column=0, sticky="w", **PAD)
+        low_e = ttk.Entry(af, textvariable=rv["low"], width=6)
+        low_e.grid(row=1, column=1, sticky="w", **PAD)
+        ttk.Label(af, text="high (Hz)").grid(row=1, column=2, sticky="w", **PAD)
+        high_e = ttk.Entry(af, textvariable=rv["high"], width=6)
+        high_e.grid(row=1, column=3, sticky="w", **PAD)
+        rf_ = group("ReHo", 2)
+        ttk.Checkbutton(rf_, text="ReHo", variable=rb["reho"]).grid(row=0, column=0, sticky="w", **PAD)
+        ttk.Label(rf_, text="neighbours").grid(row=0, column=1, sticky="w", **PAD)
+        reho_box = ttk.Combobox(rf_, textvariable=rv["reho"], values=("7", "19", "27"), width=5, state="readonly")
+        reho_box.grid(row=0, column=2, sticky="w", **PAD)
+        fcg = group("FC strength", 3)
+        ttk.Checkbutton(fcg, text="FC strength", variable=rb["fc"]).grid(row=0, column=0, sticky="w", **PAD)
+        ttk.Label(fcg, text="mean correlation of every voxel with all others (no options)",
+                  foreground=GREY).grid(row=0, column=1, sticky="w", **PAD)
+        rw.update(alff_group=af, band_low=low_e, band_high=high_e, reho_group=rf_, reho_box=reho_box,
+                  fc_strength_group=fcg)
+
+        rmf = ttk.Frame(rf)
+        rmf.grid(row=2, column=0, sticky="ew", padx=4, pady=3)
+        restrict_cb = ttk.Checkbutton(rmf, textvariable=restrict_text, variable=rb["mask"])
+        restrict_cb.pack(side="left", **PAD)
+        restrict_tip = "use the Mask chosen at the top; off = every voxel of the volume"
+        _tooltip(restrict_cb, restrict_tip)
+        rw["restrict_check"] = restrict_cb
+        rw["restrict_tip"] = restrict_tip
+
+        sdf = ttk.LabelFrame(rf, text="Seed FC", padding=4)
+        sdf.grid(row=3, column=0, sticky="ew", padx=4, pady=3)
+        ttk.Checkbutton(sdf, text="Seed FC", variable=rb["seed"]).grid(row=0, column=0, sticky="w", **PAD)
+        ttk.Label(sdf, text="correlation of every voxel with the mean time course of the seed",
+                  foreground=GREY, wraplength=420, justify="left").grid(row=0, column=1, columnspan=3,
+                                                                       sticky="w", **PAD)
+        ttk.Label(sdf, text="seed").grid(row=1, column=0, sticky="w", **PAD)
+        seed_combo = ttk.Combobox(sdf, textvariable=rv["seed"], values=(SEED_CROSSHAIR, SEED_LABEL), width=16,
+                                  state="readonly")
+        seed_combo.grid(row=1, column=1, sticky="w", **PAD)
+        ttk.Label(sdf, text="label layer").grid(row=2, column=0, sticky="w", **PAD)
+        seed_box = ttk.Combobox(sdf, textvariable=rv["layer"], values=(), width=14, state="readonly",
                                 postcommand=lambda: refresh_mask_lists())
-        seed_box.grid(row=5, column=1, sticky="w", **PAD)
+        seed_box.grid(row=2, column=1, sticky="w", **PAD)
         seed_boxes.append(seed_box)
-        ttk.Label(mtf, text="label").grid(row=5, column=2, sticky="w", **PAD)
+        ttk.Label(sdf, text="label").grid(row=2, column=2, sticky="w", **PAD)
         seed_label_map: Dict[str, int] = {}
-        seed_label_box = ttk.Combobox(mtf, textvariable=rv["label"], values=(), width=14,
+        seed_label_box = ttk.Combobox(sdf, textvariable=rv["label"], values=(), width=14,
                                       postcommand=lambda: refresh_seed_labels())
-        seed_label_box.grid(row=5, column=3, sticky="w", **PAD)
+        seed_label_box.grid(row=2, column=3, sticky="w", **PAD)
+        rw.update(seed_group=sdf, seed_combo=seed_combo, seed_layer_box=seed_box, seed_label_box=seed_label_box)
 
         def refresh_seed_labels() -> None:
             name = rv["layer"].get()
@@ -4352,23 +4874,149 @@ class FmriViewerHook:
             name = rv["layer"].get()
             return next((i for i, n in ctl.label_layers() if n == name), None) if name else None
 
+        fmf = ttk.LabelFrame(rf, text="FC matrix", padding=4)
+        fmf.grid(row=4, column=0, sticky="ew", padx=4, pady=3)
+        ttk.Checkbutton(fmf, text="FC matrix", variable=rb["fcm"]).grid(row=0, column=0, sticky="w", **PAD)
+        ttk.Label(fmf, text="correlation between the mean time courses of the labels of a label layer",
+                  foreground=GREY, wraplength=420, justify="left").grid(row=0, column=1, columnspan=3,
+                                                                       sticky="w", **PAD)
+        ttk.Label(fmf, text="label layer").grid(row=1, column=0, sticky="w", **PAD)
+        fc_box = ttk.Combobox(fmf, textvariable=rv["fclayer"], values=(), width=14, state="readonly",
+                              postcommand=lambda: refresh_mask_lists())
+        fc_box.grid(row=1, column=1, sticky="w", **PAD)
+        seed_boxes.append(fc_box)
+        fisher_cb = ttk.Checkbutton(fmf, text="Fisher z", variable=rb["fisher"])
+        fisher_cb.grid(row=1, column=2, sticky="w", **PAD)
+        fc_summary = tk.StringVar(value="include labels: pick a label layer")
+        ttk.Label(fmf, textvariable=fc_summary, foreground=GREY).grid(row=2, column=0, columnspan=3,
+                                                                       sticky="w", **PAD)
+        fc_plot_btn = ttk.Button(fmf, text="Plot FC matrix",
+                                 command=lambda: guarded(lambda: plot_fc_matrix()))
+        fc_plot_btn.grid(row=2, column=3, sticky="e", **PAD)
+        rw.update(fc_group=fmf, fc_layer_box=fc_box, fc_fisher=fisher_cb, fc_summary=fc_summary,
+                  fc_plot=fc_plot_btn)
+        fc_win: Dict[str, Any] = {"top": None}
+
+        def fc_layer_id() -> Optional[str]:
+            name = rv["fclayer"].get()
+            return next((i for i, n in ctl.label_layers() if n == name), None) if name else None
+
+        def refresh_fc_summary() -> None:
+            lid = fc_layer_id()
+            n = len(ctl.label_choices(lid)) if lid else 0
+            fc_summary.set("include labels: %d labels found" % n if lid else "include labels: pick a label layer")
+
+        fc_box.bind("<<ComboboxSelected>>", lambda e: refresh_fc_summary())
+
         def rest_opts() -> Dict[str, Any]:
             mets = [m for m, k in (("alff", "alff"), ("falff", "falff"), ("reho", "reho"),
                                    ("fc_strength", "fc"), ("seed_fc", "seed")) if rb[k].get()]
             return {"low": num(rv["low"], 0.01), "high": num(rv["high"], 0.1), "mask": rb["mask"].get(),
-                    "metrics": mets, "reho_neighbours": int(num(rv["reho"], 27)), "seed": rv["seed"].get(),
+                    "metrics": mets, "reho_neighbours": int(num(rv["reho"], 27)),
+                    "seed": "crosshair" if rv["seed"].get() == SEED_CROSSHAIR else "label",
                     "seed_layer": seed_layer_id(), "seed_label_index": seed_label_value(),
+                    "fc_matrix": rb["fcm"].get(), "fc_layer": fc_layer_id(), "fc_fisher": rb["fisher"].get(),
                     "tr": ctl.tr}
 
+        def plot_fc_matrix() -> None:
+            opts = rest_opts()
+            ctl.compute_fc_matrix(opts)
+            fc_win["top"] = open_fc_window(root, ctl, fc_win["top"])
+            rw["fc_window"] = fc_win["top"]
+
+        rw["plot_fc_matrix"] = plot_fc_matrix
+
+        def sync_rest(*_a: Any) -> None:
+            def st(w: Any, on: bool, normal: str = "normal") -> None:
+                w.configure(state=normal if on else "disabled")
+
+            st(low_e, rb["alff"].get() or rb["falff"].get())
+            st(high_e, rb["alff"].get() or rb["falff"].get())
+            st(reho_box, rb["reho"].get(), "readonly")
+            seed_on = bool(rb["seed"].get())
+            label_on = seed_on and rv["seed"].get() == SEED_LABEL
+            st(seed_combo, seed_on, "readonly")
+            st(seed_box, label_on, "readonly")
+            st(seed_label_box, label_on)
+            fc_on = bool(rb["fcm"].get())
+            st(fc_box, fc_on, "readonly")
+            st(fisher_cb, fc_on)
+            st(fc_plot_btn, fc_on)
+
+        for key_ in ("alff", "falff", "reho", "seed", "fcm"):
+            rb[key_].trace_add("write", sync_rest)
+        rv["seed"].trace_add("write", sync_rest)
+        sync_rest()
+
         action(rf, 2, "Calculate", lambda: guarded(lambda: ctl.run_rest(rest_opts())))
-        rsf = frame(rf, "Results", 4)
-        view_var = tk.StringVar(value="Data")
-        ttk.Label(rsf, text="View").grid(row=0, column=0, sticky="w", **PAD)
-        view_box = ttk.Combobox(rsf, textvariable=view_var, values=("Data",), width=14, state="readonly")
-        view_box.grid(row=0, column=1, sticky="w", **PAD)
-        view_box.bind("<<ComboboxSelected>>", lambda e: guarded(lambda: ctl.rest_view(view_var.get())))
+        rsf = frame(rf, "Results", 5)
+        rsf.columnconfigure(0, weight=1)
+        rtab = ttk.Frame(rsf)
+        rtab.grid(row=0, column=0, sticky="ew")
         ttk.Button(rsf, text="Save maps", command=lambda: guarded(lambda: ctl.save(only="rest"))).grid(
-            row=0, column=2, sticky="e", **PAD)
+            row=0, column=1, sticky="ne", **PAD)
+        rrows: Dict[str, Dict[str, Any]] = {}
+        rw.update(results_table=rtab, result_rows=rrows)
+        cmap_names = layer_cmaps(app)
+
+        def fmt(v: Any) -> str:
+            return "" if v is None else "%.4g" % float(v)
+
+        def sync_row(key: str) -> None:
+            r = rrows.get(key)
+            if r is None:
+                return
+            st_ = ctl.rest_style[key]
+            r["show"].set(bool(st_["show"]))
+            r["cmap"].set(st_["cmap"])
+            r["vmin"].set(fmt(st_["vmin"]))
+            r["vmax"].set(fmt(st_["vmax"]))
+            r["auto"].set(bool(st_["auto"]))
+            r["name"].configure(font=("TkDefaultFont", 9, "bold") if ctl.rest_visible == key else "TkDefaultFont")
+
+        def row_change(key: str, **kw: Any) -> None:
+            guarded(lambda: ctl.rest_set(key, **kw))
+
+        def entry_change(key: str) -> None:
+            r = rrows[key]
+            st_ = ctl.rest_style[key]
+            if r["vmin"].get() == fmt(st_["vmin"]) and r["vmax"].get() == fmt(st_["vmax"]):
+                return  # nothing typed: Auto stays on
+            guarded(lambda: ctl.rest_set(key, vmin=r["vmin"].get(), vmax=r["vmax"].get()))
+
+        def build_results() -> None:
+            for w in rtab.winfo_children():
+                w.destroy()
+            rrows.clear()
+            keys = ctl.rest_keys()
+            map_table_header(rtab, {"padx": 3}, foreground=GREY)
+            if not keys:
+                ttk.Label(rtab, text="no results yet: choose maps and press Calculate", foreground=GREY).grid(
+                    row=1, column=0, columnspan=7, sticky="w", padx=3)
+                return
+            for i, key in enumerate(keys, start=1):
+                r = map_table_row(
+                    rtab, i, ctl.rest_names.get(key, key), cmap_names,
+                    {"show": lambda k=key: row_change(k, show=bool(rrows[k]["show"].get())),
+                     "range": lambda k=key: entry_change(k),
+                     "auto": lambda k=key: row_change(k, auto=bool(rrows[k]["auto"].get())),
+                     "sym": lambda k=key: row_change(k, sym=True, auto=False)},
+                    {"padx": 3}, 8, 7)
+                rrows[key] = r
+                r["name"].bind("<Button-1>", lambda e, k=key: guarded(lambda: ctl.rest_select(k)))
+                r["cmap_box"].bind("<<ComboboxSelected>>",
+                                   lambda e, k=key: row_change(k, cmap=rrows[k]["cmap"].get()))
+                rrows[key] = r
+                sync_row(key)
+
+        def refresh_results_styles() -> None:
+            if set(rrows) != set(ctl.rest_keys()):
+                build_results()
+            for key in list(rrows):
+                sync_row(key)
+
+        build_results()
+        rw.update(build_results=build_results, refresh_results=refresh_results_styles)
 
         # ---- QC
         qf = scrolled("QC")
@@ -4537,7 +5185,7 @@ class FmriViewerHook:
             "run_glm": run_glm_gui, "notebook": nb, "min_size": cl_min, "cluster_auto": cl_auto,
             "niseg": ns, "niseg_note": ns_note, "niseg_result": ns_res, "niseg_opts": ns_opts,
             "niseg_model_box": ns_model_box, "niseg_device_box": ns_device_box, "niseg_refresh_match": refresh_niseg_match, "pp_opts": pp_opts, "mask_box": mask_box, "marker_box": marker_box,
-            "marker_mode": marker_var, "tr_var": tr_var, "data_var": data_var, "report_format": rep_fmt}
+            "marker_mode": marker_var, "rest": rw, "rest_vars": (rb, rv), "restrict_text": restrict_text, "tr_var": tr_var, "data_var": data_var, "report_format": rep_fmt}
         root.fmri_glm_opts = glm_opts  # type: ignore[attr-defined]
 
         # ---- wiring
@@ -4648,16 +5296,17 @@ class FmriViewerHook:
                 refresh_ids()
                 if ctl.cluster_table:
                     show_cluster_popup()
-            if what == "rest":
-                view_box.configure(values=tuple(ctl.rest_view_names()))
+            if what in ("rest", "rest_style"):
+                refresh_results_styles()
+            if what in ("source", "label_layers", "invalidated", "data", "fc"):
+                refresh_fc_summary()
             if what == "events":
                 a_cond_box.configure(values=("all",) + tuple(sorted({str(r["trial_type"]) for r in ctl.events})))
                 tree.delete(*tree.get_children())
                 for r in ctl.events:
                     tree.insert("", "end", values=(r["onset"], r["duration"], r["trial_type"]))
             if what in ("invalidated", "data"):
-                view_var.set("Data")
-                view_box.configure(values=tuple(ctl.rest_view_names()))
+                refresh_results_styles()
             if what in ("motion", "qc", "data"):
                 draw_motion()
             if what == "qc":

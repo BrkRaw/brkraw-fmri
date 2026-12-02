@@ -253,6 +253,18 @@ def write_table(rows: Any, base: PathLike, name: str, *, overwrite: bool = False
     return path
 
 
+def write_csv(rows: Any, base: PathLike, name: str, *, overwrite: bool = False) -> Path:
+    """Write ``<base>_<name>.csv``; ``rows`` is a list of sequences (header row first, if any)."""
+    import csv
+
+    path = result_path(base, name, ext=".csv")
+    _check_free([path], overwrite)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        csv.writer(fh).writerows(rows)
+    return path
+
+
 def _cell(v: Any) -> str:
     if v is None:
         return "n/a"

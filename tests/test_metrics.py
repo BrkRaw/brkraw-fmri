@@ -86,3 +86,41 @@ def test_roi_and_matrix():
     assert m[0, 1] > 0.99 and abs(m[0, 2]) < 0.4
     mz, _ = metrics.connectivity_matrix(ts)
     assert mz[0, 1] > 3 and np.all(np.diag(mz) == 0)
+
+
+def _fc_case():
+    rng = np.random.default_rng(1)
+    nt = 80
+    a = rng.standard_normal(nt)
+    data = rng.standard_normal((4, 4, 2, nt)) * 0.01 + 5.0
+    labels = np.zeros((4, 4, 2), int)
+    labels[0, 0, 0], labels[1, 0, 0] = 1, 2
+    labels[2, 0, 0], labels[3, 0, 0] = 3, 4
+    data[0, 0, 0] = 5.0 + a
+    data[1, 0, 0] = 7.0 + 2.0 * a  # same signal as label 1
+    data[2, 0, 0] = 5.0 - a  # anti-correlated with label 1
+    data[3, 0, 0] = 9.0  # constant
+    return data, labels
+
+
+def test_fc_matrix_same_anti_and_constant_label():
+    data, labels = _fc_case()
+    r, used = metrics.fc_matrix(data, labels, None, False)
+    assert used == [1, 2, 3]  # the constant label 4 is dropped
+    assert r.shape == (3, 3)
+    assert r[0, 1] == pytest.approx(1.0, abs=1e-9)
+    assert r[0, 2] == pytest.approx(-1.0, abs=1e-9)
+    assert np.allclose(np.diag(r), 1.0) and np.allclose(r, r.T)
+    series, skipped = metrics.label_timeseries(data, labels, None)
+    assert skipped == [(4, "constant time course")] and sorted(series) == [1, 2, 3]
+
+
+def test_fc_matrix_fisher_and_mask():
+    data, labels = _fc_case()
+    z, used = metrics.fc_matrix(data, labels, None, True)
+    assert np.isnan(np.diag(z)).all() and np.isfinite(z[0, 2])
+    assert z[0, 1] > 5 and z[0, 2] < -5
+    mask = np.ones(labels.shape, bool)
+    mask[2, 0, 0] = False  # label 3 has no voxel inside the mask
+    _r, used = metrics.fc_matrix(data, labels, mask, False)
+    assert used == [1, 2]

@@ -213,3 +213,48 @@ def calculate(data, tr: float, mask, *, which=("alff", "falff", "reho", "fc_stre
             out[name] = seed_correlation(data, seed_ts, mask)
     _tick(progress, cancel, "done", 1.0)
     return out
+
+
+def label_timeseries(data, labels, mask=None):
+    """Mean time series per label value > 0 inside ``mask``.
+
+    Returns ``(series, skipped)``: ``series`` maps label -> (t,) mean time course; ``skipped`` lists
+    ``(label, reason)`` of the labels left out (no voxel inside the mask, or a constant time course).
+    """
+    data = np.asarray(data, dtype=float)
+    m = _mask3(data, mask)
+    labels = np.rint(np.asarray(labels)).astype(int)
+    if labels.shape != data.shape[:3]:
+        raise ValueError("labels shape does not match data")
+    series: dict[int, np.ndarray] = {}
+    skipped: list[tuple[int, str]] = []
+    for lab in (int(v) for v in np.unique(labels) if v > 0):
+        sel = (labels == lab) & m
+        if sel.sum() < 1:
+            skipped.append((lab, "no voxel inside the mask"))
+            continue
+        ts = data[sel].mean(axis=0)
+        if float(np.std(ts)) <= 1e-9 * max(abs(float(np.mean(ts))), 1.0):
+            skipped.append((lab, "constant time course"))
+            continue
+        series[lab] = ts
+    return series, skipped
+
+
+def fc_matrix(data, labels, mask=None, fisher_z: bool = False):
+    """Pearson correlation matrix between the mean time courses of the labels (value > 0).
+
+    Returns ``(matrix, used_labels)``: ``matrix`` is (n, n) in the order of ``used_labels``; with
+    ``fisher_z`` it holds arctanh(r) with a NaN diagonal. Labels with no voxel inside ``mask`` or a
+    constant time course are left out (see :func:`label_timeseries` for the reasons).
+    """
+    series, _skipped = label_timeseries(data, labels, mask)
+    used = sorted(series)
+    if not used:
+        return np.zeros((0, 0)), []
+    z = _zscore(np.stack([series[k] for k in used], axis=1))
+    r = np.clip(z.T @ z, -1.0, 1.0)
+    if fisher_z:
+        r = _fisher(r)
+        np.fill_diagonal(r, np.nan)
+    return r, used
