@@ -79,7 +79,7 @@ def test_image_epoch_average():
 
 def test_single_block_events():
     ev = epochs.single_block_events(10.0, 20.0)
-    assert ev == [{"onset": 10.0, "duration": 20.0, "trial_type": "block"}]
+    assert ev == [{"onset": 10.0, "duration": 20.0, "trial_type": "event"}]
 
 
 def test_hrf_peak_moves_and_describe():
@@ -199,3 +199,10 @@ def test_describe_hrf_tolerance_and_block_model_text():
     assert glm.describe_hrf(undershoot=15).endswith("(custom)")
     lines = glm.describe_model(["a", "drift1", "constant"], hrf_model="none")
     assert lines[0] == "block regressor (boxcar), no HRF convolution"
+
+
+def test_default_condition_name_is_event():
+    from brkraw_fmri import epochs, viewer
+    assert epochs.single_block_events(0.0, 5.0)[0]["trial_type"] == "event"
+    assert viewer.FmriController.block_name if hasattr(viewer.FmriController, "block_name") else True
+    assert viewer.HRF_BLOCK.startswith("block")  # the block averaging/regressor wording is unchanged

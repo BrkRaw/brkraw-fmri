@@ -192,7 +192,7 @@ def test_renamed_condition_renames_contrast_and_layers(tmp_path):
     assert [v[0] for v in ctl.app.viewer_api.layers.overlays.values()] == ["GLM t: visual > baseline"]
     with pytest.raises(ValueError):
         ctl.rename_condition("nope", "x")
-    ctl.block_name = "block"
+    ctl.block_name = "event"
     assert ctl.glm_block_events() == []  # no average yet
 
 

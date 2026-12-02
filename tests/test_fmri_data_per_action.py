@@ -57,10 +57,10 @@ def test_glm_on_averaged_sets_the_block_and_back_restores_events(tmp_path):
     paradigm = [dict(r) for r in ctl.events]
     ctl.set_input("glm", "Averaged")
     a = ctl.averaged
-    assert ctl.block_events == [{"onset": a["pre"], "duration": a["duration"], "trial_type": "block"}]
+    assert ctl.block_events == [{"onset": a["pre"], "duration": a["duration"], "trial_type": "event"}]
     text = "\n".join(ctl.describe_glm_model({}))
     assert "GLM on: Averaged (5 events, -2..20 s)" in text and "Paradigm events are not used" in text
-    ctl.run_glm({"contrasts": [{"name": "block", "vector": "1"}]})
+    ctl.run_glm({"contrasts": [{"name": "event", "vector": "1"}]})
     ctl.wait()
     assert ctl.glm_maps, ctl.status
     assert ctl.glm_events_used == ctl.block_events and ctl.glm_kind == "Averaged"

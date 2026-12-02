@@ -276,6 +276,6 @@ def region_epoch_average(series_4d, region_mask_or_labels, onsets, tr, *, pre, p
     return out
 
 
-def single_block_events(pre: float, duration: float, trial_type: str = "block") -> list:
+def single_block_events(pre: float, duration: float, trial_type: str = "event") -> list:
     """Events table with one block at onset ``pre`` (s into the averaged series)."""
     return [{"onset": float(pre), "duration": float(duration), "trial_type": trial_type}]
