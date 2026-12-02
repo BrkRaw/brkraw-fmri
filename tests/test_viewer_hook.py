@@ -337,7 +337,7 @@ def test_build_tab_in_tk_and_run_glm(tmp_path):
         ctl = tab.fmri_controller
         nb = [w for w in _walk(tab) if w.winfo_class() == "TNotebook"][0]
         assert [nb.tab(i, "text") for i in range(len(nb.tabs()))] == [
-            "Preprocess", "Paradigm", "Average", "GLM model", "GLM results", "Resting state", "QC"]
+            "Preprocess", "Brain mask", "Paradigm", "Average", "GLM model", "GLM results", "Resting state", "QC"]
         assert len(app.viewer_api.events.subs) == 7
         ctl.tr = TR
         ctl.generate_blocks(20.0, 20.0, 20.0, 5, "stim")
