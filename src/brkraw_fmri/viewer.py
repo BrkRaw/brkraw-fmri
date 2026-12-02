@@ -1843,9 +1843,9 @@ class FmriController:
             self.glm_kind = kind
             out: List[Result] = []
             for key, vol in res["maps"].items():
-                c, kind = key.split(":", 1)
-                kind = "log10p" if kind == "-log10p" else kind
-                out.append((kind, None if c == "model" else c, vol))
+                c, mk = key.split(":", 1)
+                mk = "log10p" if mk == "-log10p" else mk
+                out.append((mk, None if c == "model" else c, vol))
             self.results = out
             first = res["contrasts"][0] if res["contrasts"] else None
             for k in list(self.map_layers):  # a re-run replaces this tab's layers
@@ -2441,6 +2441,7 @@ class FmriController:
                  "seed_fc": ("seed FC", "seedfc", None)}
 
     def run_rest(self, opts: Dict[str, Any]) -> threading.Thread:
+        self.need_tr(opts)
         if self.input_for("rest") is None:
             self.set_status(REST_MSG)
             raise ValueError(REST_MSG)
