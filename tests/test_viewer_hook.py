@@ -999,11 +999,11 @@ def test_average_shows_averaged_image_and_fills_single_block(tmp_path):
     assert ctl.data_kind == "Averaged" and list(ctl.averaged["time"][[0, 1]]) == [-2.0, 0.0]
     assert avg[4, 4, 2, 6] > 3.0  # % change during the block at the active voxel
     ctl.glm_on_averaged_block()
-    assert ctl.block_events == [{"onset": 2.0, "duration": 20.0, "trial_type": "block"}]
-    ctl.run_glm({"contrasts": [{"name": "block", "vector": "1"}]})
+    assert ctl.block_events == [{"onset": 2.0, "duration": 20.0, "trial_type": "event"}]
+    ctl.run_glm({"contrasts": [{"name": "event", "vector": "1"}]})
     ctl.wait()
     assert not ctl.status.startswith("error"), ctl.status
-    assert "block:t" in ctl.glm_maps
+    assert "event:t" in ctl.glm_maps
 
 
 def test_average_and_glm_need_events(tmp_path):
@@ -1520,10 +1520,10 @@ def test_rerun_glm_on_preprocessed_keeps_clusters_and_uses_full_series(tmp_path)
     ctl.wait()
     assert ctl.data_kind == "Averaged", ctl.status
     ctl.glm_on_averaged_block()
-    ctl.run_glm({"contrasts": [{"name": "block", "vector": "1"}]})
+    ctl.run_glm({"contrasts": [{"name": "event", "vector": "1"}]})
     ctl.wait()
     assert ctl.glm_maps, ctl.status
-    ctl.make_clusters({"contrast": "block", "threshold": 0.1, "min_size": 1})
+    ctl.make_clusters({"contrast": "event", "threshold": 0.1, "min_size": 1})
     ctl.wait()
     assert ctl.cluster_table and ctl.cluster_layer
     layer = ctl.cluster_layer

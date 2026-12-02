@@ -112,7 +112,7 @@ def test_region_sem_is_across_events_not_the_mean_of_voxel_sems(tmp_path):
 def test_plots_from_averaged_data_carry_sem_and_n_events(tmp_path):
     ctl = _averaged(tmp_path)
     ctl.glm_on_averaged_block()
-    ctl.run_glm({"contrasts": [{"name": "block", "vector": "1"}]})
+    ctl.run_glm({"contrasts": [{"name": "event", "vector": "1"}]})
     ctl.wait()
     labels = np.zeros(SHAPE[:3], dtype=np.int32)
     labels[3:6, 3:6, 1:3] = 1
@@ -128,8 +128,8 @@ def test_plots_from_averaged_data_carry_sem_and_n_events(tmp_path):
                        ctl.averaged["sem"][4, 4, 2, :])
     # averaged plots: a dashed line at the onset and a band onset..onset + duration (x runs from 0 here)
     marks = ctl.app.viewer_api.plots.calls[-1]["markers"]
-    assert {"start": 2.0, "end": 22.0, "label": "block"} in marks
-    assert {"start": 2.0, "end": None, "label": "block"} in marks
+    assert {"start": 2.0, "end": 22.0, "label": "event"} in marks
+    assert {"start": 2.0, "end": None, "label": "event"} in marks
 
 
 def test_sem_is_cached_with_the_average(tmp_path):

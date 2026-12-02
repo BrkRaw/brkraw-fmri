@@ -109,7 +109,7 @@ def _pick_cmap(cmaps: Sequence[str], prefer: Sequence[str]) -> str:
 
 
 def contrast_expression(con: Dict[str, Any], conds: Sequence[str]) -> str:
-    """A contrast as an expression over the conditions: "block > baseline", "a > b", "2*a - b"."""
+    """A contrast as an expression over the conditions: "event > baseline", "a > b", "2*a - b"."""
     vec = con["vector"]
     if isinstance(vec, str):
         try:
@@ -608,8 +608,8 @@ class FmriController:
         self.glm_names: List[str] = []
         self._map_threshold = 0.0
         self.map_styles: Dict[str, Dict[str, Any]] = {}  # per GLM map key: cmap, auto, vmin, vmax
-        self.glm_labels: Dict[str, str] = {}  # contrast name -> its expression ("block > baseline")
-        self.block_name = "block"  # condition name of the Average sub-tab's single block
+        self.glm_labels: Dict[str, str] = {}  # contrast name -> its expression ("event > baseline")
+        self.block_name = "event"  # condition name of the Average sub-tab's single block
         self._map_cmap = "hot"  # the shared style of update_layers without per_layer
         self.range_auto = True
         self.range_window: Optional[Tuple[float, float]] = None
@@ -2247,7 +2247,7 @@ class FmriController:
         return self._map_threshold
 
     def contrast_label(self, name: str) -> str:
-        """The contrast's expression ("block > baseline"); the name itself when none was recorded."""
+        """The contrast's expression ("event > baseline"); the name itself when none was recorded."""
         return self.glm_labels.get(str(name), str(name))
 
     def contrast_name_for_label(self, label: str) -> str:
@@ -2258,7 +2258,7 @@ class FmriController:
         return label
 
     def map_layer_name(self, key: str) -> str:
-        """Viewer layer name of a GLM map: "GLM t: block > baseline", "GLM R2: model"."""
+        """Viewer layer name of a GLM map: "GLM t: event > baseline", "GLM R2: model"."""
         c, kind = key.split(":", 1)
         shown = MAP_TITLES.get(kind, kind)
         if c == "model":
@@ -4254,7 +4254,7 @@ class FmriViewerHook:
 
         ttk.Button(cnf, text="Rename", width=8, command=lambda: guarded(do_rename)).grid(row=0, column=4, **PAD)
         ttk.Label(evf, text=("A condition name is the trial_type of an event (the type column; Generate blocks: "
-                             "condition). The Average sub-tab's single block is named \"block\"; a default "
+                             "condition). The Average sub-tab's single block is named \"event\"; a default "
                              "contrast reads \"<condition> > baseline\". A renamed condition renames the "
                              "contrasts and layers on the next GLM run."),
                   foreground=GREY, wraplength=440, justify="left").grid(row=6, column=0, columnspan=2, sticky="w")
