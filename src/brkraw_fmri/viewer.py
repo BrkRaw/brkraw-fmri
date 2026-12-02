@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import queue
+import re
 import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -1614,7 +1615,7 @@ class FmriController:
                                                    alpha=alpha)
         self.on_change("layers")
 
-    def glm_series(self, source: str, label: Optional[int] = None) -> Tuple[np.ndarray, str]:
+    def glm_series(self, source: str, label: Any = None) -> Tuple[np.ndarray, str]:
         """Time series of the working data at the crosshair, a ROI, a label or a cluster."""
         if source == "cluster":
             if self.cluster_labels is None:
@@ -1627,7 +1628,7 @@ class FmriController:
             return np.asarray(data[sel].mean(axis=0), dtype=float), "cluster %d" % idx
         return self.timeseries(source, None, label)
 
-    def show_time_plot(self, source: str = "crosshair", label: Optional[int] = None,
+    def show_time_plot(self, source: str = "crosshair", label: Any = None,
                        per_condition: bool = False) -> bool:
         """Data and fitted model (and each condition's fit) in the viewer's plot window, x = time (s)."""
         if self.glm_result is None:
@@ -1658,8 +1659,9 @@ class FmriController:
 
     # ---- averages
     def timeseries(self, source: str = "crosshair", layer: Optional[str] = None,
-                   label: Optional[int] = None) -> Tuple[np.ndarray, str]:
-        """Time series (t,) of the crosshair voxel, the first ROI or a label (main thread)."""
+                   label: Any = None) -> Tuple[np.ndarray, str]:
+        """Time series (t,) of the crosshair voxel, a ROI (``label`` = its id, default the first) or a
+        label (main thread)."""
         api = self.api
         if source == "crosshair":
             data, _ = self.image()
@@ -1686,10 +1688,11 @@ class FmriController:
             rois = api.rois.list()
             if not rois:
                 raise ValueError("roi: got none, expected a drawn ROI")
+            roi = next((r for r in rois if label is not None and str(r.get("id")) == str(label)), rois[0])
             if self.external:
-                return self._external_roi_series(rois[0])
-            tc = api.rois.timecourse(rois[0]["id"], wait=True, timeout=10.0)
-            return np.asarray(tc["mean"], dtype=float), "ROI %s" % rois[0]["id"]
+                return self._external_roi_series(roi)
+            tc = api.rois.timecourse(roi["id"], wait=True, timeout=10.0)
+            return np.asarray(tc["mean"], dtype=float), "ROI %s" % roi["id"]
         if source == "label":
             if layer is None:
                 raise ValueError("layer: got none, expected a label layer id")
@@ -1819,19 +1822,70 @@ class FmriController:
         return self.submit(lambda: clusters.find_clusters(
             vol, thr, two_sided=two, min_size=min_size, connectivity=conn, mask=mask, voxel_size=vox), done)
 
-    def select_cluster(self, idx: int) -> Tuple[int, int, int]:
-        """Move the crosshair to the peak of cluster ``idx`` and remember it for the time plot."""
+    def select_cluster(self, idx: int, goto: str = "peak") -> Tuple[int, int, int]:
+        """Move the crosshair to the peak (or, ``goto="centroid"``, the voxel of the cluster nearest its
+        centroid) of cluster ``idx`` and remember it for the time plot."""
+        if goto not in ("peak", "centroid"):
+            raise ValueError("go to: got %r, expected peak or centroid" % (goto,))
         row = next((r for r in self.cluster_table if int(r["label"]) == int(idx)), None)
         if row is None:
             raise ValueError("cluster %s: got none, expected one of %s"
                              % (idx, [r["label"] for r in self.cluster_table]))
         ijk = tuple(int(v) for v in row["peak_ijk"])
+        if goto == "centroid" and self.cluster_labels is not None:
+            vox = np.argwhere(np.asarray(self.cluster_labels) == int(idx))
+            if len(vox):
+                near = vox[int(np.argmin(((vox - vox.mean(axis=0)) ** 2).sum(axis=1)))]
+                ijk = tuple(int(v) for v in near)
         self.api.view.crosshair = ijk
         self.cluster_selected = int(idx)
         return ijk  # type: ignore[return-value]
 
     def cluster_ids(self) -> List[int]:
         return [int(r["label"]) for r in self.cluster_table]
+
+    # ---- readable names for the drop-downs (the value stays the id / number)
+    def roi_choices(self) -> List[Tuple[str, str]]:
+        """(text, id) of the viewer's ROIs: "R1 (rect)"."""
+        try:
+            rois = list(self.api.rois.list())
+        except Exception:  # noqa: BLE001 - older viewer or none drawn
+            return []
+        return [("%s (%s)" % (r.get("id"), r.get("shape", "roi")), str(r.get("id"))) for r in rois]
+
+    def cluster_choices(self) -> List[Tuple[str, int]]:
+        """(text, number) of the clusters: "C1 (+, 12 vox)"."""
+        return [("C%d (%s, %d vox)" % (int(r["label"]), "+" if r["sign"] > 0 else "-", int(r["size"])),
+                 int(r["label"])) for r in self.cluster_table]
+
+    def label_choices(self, layer: Optional[str] = None) -> List[Tuple[str, int]]:
+        """(text, value) of the labels of a label layer (default: the chosen Labels): the label's name,
+        else "label #<value>"."""
+        arr = None
+        try:
+            data, _ = self.image()
+            shape = np.shape(data)[:3]
+            if layer is None and self.labels_sel is not None and self.labels_sel[0] == "layer":
+                layer = self.labels_sel[1]
+            if layer is not None and layer in {i for i, _n in self.label_layers()}:
+                arr = self.layer_array(("layer", layer, self._layer_name(layer)), "labels", shape)
+            elif layer is None:
+                arr = self.current_labels(shape)
+        except Exception:  # noqa: BLE001 - no image or labels yet
+            return []
+        if arr is None:
+            return []
+        table: Dict[Any, Any] = {}
+        if layer is not None:
+            try:
+                table = dict(self.api.label_table(layer) or {})
+            except Exception:  # noqa: BLE001 - older viewer
+                table = {}
+        out = []
+        for v in sorted(int(x) for x in np.unique(arr) if x > 0):
+            name = str((table.get(v) or {}).get("name") or "").strip()
+            out.append((name or "label #%d" % v, v))
+        return out
 
     # ---- window averages over ROIs and labels
     def _roi_mask(self, roi: Dict[str, Any], data: np.ndarray) -> np.ndarray:
@@ -2813,13 +2867,18 @@ class FmriViewerHook:
 
         # time plot
         tpf = frame(results_frame, "Time plot (data and fitted model, in the viewer's plot window)", 3)
-        tp_src, tp_idx, tp_cond = tk.StringVar(value="crosshair"), tk.StringVar(value="1"), tk.BooleanVar(value=False)
+        tp_src, tp_idx, tp_cond = tk.StringVar(value="crosshair"), tk.StringVar(value=""), tk.BooleanVar(value=False)
+        tp_goto = tk.StringVar(value="peak")
+        tp_map: Dict[str, Any] = {}  # drop-down text -> id / number
         ttk.Label(tpf, text="at").grid(row=0, column=0, sticky="w", **PAD)
         ttk.Combobox(tpf, textvariable=tp_src, values=("crosshair", "ROI", "cluster", "label"), width=10,
                      state="readonly").grid(row=0, column=1, sticky="w", **PAD)
-        ttk.Label(tpf, text="number").grid(row=0, column=2, sticky="e", **PAD)
-        tp_box = ttk.Combobox(tpf, textvariable=tp_idx, values=(), width=6)
+        ttk.Label(tpf, text="which").grid(row=0, column=2, sticky="e", **PAD)
+        tp_box = ttk.Combobox(tpf, textvariable=tp_idx, values=(), width=18, state="readonly")
         tp_box.grid(row=0, column=3, sticky="w", **PAD)
+        ttk.Label(tpf, text="go to").grid(row=0, column=4, sticky="e", **PAD)
+        ttk.Combobox(tpf, textvariable=tp_goto, values=("peak", "centroid"), width=9, state="readonly").grid(
+            row=0, column=5, sticky="w", **PAD)
         ttk.Checkbutton(tpf, text="each condition's fit", variable=tp_cond).grid(
             row=1, column=0, columnspan=3, sticky="w", **PAD)
 
@@ -2827,41 +2886,46 @@ class FmriViewerHook:
             return tp_src.get().lower()
 
         def plot_time() -> Any:
-            return ctl.show_time_plot(tp_source(), int(num(tp_idx, 1)), bool(tp_cond.get()))
+            return ctl.show_time_plot(tp_source(), tp_map.get(tp_idx.get()), bool(tp_cond.get()))
 
         ttk.Button(tpf, text="Plot", command=lambda: guarded(plot_time)).grid(row=1, column=3, sticky="e", **PAD)
 
-        def label_ids() -> List[int]:
-            try:
-                data, _ = ctl.image()
-                shape = np.shape(data)[:3]
-                arr = ctl.current_labels(shape)
-                if arr is None and ctl.labels_sel is not None and ctl.labels_sel[0] == "layer":
-                    arr = ctl.layer_array(ctl.labels_sel, "labels", shape)
-                if arr is None:
-                    return []
-                return [int(v) for v in np.unique(arr) if v > 0]
-            except Exception:  # noqa: BLE001 - no image or labels yet
-                return []
-
         def refresh_ids(*_a: Any) -> None:
             src = tp_source()
-            ids = ctl.cluster_ids() if src == "cluster" else label_ids() if src == "label" else []
-            tp_box.configure(values=tuple(str(i) for i in ids),
-                             state="disabled" if src in ("crosshair", "roi") else "normal")
-            if ids and tp_idx.get() not in {str(i) for i in ids}:
-                tp_idx.set(str(ids[0]))
+            if src == "cluster":
+                pairs: List[Tuple[str, Any]] = list(ctl.cluster_choices())
+            elif src == "label":
+                pairs = list(ctl.label_choices())
+            elif src == "roi":
+                pairs = list(ctl.roi_choices())
+            else:
+                pairs = []
+            tp_map.clear()
+            tp_map.update(dict(pairs))
+            tp_box.configure(values=tuple(t for t, _v in pairs),
+                             state="disabled" if src == "crosshair" else "readonly")
+            if pairs and tp_idx.get() not in tp_map:
+                tp_idx.set(pairs[0][0])
+            elif not pairs:
+                tp_idx.set("")
+
+        def on_which(*_a: Any) -> None:
+            if tp_source() == "cluster" and tp_idx.get() in tp_map:
+                guarded(lambda: ctl.select_cluster(int(tp_map[tp_idx.get()]), tp_goto.get()))
 
         tp_src.trace_add("write", refresh_ids)
+        tp_box.bind("<<ComboboxSelected>>", on_which)
 
         def on_cluster_row(_e: Any = None) -> None:
             sel = ctree.selection()
             if not sel:
                 return
             idx = int(sel[0])
-            ctl.select_cluster(idx)
+            ctl.select_cluster(idx, tp_goto.get())
             tp_src.set("cluster")
-            tp_idx.set(str(idx))
+            refresh_ids()
+            text = next((t for t, v in tp_map.items() if v == idx), "")
+            tp_idx.set(text)
 
         ctree.bind("<<TreeviewSelect>>", lambda e: guarded(on_cluster_row))
         ttk.Button(clf, text="Plot time course", command=lambda: guarded(lambda: ctl.show_time_plot(
@@ -2876,6 +2940,8 @@ class FmriViewerHook:
                 results_frame.grid_remove()
                 res_hint_label.grid()
 
+        show_results(bool(ctl.glm_maps))  # before any run: the grey hint
+
 
         # ---- Resting state
         rf = scrolled("Resting state")
@@ -2884,7 +2950,7 @@ class FmriViewerHook:
         rb = {k: tk.BooleanVar(value=v) for k, v in dict(
             mask=True, alff=True, falff=True, reho=False, fc=False, seed=False).items()}
         rv = {k: tk.StringVar(value=v) for k, v in dict(low="0.01", high="0.1", reho="27", seed="crosshair",
-                                                        layer="", label="1").items()}
+                                                        layer="", label="label #1").items()}
         for i, (key, text) in enumerate((("alff", "ALFF"), ("falff", "fALFF"), ("reho", "ReHo"),
                                          ("fc", "FC strength"), ("seed", "Seed FC"))):
             ttk.Checkbutton(mtf, text=text, variable=rb[key]).grid(row=i // 3, column=i % 3, sticky="w", **PAD)
@@ -2902,7 +2968,30 @@ class FmriViewerHook:
                                 postcommand=lambda: refresh_mask_lists())
         seed_box.grid(row=5, column=1, sticky="w", **PAD)
         seed_boxes.append(seed_box)
-        entry(mtf, "label", rv["label"], 5, 2, 5)
+        ttk.Label(mtf, text="label").grid(row=5, column=2, sticky="w", **PAD)
+        seed_label_map: Dict[str, int] = {}
+        seed_label_box = ttk.Combobox(mtf, textvariable=rv["label"], values=(), width=14,
+                                      postcommand=lambda: refresh_seed_labels())
+        seed_label_box.grid(row=5, column=3, sticky="w", **PAD)
+
+        def refresh_seed_labels() -> None:
+            name = rv["layer"].get()
+            lid = next((i for i, n in ctl.label_layers() if n == name), None) if name else None
+            pairs = ctl.label_choices(lid)
+            seed_label_map.clear()
+            seed_label_map.update(dict(pairs))
+            seed_label_box.configure(values=tuple(t for t, _v in pairs))
+            if pairs and rv["label"].get() not in seed_label_map:
+                rv["label"].set(pairs[0][0])
+
+        def seed_label_value() -> int:
+            txt = rv["label"].get()
+            if txt in seed_label_map:
+                return int(seed_label_map[txt])
+            m = re.search(r"(\d+)\s*$", txt)
+            return int(m.group(1)) if m else 1
+
+        seed_box.bind("<<ComboboxSelected>>", lambda e: refresh_seed_labels())
 
         def seed_layer_id() -> Optional[str]:
             name = rv["layer"].get()
@@ -2913,7 +3002,7 @@ class FmriViewerHook:
                                    ("fc_strength", "fc"), ("seed_fc", "seed")) if rb[k].get()]
             return {"low": num(rv["low"], 0.01), "high": num(rv["high"], 0.1), "mask": rb["mask"].get(),
                     "metrics": mets, "reho_neighbours": int(num(rv["reho"], 27)), "seed": rv["seed"].get(),
-                    "seed_layer": seed_layer_id(), "seed_label_index": int(num(rv["label"], 1)),
+                    "seed_layer": seed_layer_id(), "seed_label_index": seed_label_value(),
                     "tr": ctl.tr}
 
         action(rf, 2, "Calculate", lambda: guarded(lambda: ctl.run_rest(rest_opts())))
@@ -3038,7 +3127,7 @@ class FmriViewerHook:
             "cmap": g["cmap"], "pp": pp, "glm": g, "avg_glm_button": avg_glm_btn,
             "hrf_fields": hrf_fields, "reset_button": reset_btn, "derivatives_box": der_box,
             "contrasts_box": ctext, "contrasts_text": ct_get, "cluster_tree": ctree, "results_tab": rp,
-            "results_hint": res_hint_label, "results_body": results_frame, "contrast": cl_con, "map": cl_map,
+            "results_hint": res_hint_label, "results_hint_text": res_hint, "results_body": results_frame, "contrast": cl_con, "map": cl_map,
             "tp_source": tp_src, "tp_number": tp_idx, "tp_box": tp_box, "find_clusters": find_clusters_gui,
             "run_glm": run_glm_gui, "notebook": nb, "min_size": cl_min}
         root.fmri_glm_opts = glm_opts  # type: ignore[attr-defined]
@@ -3101,6 +3190,7 @@ class FmriViewerHook:
                 tr_var.set("%g" % ctl.tr)
             if what in ("source", "label_layers", "invalidated", "header_tr"):
                 refresh_mask_lists()
+                refresh_ids()
             if what in ("header_tr", "source"):
                 h = ctl.header_tr()
                 hdr_var.set("header: %g s" % h if h is not None else "")
