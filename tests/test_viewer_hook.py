@@ -527,6 +527,7 @@ def test_old_viewer_without_open_external_gives_message(tmp_path):
 
 def test_nifti_refuses_3d_and_mask_grid(tmp_path):
     ctl = ext_ctl(tmp_path)
+    ctl.tr = None
     p3 = tmp_path / "v.nii.gz"
     _write_nifti(p3, np.zeros((4, 4, 4)), AFFINE)
     with pytest.raises(ValueError):
@@ -617,6 +618,7 @@ def test_no_header_tr(tmp_path):
 
 def test_nifti_load_does_not_fill_tr(tmp_path):
     ctl = ext_ctl(tmp_path)
+    ctl.tr = None
     p = tmp_path / "f.nii.gz"
     _write_nifti(p, make_data(), AFFINE, tr=2.0)
     assert ctl.load_nifti(p) == pytest.approx(2.0)
