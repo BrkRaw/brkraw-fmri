@@ -1802,8 +1802,12 @@ class FmriController:
             api = self.api
             colours = _cluster_colours(table)
             for row, rgb in zip(table, colours):
-                api.set_label_name(lid, int(row["label"]), str(row["name"]))
-                api.set_label_color(lid, int(row["label"]), rgb)
+                set_name = getattr(api, "set_label_name", None)
+                set_colour = getattr(api, "set_label_color", None)
+                if callable(set_name):
+                    set_name(lid, int(row["label"]), str(row["name"]))
+                if callable(set_colour):
+                    set_colour(lid, int(row["label"]), rgb)
                 row["rgb"] = rgb
                 xyz = np.asarray(affine, dtype=float) @ np.append(np.asarray(row["peak_ijk"], dtype=float), 1.0)
                 row["peak_xyz"] = tuple(float(v) for v in xyz[:3])

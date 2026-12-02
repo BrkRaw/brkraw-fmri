@@ -1408,6 +1408,7 @@ def test_results_tab_default_contrasts_and_cluster_table_in_tk(tmp_path):
         pytest.skip("no display: %s" % exc)
     try:
         app = FakeApp(tmp_path)
+        app.viewer_api = LabelAPI(make_data(), tmp_path)
         tab = viewer.hook.build_tab(root, app)
         tab.pack()
         ctl = tab.fmri_controller
