@@ -59,9 +59,11 @@ def describe_hrf(*, peak: float = 6.0, undershoot: float = 16.0, ratio: float = 
                  dispersion: float = 1.0, u_dispersion: float = 1.0, length: float = 32.0,
                  oversampling: int = 16) -> str:
     """One line naming the HRF and its parameters."""
-    canon = (abs(peak - 6.0) < 1e-9 and abs(undershoot - 16.0) < 1e-9
-             and abs(ratio - 1.0 / 6.0) < 1e-9 and dispersion == 1.0 and u_dispersion == 1.0)
-    r = "1/6" if abs(ratio - 1.0 / 6.0) < 1e-9 else f"{ratio:g}"
+    tol = 1e-3
+    canon = (abs(peak - 6.0) <= tol and abs(undershoot - 16.0) <= tol
+             and abs(ratio - 1.0 / 6.0) <= tol and abs(dispersion - 1.0) <= tol
+             and abs(u_dispersion - 1.0) <= tol)
+    r = "1/6" if abs(ratio - 1.0 / 6.0) <= tol else f"{ratio:g}"
     line = f"double-gamma HRF: peak {peak:g} s, undershoot {undershoot:g} s, ratio {r}"
     if dispersion != 1.0 or u_dispersion != 1.0:
         line += f", dispersion {dispersion:g}/{u_dispersion:g}"
@@ -340,7 +342,7 @@ def describe_model(names: Sequence[str], *, hrf_params: Optional[dict] = None, h
     conf = set(confound_names or ())
     lines = []
     if hrf_model == "none":
-        lines.append("conditions: boxcar, no HRF convolution")
+        lines.append("block regressor (boxcar), no HRF convolution")
     else:
         lines.append(describe_hrf(**_kernel_params(hrf_params)))
     if derivatives:

@@ -275,6 +275,72 @@ def check_events_in_run(events: Sequence[Row], n_volumes: int, tr: float) -> Non
                              % (onset, n_volumes, tr, total))
 
 
+HRF_DOUBLE_GAMMA = "double-gamma"
+HRF_BLOCK = "block (boxcar, no HRF)"
+HRF_CHOICES = (HRF_DOUBLE_GAMMA, HRF_BLOCK)
+DEFAULT_CMAPS = ("gray", "hot", "red", "green", "blue")
+GREY = "#6b6b6b"
+
+
+def hrf_option(label: Any) -> str:
+    """Internal hrf_model option ("none" for block, else "double-gamma") of a drop-down entry."""
+    return "none" if str(label) in (HRF_BLOCK, "none", "boxcar") else "double-gamma"
+
+
+def layer_cmaps(app: Any = None) -> Tuple[str, ...]:
+    """Colour maps of the viewer's layers (LAYER_CMAPS); the default list when it does not expose them."""
+    for src in (app, getattr(app, "viewer_api", None)):
+        found = getattr(src, "LAYER_CMAPS", None)
+        if found:
+            return tuple(str(c) for c in found)
+    try:
+        from brkraw_viewer.app.controller.viewer import ViewerController
+
+        return tuple(str(c) for c in ViewerController.LAYER_CMAPS)
+    except Exception:  # noqa: BLE001 - viewer without the constant
+        return DEFAULT_CMAPS
+
+
+def cutoff_other_unit(value: float, unit: str) -> str:
+    """The cutoff in its other unit: ``128 s = 0.0078 Hz`` (s to Hz) or ``0.0078 Hz = 128 s``."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return ""
+    if not v > 0 or v != v or v == float("inf"):
+        return ""
+    if str(unit) == "Hz":
+        return "%.2g Hz = %.3g s" % (v, 1.0 / v)
+    return "%g s = %.2g Hz" % (v, 1.0 / v)
+
+
+def event_cycles(events: Sequence[Row], run_end: Optional[float] = None) -> Dict[str, float]:
+    """Cycle (s) of each condition: median gap between its consecutive onsets; a single onset
+    gives onset-to-run-end (left out when the run length is unknown)."""
+    onsets: Dict[str, List[float]] = {}
+    for r in events:
+        onsets.setdefault(str(r.get("trial_type", "n/a")), []).append(float(r["onset"]))
+    out: Dict[str, float] = {}
+    for cond, vals in onsets.items():
+        vals.sort()
+        if len(vals) >= 2:
+            out[cond] = float(np.median(np.diff(vals)))
+        elif run_end is not None and run_end > vals[0]:
+            out[cond] = float(run_end) - vals[0]
+    return out
+
+
+def highpass_warning(cutoff_s: Optional[float], cycles: Dict[str, float]) -> Optional[str]:
+    """Warning when a high-pass cutoff period is shorter than twice the longest task cycle."""
+    if not cutoff_s or not cycles:
+        return None
+    longest = max(cycles.values())
+    if longest > 0 and cutoff_s < 2.0 * longest:
+        return ("cutoff %g s may remove the task signal (cycle %g s); use >= %g s"
+                % (cutoff_s, longest, 2.0 * longest))
+    return None
+
+
 class FmriController:
     """Everything the tab does, independent of Tk (``app`` supplies ``viewer_api``)."""
 
@@ -803,6 +869,33 @@ class FmriController:
         shift = self.shift_seconds(tr)
         return [dict(r, onset=float(r["onset"]) - shift) for r in (self.events if events is None else events)]
 
+    def task_cycles(self) -> Dict[str, float]:
+        """Cycle of each condition of the events in the working data's time frame (no data loading)."""
+        ev = self.shifted_events()
+        if not ev:
+            return {}
+        n_vol = None
+        if self.data_kind == "Preprocessed" and self.preprocessed is not None:
+            n_vol = int(np.shape(self.preprocessed)[3])
+        elif self.data_kind == "Averaged" and self.averaged is not None:
+            n_vol = int(np.shape(self.averaged["data"])[3])
+        elif self._series is not None:
+            n_vol = int(np.shape(self._series[1])[3])
+        run_end = float(n_vol) * float(self.tr) if n_vol and self.tr else None
+        return event_cycles(ev, run_end)
+
+    def applied_highpass(self) -> Optional[float]:
+        """Cutoff period (s) of the high-pass or band-pass the Preprocessed data went through, else None."""
+        if self.data_kind != "Preprocessed" or self.preprocessed is None:
+            return None
+        cut = None
+        for st in self.pipeline_record:
+            if st.get("name") == "highpass" and float(st.get("cutoff_hz", 0)) > 0:
+                cut = 1.0 / float(st["cutoff_hz"])
+            elif st.get("name") == "bandpass" and st.get("low") and float(st["low"]) > 0:
+                cut = 1.0 / float(st["low"])
+        return cut
+
     # ---- preprocess
     PREPROCESS_ORDER = ("discard", "motion", "detrend", "filter", "regress", "smooth")
 
@@ -951,9 +1044,11 @@ class FmriController:
     def describe_glm_model(self, opts: Dict[str, Any], events: Optional[Sequence[Row]] = None) -> List[str]:
         """Current model text: HRF and regressor lines (no data needed)."""
         ev = self.shifted_events() if events is None else events
-        hrf_model = "none" if str(opts.get("hrf", "double-gamma")) in ("none", "boxcar") else "spm"
+        hrf_model = "none" if hrf_option(opts.get("hrf", "double-gamma")) == "none" else "spm"
         der = {"none": (), "time": ("time",), "time+dispersion": ("time", "dispersion")}[
             str(opts.get("derivatives", "none"))]
+        if hrf_model == "none":
+            der = ()
         cutoff = float(opts.get("drift_cutoff", 128.0))
         conds = sorted({str(r.get("trial_type", "n/a")) for r in ev})
         names: List[str] = []
@@ -968,7 +1063,7 @@ class FmriController:
 
     def hrf_curve(self, opts: Dict[str, Any], tr: float = 1.0) -> Tuple[np.ndarray, np.ndarray]:
         """(t, h) of the HRF with the entered peak/undershoot/ratio (boxcar for model none)."""
-        if str(opts.get("hrf", "double-gamma")) in ("none", "boxcar"):
+        if hrf_option(opts.get("hrf", "double-gamma")) == "none":
             t = np.arange(0.0, 32.0, 0.5)
             return t, (t < 6.0).astype(float) / 12.0
         return glm.hrf(float(tr), **self.hrf_params(opts))
@@ -981,9 +1076,11 @@ class FmriController:
         self.need_events()
         events = self.shifted_events(tr=tr)
         check_events_in_run(events, int(np.shape(data)[3]), tr)
-        hrf_model = "none" if str(opts.get("hrf", "double-gamma")) in ("none", "boxcar") else "spm"
+        hrf_model = "none" if hrf_option(opts.get("hrf", "double-gamma")) == "none" else "spm"
         der = {"none": (), "time": ("time",), "time+dispersion": ("time", "dispersion")}[
             str(opts.get("derivatives", "none"))]
+        if hrf_model == "none":
+            der = ()
         cutoff = float(opts.get("drift_cutoff", 128.0))
         hrf_params = self.hrf_params(opts)
         ar1 = bool(opts.get("ar1", False))
@@ -1718,7 +1815,7 @@ class FmriViewerHook:
             ttk.Entry(f, textvariable=var, width=width).grid(row=r, column=c + 1, sticky="w", **PAD)
 
         def action(parent_: Any, row: int, text: str, command: Callable[[], Any],
-                   gate: Optional[Callable[[], bool]] = None) -> None:
+                   gate: Optional[Callable[[], bool]] = None, hint: Any = None) -> None:
             """Primary button (right-aligned, same place on every sub-tab) and its progress line."""
             f = ttk.Frame(parent_)
             f.grid(row=row, column=0, sticky="ew", padx=4, pady=(4, 0))
@@ -1726,6 +1823,9 @@ class FmriViewerHook:
             b = ttk.Button(f, text=text, command=command)
             b.grid(row=0, column=1, sticky="e")
             run_buttons.append((b, gate))
+            if hint is not None:
+                ttk.Label(f, textvariable=hint, foreground=GREY, wraplength=440, justify="right").grid(
+                    row=1, column=0, columnspan=2, sticky="e")
             p = ttk.Frame(parent_)
             p.grid(row=row + 1, column=0, sticky="ew", padx=4, pady=(0, 2))
             bar = ttk.Progressbar(p, maximum=100, length=140)
@@ -1772,6 +1872,10 @@ class FmriViewerHook:
         ttk.Entry(sf, textvariable=pp["cutoff"], width=7).grid(row=4, column=1, sticky="w", **PAD)
         ttk.Combobox(sf, textvariable=pp["unit"], values=("s", "Hz"), width=4, state="readonly").grid(
             row=4, column=2, sticky="w", **PAD)
+        pp_conv, pp_warn = tk.StringVar(value=""), tk.StringVar(value="")
+        ttk.Label(sf, textvariable=pp_conv, foreground=GREY).grid(row=4, column=3, sticky="w", **PAD)
+        ttk.Label(sf, textvariable=pp_warn, foreground=GREY, wraplength=420, justify="left").grid(
+            row=9, column=0, columnspan=4, sticky="w", **PAD)
         ttk.Label(sf, text="   band-pass low, high (Hz)").grid(row=5, column=0, sticky="w", **PAD)
         ttk.Entry(sf, textvariable=pp["low"], width=7).grid(row=5, column=1, sticky="w", **PAD)
         ttk.Entry(sf, textvariable=pp["high"], width=7).grid(row=5, column=2, sticky="w", **PAD)
@@ -1798,8 +1902,9 @@ class FmriViewerHook:
                     "global_signal": bool(pp_on["glob"].get()),
                     "smooth": num(pp["fwhm"], 0.0) if pp_on["smooth"].get() else 0.0, "tr": ctl.tr}
 
-        action(ppf, 1, "Run", lambda: guarded(lambda: ctl.run_preprocess(pp_opts())))
-        pp_res = tk.StringVar(value="Preprocessing applies to task and resting-state runs alike.")
+        pp_hint = tk.StringVar(value="Preprocessing applies to task and resting-state runs alike.")
+        action(ppf, 1, "Run", lambda: guarded(lambda: ctl.run_preprocess(pp_opts())), hint=pp_hint)
+        pp_res = tk.StringVar(value="")
         rf0 = frame(ppf, "Result", 3)
         ttk.Label(rf0, textvariable=pp_res, wraplength=440, justify="left").grid(row=0, column=0, sticky="w")
 
@@ -1847,19 +1952,22 @@ class FmriViewerHook:
         a_cond_box.grid(row=1, column=1, columnspan=2, sticky="w", **PAD)
         ttk.Checkbutton(wf, text="% change from pre", variable=a_pct).grid(
             row=2, column=0, columnspan=3, sticky="w", **PAD)
+        ttk.Label(wf, text="ROI and label curves: use the viewer's ROI tool on the shown image.",
+                  foreground=GREY).grid(row=3, column=0, columnspan=4, sticky="w", **PAD)
 
         def avg_opts() -> Dict[str, Any]:
             return {"pre": num(a_pre, 2.0), "post": num(a_post, 20.0), "condition": a_cond.get() or "all",
                     "percent": bool(a_pct.get()), "tr": ctl.tr}
 
-        action(af, 1, "Run", lambda: guarded(lambda: ctl.run_average(avg_opts())), has_events)
+        avg_hint = tk.StringVar(value="")
+        action(af, 1, "Run", lambda: guarded(lambda: ctl.run_average(avg_opts())), has_events, hint=avg_hint)
         arf = frame(af, "Result", 3)
-        avg_var = tk.StringVar(value="Average needs events (Paradigm, task analysis only).")
+        avg_var = tk.StringVar(value="")
         ttk.Label(arf, textvariable=avg_var, wraplength=440, justify="left").grid(row=0, column=0, sticky="w")
-        ttk.Button(arf, text="GLM on averaged block", command=lambda: guarded(ctl.glm_on_averaged_block)).grid(
-            row=1, column=0, sticky="w", **PAD)
-        ttk.Label(arf, text="ROI and label curves: use the viewer's ROI tool on the shown image.").grid(
-            row=2, column=0, sticky="w")
+        avg_glm_btn = ttk.Button(arf, text="GLM on averaged block",
+                                 command=lambda: guarded(ctl.glm_on_averaged_block))
+        avg_glm_btn.grid(row=1, column=0, sticky="w", **PAD)
+        avg_glm_btn.state(["disabled"])
 
         # ---- GLM
         gf = scrolled("GLM")
@@ -1872,26 +1980,47 @@ class FmriViewerHook:
         g = {k: tk.StringVar(value=v) for k, v in dict(
             hrf="double-gamma", peak="6", under="16", ratio="0.1667", der="none", drift="128",
             thr="3.1", cmap="hot").items()}
+        g["hrf"].set(HRF_DOUBLE_GAMMA)
         g_ar1 = tk.BooleanVar(value=False)
         ttk.Label(hf, text="HRF model").grid(row=0, column=0, sticky="w", **PAD)
-        ttk.Combobox(hf, textvariable=g["hrf"], values=("double-gamma", "none"), width=12,
-                     state="readonly").grid(row=0, column=1, sticky="w", **PAD)
-        entry(hf, "peak (s)", g["peak"], 1, 0, 6)
-        entry(hf, "undershoot (s)", g["under"], 1, 2, 6)
-        entry(hf, "ratio", g["ratio"], 2, 0, 6)
+        ttk.Combobox(hf, textvariable=g["hrf"], values=HRF_CHOICES, width=22,
+                     state="readonly").grid(row=0, column=1, columnspan=2, sticky="w", **PAD)
+        hrf_fields: List[Any] = []
+        for lab_, key, r_, c_ in (("peak (s)", "peak", 1, 0), ("undershoot (s)", "under", 1, 2),
+                                  ("ratio", "ratio", 2, 0)):
+            ttk.Label(hf, text=lab_).grid(row=r_, column=c_, sticky="w", **PAD)
+            w_ = ttk.Entry(hf, textvariable=g[key], width=6)
+            w_.grid(row=r_, column=c_ + 1, sticky="w", **PAD)
+            hrf_fields.append(w_)
 
         def reset_hrf() -> None:
             g["peak"].set("6")
             g["under"].set("16")
             g["ratio"].set("0.1667")
 
-        ttk.Button(hf, text="Reset to SPM canonical", command=reset_hrf).grid(
-            row=2, column=2, columnspan=2, sticky="w", **PAD)
+        reset_btn = ttk.Button(hf, text="Reset to SPM canonical", command=reset_hrf)
+        reset_btn.grid(row=2, column=2, columnspan=2, sticky="w", **PAD)
         ttk.Label(hf, text="HRF derivatives").grid(row=3, column=0, sticky="w", **PAD)
-        ttk.Combobox(hf, textvariable=g["der"], values=("none", "time", "time+dispersion"), width=14,
-                     state="readonly").grid(row=3, column=1, columnspan=2, sticky="w", **PAD)
+        der_box = ttk.Combobox(hf, textvariable=g["der"], values=("none", "time", "time+dispersion"),
+                               width=14, state="readonly")
+        der_box.grid(row=3, column=1, columnspan=2, sticky="w", **PAD)
+
+        def on_hrf(*_a: Any) -> None:
+            block = hrf_option(g["hrf"].get()) == "none"
+            if block:
+                g["der"].set("none")
+            for w_ in hrf_fields:
+                w_.configure(state="disabled" if block else "normal")
+            reset_btn.state(["disabled"] if block else ["!disabled"])
+            der_box.configure(state="disabled" if block else "readonly")
+
+        g["hrf"].trace_add("write", on_hrf)
         entry(hf, "drift cutoff (s)", g["drift"], 4, 0, 6)
         ttk.Checkbutton(hf, text="AR(1)", variable=g_ar1).grid(row=4, column=2, sticky="w", **PAD)
+        g_conv, g_drift_hint = tk.StringVar(value=""), tk.StringVar(value="")
+        ttk.Label(hf, textvariable=g_conv, foreground=GREY).grid(row=4, column=3, sticky="w", **PAD)
+        ttk.Label(hf, textvariable=g_drift_hint, foreground=GREY, wraplength=420, justify="left").grid(
+            row=8, column=0, columnspan=4, sticky="w", **PAD)
         ttk.Label(hf, text="Contrasts (one per line: name: v1 v2 ...)").grid(
             row=5, column=0, columnspan=4, sticky="w", **PAD)
         ctext = tk.Text(hf, height=3, width=40)
@@ -1906,8 +2035,9 @@ class FmriViewerHook:
                     n, v = ln.split(":", 1)
                     cons.append({"name": n.strip(), "vector": v.strip()})
             peak, under, ratio = num(g["peak"], 6.0), num(g["under"], 16.0), num(g["ratio"], 1 / 6.0)
-            return {"hrf": g["hrf"].get(), "peak": peak, "undershoot": under, "ratio": ratio,
-                    "derivatives": g["der"].get(), "drift_cutoff": num(g["drift"], 128.0),
+            block = hrf_option(g["hrf"].get()) == "none"
+            return {"hrf": hrf_option(g["hrf"].get()), "peak": peak, "undershoot": under, "ratio": ratio,
+                    "derivatives": "none" if block else g["der"].get(), "drift_cutoff": num(g["drift"], 128.0),
                     "ar1": g_ar1.get(), "threshold": num(g["thr"], 0.0), "cmap": g["cmap"].get(),
                     "contrasts": cons, "tr": ctl.tr, "layers": layers}
 
@@ -1933,14 +2063,20 @@ class FmriViewerHook:
         for k in ("hrf", "peak", "under", "ratio", "der", "drift"):
             g[k].trace_add("write", refresh_model)
         g_ar1.trace_add("write", refresh_model)
-        action(gf, 3, "Run GLM", lambda: guarded(lambda: ctl.run_glm(glm_opts())), has_events)
+        glm_hint = tk.StringVar(value="")
+        action(gf, 3, "Run GLM", lambda: guarded(lambda: ctl.run_glm(glm_opts())), has_events, hint=glm_hint)
 
         lyf = frame(gf, "Show as layer (all maps are computed and saved)", 5)
         layer_box = ttk.Frame(lyf)
         layer_box.grid(row=0, column=0, columnspan=4, sticky="ew")
         layer_vars: Dict[str, Any] = {}
         entry(lyf, "threshold |z|", g["thr"], 1, 0, 6)
-        entry(lyf, "colour map", g["cmap"], 1, 2, 8)
+        ttk.Label(lyf, text="colour map").grid(row=1, column=2, sticky="w", **PAD)
+        cmaps = layer_cmaps(app)
+        if g["cmap"].get() not in cmaps:
+            g["cmap"].set(cmaps[0])
+        ttk.Combobox(lyf, textvariable=g["cmap"], values=cmaps, width=8, state="readonly").grid(
+            row=1, column=3, sticky="w", **PAD)
 
         def chosen_layers() -> List[str]:
             return [k for k, v in layer_vars.items() if v.get()]
@@ -2109,9 +2245,51 @@ class FmriViewerHook:
             lbl.image = img  # keep a reference
             lbl.pack()
 
+        # ---- high-pass clarity
+        def pp_cutoff_seconds() -> Optional[float]:
+            filt, val = pp["filt"].get(), num(pp["cutoff"], 0.0)
+            if filt == "high-pass" and val > 0:
+                return val if pp["unit"].get() == "s" else 1.0 / val
+            if filt == "band-pass" and num(pp["low"], 0.0) > 0:
+                return 1.0 / num(pp["low"], 0.0)
+            return None
+
+        def refresh_hp(*_a: Any, status: bool = True) -> None:
+            cycles = ctl.task_cycles()
+            pp_conv.set(cutoff_other_unit(num(pp["cutoff"], 0.0), pp["unit"].get()))
+            w1 = highpass_warning(pp_cutoff_seconds(), cycles)
+            pp_warn.set(w1 or "")
+            dv = num(g["drift"], 0.0)
+            g_conv.set(cutoff_other_unit(dv, "s"))
+            w2 = highpass_warning(dv if dv > 0 else None, cycles)
+            lines = []
+            applied = ctl.applied_highpass()
+            if applied:
+                lines.append("data already high-passed at %g s (drift regressors are optional)" % applied)
+            if w2:
+                lines.append(w2)
+            g_drift_hint.set("\n".join(lines))
+            if status and (w1 or w2):
+                status_var.set(w1 or w2)
+
+        for var_ in (pp["cutoff"], pp["unit"], pp["filt"], pp["low"], g["drift"]):
+            var_.trace_add("write", refresh_hp)
+
+        root.fmri_vars = {  # type: ignore[attr-defined]  # exposed for tests
+            "avg_hint": avg_hint, "avg_result": avg_var, "glm_hint": glm_hint, "pp_hint": pp_hint,
+            "pp_cutoff_conv": pp_conv, "pp_warning": pp_warn, "drift_conv": g_conv,
+            "drift_hint": g_drift_hint, "status": status_var, "hrf": g["hrf"], "derivatives": g["der"],
+            "cmap": g["cmap"], "pp": pp, "glm": g, "avg_glm_button": avg_glm_btn,
+            "hrf_fields": hrf_fields, "reset_button": reset_btn, "derivatives_box": der_box}
+        root.fmri_glm_opts = glm_opts  # type: ignore[attr-defined]
+
         # ---- wiring
         def refresh_progress() -> None:
             running = bool(ctl.running)
+            no_ev = not has_events()
+            avg_hint.set("Average needs events (Paradigm, task analysis only)." if no_ev else "")
+            glm_hint.set("GLM needs events (Paradigm, task analysis only)." if no_ev else "")
+            avg_glm_btn.state(["!disabled"] if (ctl.averaged is not None and not running) else ["disabled"])
             label, frac = ctl.progress
             for bar, var, cancel in prog_widgets:
                 bar.configure(value=100.0 * frac if running else 0.0)
@@ -2134,11 +2312,14 @@ class FmriViewerHook:
                 shift_var.set("")
             a = ctl.averaged
             if a is not None:
-                avg_var.set("%d events averaged, %d skipped; frames = time from -%g to +%g s"
+                avg_var.set("%d events averaged, %d skipped, window -%g..+%g s"
                             % (a["n_events"], a["n_skipped"], a["pre"], a["post"]))
+            else:
+                avg_var.set("")
             if ctl.pipeline_record and ctl.preprocessed is not None:
                 pp_res.set("Preprocessed: " + ", ".join(st["name"] for st in ctl.pipeline_record))
             refresh_model()
+            refresh_hp(status=False)
 
         def on_tab_changed(_e: Any = None) -> None:
             try:
@@ -2190,6 +2371,8 @@ class FmriViewerHook:
                 view_box.configure(values=tuple(ctl.rest_view_names()))
             if what == "qc":
                 draw_qc()
+            if what in ("events", "data", "tr", "source"):
+                refresh_hp()
             refresh_progress()
 
         ctl.on_change = on_change
@@ -2204,6 +2387,8 @@ class FmriViewerHook:
                 pass  # widget destroyed
 
         refresh_model()
+        refresh_hp(status=False)
+        on_hrf()
         refresh_progress()
         ctl.attach()
         root.bind("<Destroy>", lambda e: ctl.detach() if e.widget is root else None)
