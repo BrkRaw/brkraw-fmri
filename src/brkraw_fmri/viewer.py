@@ -3946,46 +3946,6 @@ class FmriViewerHook:
         mk.grid(row=3, column=0, columnspan=5, sticky="w")
         mask_var, mask_val = tk.StringVar(value=MASK_AUTO), tk.StringVar(value="")
         labels_var = tk.StringVar(value=LABELS_NONE)
-        ttk.Label(mk, text="Mask").pack(side="left", **PAD)
-        mask_box = ttk.Combobox(mk, textvariable=mask_var, values=(MASK_AUTO, MASK_FILE), width=18,
-                                state="readonly", postcommand=lambda: refresh_mask_lists())
-        mask_box.pack(side="left", **PAD)
-        ttk.Label(mk, text="label").pack(side="left", **PAD)
-        ttk.Entry(mk, textvariable=mask_val, width=5).pack(side="left", **PAD)
-        ttk.Label(mk, text="Labels").pack(side="left", **PAD)
-        labels_box = ttk.Combobox(mk, textvariable=labels_var, values=(LABELS_NONE, MASK_FILE), width=18,
-                                  state="readonly", postcommand=lambda: refresh_mask_lists())
-        labels_box.pack(side="left", **PAD)
-        mask_tip = ("Mask: GLM, Resting state and QC run only inside it; saved maps are 0 outside, layers are NaN "
-                    "outside. Average uses the full image unless a mask is set (then voxels outside are NaN). "
-                    "label: empty = every non-zero voxel of the layer, a number = only that label value.")
-        mask_help = ttk.Label(mk, text="(?)")
-        mask_help.pack(side="left", **PAD)
-        tip_win: List[Any] = []
-
-        def tip_show(e: Any) -> None:
-            tip_hide()
-            w = tk.Toplevel(mask_help)
-            w.wm_overrideredirect(True)
-            w.wm_geometry("+%d+%d" % (e.x_root + 12, e.y_root + 12))
-            ttk.Label(w, text=mask_tip, wraplength=360, justify="left", relief="solid", padding=4).pack()
-            tip_win.append(w)
-
-        def tip_hide(_e: Any = None) -> None:
-            while tip_win:
-                tip_win.pop().destroy()
-
-        mask_help.bind("<Enter>", tip_show)
-        mask_help.bind("<Leave>", tip_hide)
-        mask_help.tooltip_text = mask_tip  # type: ignore[attr-defined]
-        restrict_text = tk.StringVar(value="restrict to mask: %s" % MASK_AUTO)
-
-        def sync_restrict_text(*_a: Any) -> None:
-            name = mask_var.get()
-            restrict_text.set("restrict to mask: %s" % (ctl.mask_text() if name == MASK_FILE else name))
-
-        mask_var.trace_add("write", sync_restrict_text)
-
         def _tooltip(widget: Any, text: str) -> None:
             wins: List[Any] = []
 
@@ -4006,16 +3966,49 @@ class FmriViewerHook:
             widget.bind("<Leave>", hide)
             widget.tooltip_text = text
 
+        mask_help = ttk.Label(mk, text="Mask")
+        mask_help.pack(side="left", **PAD)
+        mask_box = ttk.Combobox(mk, textvariable=mask_var, values=(MASK_AUTO, MASK_FILE), width=18,
+                                state="readonly", postcommand=lambda: refresh_mask_lists())
+        mask_box.pack(side="left", **PAD)
+        mask_value_lbl = ttk.Label(mk, text="Mask value")
+        mask_value_lbl.pack(side="left", **PAD)
+        ttk.Entry(mk, textvariable=mask_val, width=5).pack(side="left", **PAD)
+        atlas_lbl = ttk.Label(mk, text="Atlas (ROIs)")
+        atlas_lbl.pack(side="left", **PAD)
+        labels_box = ttk.Combobox(mk, textvariable=labels_var, values=(LABELS_NONE, MASK_FILE), width=18,
+                                  state="readonly", postcommand=lambda: refresh_mask_lists())
+        labels_box.pack(side="left", **PAD)
+        _tooltip(mask_help, "GLM, Resting state and QC run only inside the mask; saved maps are 0 outside. "
+                 "auto (intensity) builds one from the signal; a file or a label layer can be chosen.")
+        _tooltip(mask_value_lbl, "With a label layer as Mask: empty = every non-zero voxel, "
+                 "a number = only that label value.")
+        _tooltip(atlas_lbl, "A label volume for region-wise work (FC between regions, ROI time series and "
+                 "averages, label seeds). It does not restrict the analysis like Mask.")
+        restrict_text = tk.StringVar(value="restrict to mask: %s" % MASK_AUTO)
+
+        def sync_restrict_text(*_a: Any) -> None:
+            name = mask_var.get()
+            restrict_text.set("restrict to mask: %s" % (ctl.mask_text() if name == MASK_FILE else name))
+
+        mask_var.trace_add("write", sync_restrict_text)
+
         marker_var = tk.StringVar(value="bands")
-        ttk.Label(mk, text="Plot markers").pack(side="left", **PAD)
+        marker_lbl = ttk.Label(mk, text="Plot markers")
+        marker_lbl.pack(side="left", **PAD)
         marker_box = ttk.Combobox(mk, textvariable=marker_var, values=MARKER_MODES, width=8, state="readonly")
         marker_box.pack(side="left", **PAD)
+        _tooltip(marker_lbl, "How paradigm events are drawn on time-series and motion plots: bands = event spans "
+                 "(onset..onset+duration), lines = onset lines, off = none.")
         marker_box.bind("<<ComboboxSelected>>", lambda e: guarded(lambda: ctl.set_marker_mode(marker_var.get())))
         ttk.Label(top, text="View").grid(row=2, column=0, sticky="w", **PAD)
         data_box = ttk.Combobox(top, textvariable=data_var, values=("Raw",), width=18, state="readonly")
         data_box.grid(row=2, column=1, columnspan=2, sticky="w", **PAD)
         data_box.bind("<<ComboboxSelected>>", lambda e: guarded(lambda: ctl.select_data(data_var.get())))
-        save_btn = ttk.Button(top, text="Save results", command=lambda: guarded(ctl.save))
+        save_btn = ttk.Button(top, text="Save all results...", command=lambda: guarded(ctl.save))
+        _tooltip(save_btn, "Writes every finished result to the Convert tab's output folder: GLM maps (all, not only "
+                 "the shown one), resting-state maps and FC tables (fc_matrix.csv, fc_timeseries.csv, fc_matrix.json), "
+                 "QC maps, qc.json and motion.tsv, and averages (average.tsv). Asks before overwriting.")
         save_btn.grid(row=2, column=3, columnspan=2, sticky="w", **PAD)
         # bottom bar (fixed, shared by every sub-tab): packed before the notebook so it keeps the bottom edge
         bottom = ttk.Frame(root)
@@ -5420,7 +5413,8 @@ class FmriViewerHook:
             "show_clusters": show_cl_btn, "find_clusters_button": find_btn, "apply_button": apply_btn,
             "apply": apply_layers, "threshold_entry": thr_entry, "map_rows": row_vars, "map_table": map_table,
             "time_plot_frame": tpf, "plot_button": plot_btn, "results_canvas": lambda: rp.tab_canvas,
-            "results_tab": rp.tab_outer, "mask_tooltip": mask_help, "shared_bar": shared_bar,
+            "results_tab": rp.tab_outer, "mask_tooltip": mask_help, "mask_value_label": mask_value_lbl, "atlas_label": atlas_lbl,
+            "marker_label": marker_lbl, "save_button": save_btn, "shared_bar": shared_bar,
             "shared_run": shared_run, "shared_cancel": shared_cancel, "log_button": log_btn,
             "bottom_bar": bottom, "hint": hint_var, "tab_row_widget": nb, "tab_scroll": tab_scroll,
             "results_hint": res_hint_label, "results_hint_text": res_hint, "results_body": results_frame, "contrast": cl_con, "map": cl_map,

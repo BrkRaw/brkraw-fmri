@@ -339,7 +339,7 @@ def test_layout_average_data_on_top_and_one_mask_row(tmp_path):
         tab.pack()
         v = tab.fmri_vars
         root.update()
-        # Mask, label, Labels and Plot markers share one row
+        # Mask, Mask value, Atlas and Plot markers share one row
         assert v["marker_box"].master is v["mask_box"].master
         top = v["mask_box"].master.master
         assert top.grid_slaves(row=4) == []
