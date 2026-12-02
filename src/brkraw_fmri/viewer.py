@@ -3036,7 +3036,7 @@ class FmriViewerHook:
             "contrasts_box": ctext, "contrasts_text": ct_get, "cluster_tree": ctree, "results_tab": rp,
             "results_hint": res_hint_label, "results_body": results_frame, "contrast": cl_con, "map": cl_map,
             "tp_source": tp_src, "tp_number": tp_idx, "tp_box": tp_box, "find_clusters": find_clusters_gui,
-            "run_glm": run_glm_gui, "notebook": nb}
+            "run_glm": run_glm_gui, "notebook": nb, "min_size": cl_min}
         root.fmri_glm_opts = glm_opts  # type: ignore[attr-defined]
 
         # ---- wiring

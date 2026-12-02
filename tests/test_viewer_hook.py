@@ -1428,6 +1428,7 @@ def test_results_tab_default_contrasts_and_cluster_table_in_tk(tmp_path):
         assert v["notebook"].select() == str(v["results_tab"])
         assert v["contrast"].get() == "stim"
         v["map"].set("z")
+        v["min_size"].set("1")  # the fixture activation is a single voxel, below the default 5
         v["find_clusters"]()
         ctl.wait()
         root.update()
