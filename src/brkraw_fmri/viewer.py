@@ -233,6 +233,16 @@ def compute_averages(ts: np.ndarray, events: Sequence[Row], tr: float, opts: Dic
 
 
 # --------------------------------------------------------------------------- controller
+def check_events_in_run(events: Sequence[Row], n_volumes: int, tr: float) -> None:
+    """Refuse an event outside the run (this also leaves no condition without an event inside)."""
+    total = float(n_volumes) * float(tr)
+    for r in events:
+        onset = float(r["onset"])
+        if onset < 0 or onset >= total:
+            raise ValueError("onset %g s is outside the run (%d volumes x %g s = %g s)"
+                             % (onset, n_volumes, tr, total))
+
+
 class FmriController:
     """Everything the tab does, independent of Tk (``app`` supplies ``viewer_api``)."""
 
@@ -253,6 +263,7 @@ class FmriController:
         self.average_title = ""
         self.pipeline_record: List[dict] = []
         self._affine: Optional[np.ndarray] = None
+        self._series: Optional[Tuple[Any, np.ndarray, np.ndarray]] = None  # (key, data, affine)
         self.nifti_path: Optional[Path] = None
         self.mask_path: Optional[Path] = None
         self._mask: Optional[np.ndarray] = None
@@ -340,15 +351,43 @@ class FmriController:
     def _ijk(self) -> Tuple[int, int, int]:
         return tuple(int(v) for v in self.api.view.crosshair)  # type: ignore[return-value]
 
+    def _series_key(self) -> Any:
+        api = self.api
+        if self.external:
+            return ("external", getattr(api, "scan_id", None))
+        return (getattr(api, "scan_id", None), getattr(api, "reco_id", None))
+
     def image(self) -> Tuple[np.ndarray, np.ndarray]:
-        """The shown image as (4D array, affine); a 3D image or a missing one is refused."""
-        data, affine = self.layers.get_image(copy=False)
+        """The shown scan as (4D array, affine): the full series when the viewer offers it."""
+        api = self.api
+        get_series = getattr(api, "get_series", None)
+        if callable(get_series):
+            key = self._series_key()
+            if self._series is None or self._series[0] != key:
+                sdata, saffine = get_series()
+                self._series = (key, np.asarray(sdata), np.asarray(saffine, dtype=float))
+            data, affine = self._series[1], self._series[2]
+        else:
+            data, affine = self.layers.get_image(copy=False)
+            if np.ndim(data) == 3:
+                raise ValueError("the shown scan is one frame: update brkraw-viewer to 0.5.0b4 or later "
+                                 "(viewer_api.get_series) or open a 4D NIfTI")
         if np.ndim(data) != 4:
             raise ValueError("image: got %dD, expected a 4D scan" % np.ndim(data))
         if self._mask is not None and self._mask.shape == tuple(np.shape(data)[:3]):
             data = data * self._mask[..., None]
         self._affine = np.asarray(affine, dtype=float)
         return data, self._affine
+
+    def sync_tr(self) -> None:
+        """Take the shown scan's repetition time from the viewer when it has one."""
+        try:
+            tr = getattr(self.api, "repetition_time", None)
+        except Exception:  # noqa: BLE001
+            return
+        if isinstance(tr, (int, float)) and not isinstance(tr, bool) and tr > 0:
+            self.tr = float(tr)
+            self.on_change("tr")
 
     def _done_status(self, text: str) -> None:
         self.set_status(text)
@@ -415,6 +454,9 @@ class FmriController:
             return
         self._tokens.append(ev.subscribe("crosshair_changed", self._on_crosshair))
         self._tokens.append(ev.subscribe("viewer_invalidated", self._on_invalidated))
+        for name in ("scan_changed", "external_opened", "external_closed"):
+            self._tokens.append(ev.subscribe(name, self._on_scan))
+        self.sync_tr()
 
     def detach(self) -> None:
         ev = getattr(getattr(self.app, "viewer_api", None), "events", None)
@@ -428,7 +470,12 @@ class FmriController:
     def _on_crosshair(self, **kwargs: Any) -> None:
         self.on_change("crosshair")
 
+    def _on_scan(self, **kwargs: Any) -> None:
+        self._series = None
+        self.sync_tr()
+
     def _on_invalidated(self, **kwargs: Any) -> None:
+        self._series = None
         self.layer_ids = []  # the viewer drops grid-bound layers itself
         self._affine = None
         self.on_change("invalidated")
@@ -481,6 +528,7 @@ class FmriController:
         data, _ = self.image()
         events = [dict(r) for r in self.events]
         tr = float(opts.get("tr", self.tr))
+        check_events_in_run(events, int(np.shape(data)[3]), tr)
         cmap, alpha = str(opts.get("cmap", "hot")), float(opts.get("alpha", 0.7))
 
         def done(maps: List[Result]) -> None:
@@ -1075,6 +1123,8 @@ class FmriViewerHook:
                         status_var.set("error: %s" % exc)
                         return
                 draw_avg()
+            if what == "tr":
+                tr_var.set("%g" % ctl.tr)
             if what == "qc":
                 draw_qc()
             if what == "events":
