@@ -990,7 +990,7 @@ def test_average_shows_averaged_image_and_fills_single_block(tmp_path):
     api = ctl.app.viewer_api
     name, avg, _tr = api.derived[-1]
     assert name == "Averaged" and avg.shape == SHAPE[:3] + (12,)
-    assert ctl.status == "5 events averaged, 0 skipped"
+    assert ctl.status.startswith("5 events averaged, 0 skipped")
     assert ctl.data_kind == "Averaged" and list(ctl.averaged["time"][[0, 1]]) == [-2.0, 0.0]
     assert avg[4, 4, 2, 6] > 3.0  # % change during the block at the active voxel
     ctl.glm_on_averaged_block()

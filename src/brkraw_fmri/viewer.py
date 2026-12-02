@@ -840,7 +840,7 @@ class FmriController:
         if label.startswith("Preprocessed"):
             data, record = self._read_cached_preprocessed(path)
             self.preprocessed = data
-            self._pp_key = path.stem.split(_, 1)[1]
+            self._pp_key = path.stem.split("_", 1)[1]
             self.pipeline_record = record
             self.discarded = sum(int(st["n"]) for st in record if st["name"] == "discard")
             self.averaged = None
