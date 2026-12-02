@@ -1,3 +1,36 @@
+# Release v0.1.0b4
+
+Fourth beta of brkraw-fmri. Published to TestPyPI.
+
+## Requirements
+
+- brkraw >= 0.6.1rc2, < 0.7 (unchanged)
+- Optional viewer tab: `pip install "brkraw-fmri[viewer]"` (needs brkraw-viewer >= 0.5.0b6, for plot markers)
+- Optional QC report: `pip install "brkraw-fmri[report]"` (matplotlib)
+- Optional brain mask: install niseg and its models in the same environment
+
+## Changes since 0.1.0b3
+
+fMRI tab:
+
+- The GLM tab is split into **GLM model** (design, HRF, contrasts) and **GLM results** (maps, clusters).
+  Default contrasts are filled in from the events.
+- Clusters: one shared threshold and the GLM mask; a table with p (FWE); go to peak or centroid; readable
+  names (R1 / C1 / label #n). The minimum cluster size is set automatically by a Monte Carlo cluster-extent
+  FWE test (p < 0.05), or typed by hand.
+- The input data is chosen per action (Average, GLM, Resting state, QC). The GLM on Averaged data is set up
+  automatically. The top selector is now named "View".
+- Preprocess has a Normalise step: none, grand-mean, % signal change or z-score.
+- Motion corrected data is kept and cached. Motion parameter and FD plots are added.
+- QC report as PDF or PNG (`brkraw-fmri[report]`).
+- Plots show the SEM image of averages and the SEM across events, and event markers.
+- New **Brain mask** sub-tab: uses the niseg Python API when niseg is installed in the same environment
+  (model and device are chosen in the tab; the tab is disabled with an install hint otherwise), with mask QC
+  (volume, components, largest component fraction).
+- File cache is now `<brkraw cache>/fmri/<data>_<proc>.npy`.
+
+Packaging: version 0.1.0b4; viewer extra requires brkraw-viewer >= 0.5.0b6; the report extra is unchanged.
+
 # Release v0.1.0b3
 
 Third beta of brkraw-fmri. Published to TestPyPI.
