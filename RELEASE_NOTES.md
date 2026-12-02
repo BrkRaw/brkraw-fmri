@@ -1,3 +1,32 @@
+# Release v0.1.0b6
+
+Sixth beta of brkraw-fmri.
+
+## Requirements
+
+- brkraw >= 0.6.1rc2, < 0.7 (unchanged)
+- Optional viewer tab: `pip install "brkraw-fmri[viewer]"` (needs brkraw-viewer >= 0.5.0b8, for the shared Log window)
+- Optional QC report: `pip install "brkraw-fmri[report]"` (matplotlib)
+- Optional brain mask: install niseg and its models in the same environment
+
+## Changes since 0.1.0b5
+
+fMRI tab:
+
+- GLM maps are NaN outside the mask and below the threshold for every map kind (WI-0213).
+- Fixed tab layout: pinned tab row, shared bottom progress bar and a Log button that opens the viewer's shared
+  Log window (needs brkraw-viewer >= 0.5.0b8; hidden otherwise) (WI-0216).
+- Weighted preprocessing progress bar (WI-0214).
+- GLM results sub-tabs Display / Layers / Clusters, Apply with threshold, and a Maps table whose Show adds or
+  removes layers (WI-0218).
+- Resting state layout: whole-brain maps (ALFF, fALFF, ReHo, FC strength) first, Seed FC section, restrict to
+  mask; results table Show | Map | Colour map | Min | Max | Auto | Sym; Show adds or removes "RS ..." layers,
+  Calculate adds the first metric only (WI-0219).
+- tSNR in the QC sub-tab: summary line, histogram, QC maps table and QC tSNR/mean/SD layers (WI-0220).
+- Default condition name is "event" instead of "block" (WI-0221).
+
+---
+
 # Release v0.1.0b5
 
 Fifth beta of brkraw-fmri.

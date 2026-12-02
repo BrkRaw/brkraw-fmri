@@ -7,14 +7,21 @@ line; the viewer keeps running.
 
 ## Top bar
 
-One row holds the TR (s) field with a **Use** button, the **View** selector (Raw, Preprocessed, Averaged;
-what is shown in the viewer), the action buttons, a progress indicator and **Cancel**, which stops the running job. The volume TR is
+The tab row is pinned at the top of the tab. One row holds the TR (s) field with a **Use** button, the **View** selector (Raw, Preprocessed, Averaged;
+what is shown in the viewer) and the action buttons. The volume TR is
 entered by the user and is not filled in automatically, because header TR values can be per excitation;
 **Use** copies the header value, so check it before you run an analysis. **Save results** writes what is
 shown (see [Save](#save)).
 
 Sub-tabs, in order: **Preprocess**, **Brain mask**, **Paradigm**, **Average**, **GLM model**,
 **GLM results**, **Resting state**, **QC**.
+
+## Bottom bar
+
+A bottom bar shared by all sub-tabs holds the progress bar, the status text, **Run**, **Cancel** (stops the
+running job) and **Log**. **Log** opens the viewer's shared Log window; it needs brkraw-viewer >= 0.5.0b8 and
+is hidden with older viewers. The preprocessing progress bar is weighted by the cost of each step, so it
+advances evenly through the whole pipeline.
 
 Each analysis action (Average, GLM, Resting state, QC) has its own **Input data** choice, so the data an
 action reads does not depend on the View selector. The GLM on Averaged data is set up automatically.
@@ -48,7 +55,7 @@ the number of connected components and the fraction of the largest component.
 ## Paradigm
 
 The event table (`onset`, `duration`, `trial_type`). Add or remove rows, **Generate blocks** (first onset,
-on, off, repeats, condition), **Load events.tsv**, **Save events.tsv**.
+on, off, repeats, condition; the default condition name is `event`), **Load events.tsv**, **Save events.tsv**.
 
 ## Average
 
@@ -67,7 +74,10 @@ model.
 
 ## GLM results
 
-Maps and clusters of the last GLM run. Clusters use one shared threshold and the GLM mask. The cluster
+Maps and clusters of the last GLM run, in three sub-tabs: **Display**, **Layers** and **Clusters**.
+**Apply** applies the display threshold. The **Maps** table lists the maps; **Show** adds or removes the
+map's layer in the viewer. Every map kind is NaN outside the mask and below the threshold, so those voxels
+are transparent. Clusters use one shared threshold and the GLM mask. The cluster
 table lists size, peak and p (FWE), and **go to peak** or **go to centroid** moves the crosshair. Clusters
 are named R1 / C1 (region and cluster), or by their label as `label #n`. The minimum cluster size is set
 automatically by a Monte Carlo cluster-extent test (FWE p < 0.05), or you can type a size.
@@ -79,13 +89,18 @@ without refitting. Colour maps come from the viewer; **jet** needs brkraw-viewer
 
 ## Resting state
 
-Calculation only: results are opened from a **View** list, as in brkraw-dti. Metrics are ALFF, fALFF,
-ReHo, FC strength and seed FC. **Mask**, **Labels** and the seed are taken from the viewer's label
-layers.
+The whole-brain maps come first (ALFF, fALFF, ReHo, FC strength), then the **Seed FC** section. An option
+restricts the calculation to the mask. **Mask**, **Labels** and the seed are taken from the viewer's label
+layers. **Calculate** computes the first metric only.
+
+The results table has the columns **Show**, **Map**, **Colour map**, **Min**, **Max**, **Auto** and **Sym**.
+As in GLM results, **Show** adds or removes an "RS ..." layer for the map.
 
 ## QC
 
-FD radius, **Run QC** (FD and DVARS traces, spikes, tSNR/mean/SD maps, summary) and **Carpet**.
+FD radius, **Run QC** (FD and DVARS traces, spikes, summary) and **Carpet**. The temporal SNR (tSNR) is
+reported in a summary line and a histogram, and the QC maps table lists the tSNR, mean and SD maps; each
+can be shown as a "QC tSNR", "QC mean" or "QC SD" layer.
 Motion parameters can be loaded from a file.
 
 **QC report** writes a PDF or PNG report of the QC results; it needs matplotlib
