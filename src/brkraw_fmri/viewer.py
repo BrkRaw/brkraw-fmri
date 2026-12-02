@@ -283,7 +283,7 @@ def compute_qc(data: np.ndarray, motion: Optional[np.ndarray], opts: Dict[str, A
     return {
         "motion": motion, "fd": fd, "dvars": dv, "spikes": np.flatnonzero(flags).tolist(), "summary": summary,
         "carpet": qc.carpet(data, mask),
-        "maps": maps,
+        "maps": maps, "mask": mask,
     }
 
 
@@ -620,6 +620,10 @@ class FmriController:
         self.rest_masks: Dict[str, Optional[np.ndarray]] = {}  # metric key -> mask it was restricted to
         self.rest_names: Dict[str, str] = {}  # metric key -> layer name
         self.rest_visible: Optional[str] = None  # the metric whose result is the visible one
+        self.qc_layers: Dict[str, str] = {}  # QC map key -> layer id of its "QC ..." overlay
+        self.qc_style: Dict[str, Dict[str, Any]] = {}  # QC map key -> show, cmap, vmin, vmax, auto, sym
+        self.qc_visible: Optional[str] = None  # the QC map that is the shown one
+        self.qc_mask_name = ""
         self.fc_result: Optional[Dict[str, Any]] = None
         self.derived_layer: Optional[str] = None
         self.layer_tags: Dict[str, Any] = {}
@@ -845,6 +849,7 @@ class FmriController:
         self.map_styles, self.glm_labels = {}, {}
         self.cluster_table, self.cluster_labels, self.cluster_info = [], None, {}
         self.qc_result = None
+        self.qc_style, self.qc_visible = {}, None
         self.pipeline_record = []
         self.on_change("data")
         if had:
@@ -1402,12 +1407,13 @@ class FmriController:
     def remove_tab_layers(self) -> None:
         """Remove every layer this tab added (GLM maps, QC maps, clusters); others stay."""
         ids = list(self.map_layers.values()) + list(self.layer_ids) + list(self.layer_tags)
-        ids += list(self.rest_layers.values())
+        ids += list(self.rest_layers.values()) + list(self.qc_layers.values())
         ids += [x for x in (self.cluster_layer, self.derived_layer, self.niseg_layer) if x]
         for lid in dict.fromkeys(ids):
             self.remove_layer(lid)
         self.map_layers = {}
         self.rest_layers = {}
+        self.qc_layers = {}
         self.layer_ids = []
         self.cluster_layer = None
         self.derived_layer = None
@@ -3276,11 +3282,153 @@ class FmriController:
             if res.get("motion_estimated"):
                 self.estimated_motion = res["motion"]
             self.qc_result = res
-            self._replace_layers(res["maps"], "QC", cmap, alpha)
+            self.qc_mask_name = self.mask_text()
+            self.qc_cmap = cmap
+            for key in self.QC_KEYS:
+                self.remove_layer(self.qc_layers.pop(key, None))
+                self.qc_style[key] = self._qc_default_style()
+            self.layer_ids = []
+            self.qc_select("tsnr")
+            line = self.qc_tsnr_line()
             self._done_status("QC done: %d spikes" % len(res["spikes"]))
+            if line:
+                self.log(line)
             self.on_change("qc")
 
         return self.job("QC", job, done)
+
+    # ---- QC map layers
+    QC_KEYS = ("tsnr", "mean", "std")
+    QC_LAYER = {"tsnr": "QC tSNR", "mean": "QC mean", "std": "QC SD"}
+    QC_ROW = {"tsnr": "tSNR", "mean": "mean", "std": "SD"}
+    qc_cmap = "viridis"
+
+    def qc_keys(self) -> List[str]:
+        """The QC maps in table order (none before Run QC)."""
+        if self.qc_result is None:
+            return []
+        have = {m[0] for m in self.qc_result["maps"]}
+        return [k for k in self.QC_KEYS if k in have]
+
+    def _qc_default_style(self) -> Dict[str, Any]:
+        cmaps = layer_cmaps(self.app)
+        cm = self.qc_cmap if self.qc_cmap in cmaps else cmaps[0]
+        return {"show": False, "cmap": cm, "vmin": None, "vmax": None, "auto": True, "sym": False}
+
+    def qc_volume(self, key: str) -> np.ndarray:
+        """A QC map as drawn: NaN outside the analysis mask (saved maps keep their values)."""
+        res = self.qc_result
+        vol = np.array(next(m[2] for m in res["maps"] if m[0] == key), dtype=np.float32)
+        m = res.get("mask")
+        if m is not None and np.shape(m) == vol.shape:
+            vol[~np.asarray(m, dtype=bool)] = np.nan
+        return vol
+
+    def qc_tsnr_values(self) -> np.ndarray:
+        """tSNR values inside the analysis mask."""
+        if self.qc_result is None:
+            return np.zeros(0)
+        v = self.qc_volume("tsnr").ravel()
+        return v[np.isfinite(v)].astype(float)
+
+    def qc_tsnr_line(self) -> str:
+        """``tSNR (inside <mask>): mean X, median Y, 5th-95th percentile A-B`` (empty before Run QC)."""
+        res = self.qc_result
+        if res is None:
+            return ""
+        s = res["summary"]
+        v = self.qc_tsnr_values()
+        lo, hi = (np.percentile(v, [5, 95]) if v.size else (0.0, 0.0))
+        return "tSNR (inside %s): mean %.4g, median %.4g, 5th-95th percentile %.4g-%.4g" % (
+            self.qc_mask_name or MASK_AUTO, s["tsnr_mean"], s["tsnr_median"], lo, hi)
+
+    def _qc_window(self, key: str) -> Optional[Tuple[float, float]]:
+        st = self.qc_style[key]
+        if st["auto"]:
+            vals = self.qc_volume(key).ravel()
+            vals = vals[np.isfinite(vals)]
+            if vals.size == 0:
+                return None
+            lo, hi = (float(v) for v in np.percentile(vals, [1, 99]))
+        else:
+            lo, hi = float(st["vmin"]), float(st["vmax"])
+        if st["sym"]:
+            m = max(abs(lo), abs(hi))
+            lo, hi = -m, m
+        if st["auto"] or st["sym"]:
+            st["vmin"], st["vmax"] = lo, hi
+        return (lo, hi) if hi > lo else None
+
+    def _qc_add(self, key: str) -> str:
+        st = self.qc_style[key]
+        affine = self._affine if self._affine is not None else self.raw_image()[1]
+        fields: Dict[str, Any] = {"name": self.QC_LAYER[key], "kind": "image", "cmap": st["cmap"], "alpha": 0.8}
+        window = self._qc_window(key)
+        if window is not None:
+            fields["window"] = window
+        lid = self.add_tagged(self.qc_volume(key), affine, **fields)
+        self.qc_layers[key] = lid
+        self.layer_ids = list(self.qc_layers.values())
+        return lid
+
+    def _qc_apply(self, key: str) -> None:
+        st = self.qc_style[key]
+        lid = self.qc_layers.get(key)
+        if not st["show"]:
+            if lid is not None:
+                self.remove_layer(self.qc_layers.pop(key, None))
+                self.layer_ids = list(self.qc_layers.values())
+            return
+        if lid is None:
+            self._qc_add(key)
+            return
+        self._rest_set_layer(lid, cmap=st["cmap"], window=self._qc_window(key))
+
+    def qc_set(self, key: str, **style: Any) -> None:
+        """Change one QC map's layer at once: show, cmap, vmin, vmax, auto, sym."""
+        if key not in self.qc_keys():
+            raise ValueError("QC maps: got %r, expected one of %s" % (key, ", ".join(self.qc_keys())))
+        new = dict(self.qc_style[key])
+        for k, v in style.items():
+            if k not in new:
+                raise ValueError("style: got %r, expected one of %s" % (k, ", ".join(sorted(new))))
+            new[k] = v
+        if ("vmin" in style or "vmax" in style) and "auto" not in style:
+            new["auto"] = False
+        if not new["auto"]:
+            try:
+                new["vmin"], new["vmax"] = self.check_range(new["vmin"], new["vmax"])
+            except ValueError as exc:
+                self.set_status(str(exc))
+                self.on_change("qc_style")
+                return
+        self.qc_style[key] = new
+        if style.get("show"):
+            self.qc_visible = key
+        self._qc_apply(key)
+        self.on_change("qc_style")
+
+    def qc_select(self, key: str) -> None:
+        """Show one QC map: raised to the top and selected in the Layers list; other QC layers are hidden."""
+        if key not in self.qc_keys():
+            raise ValueError("QC maps: got %r, expected one of %s" % (key, ", ".join(self.qc_keys())))
+        for other in self.qc_keys():
+            if other != key and self.qc_style[other]["show"]:
+                self.qc_style[other]["show"] = False
+                self._qc_apply(other)
+        self.qc_style[key]["show"] = True
+        self.remove_layer(self.qc_layers.pop(key, None))
+        lid = self._qc_add(key)
+        self.qc_visible = key
+        for src in (self.api, self.layers):
+            pick = getattr(src, "select_layer", None)
+            if callable(pick):
+                try:
+                    pick(lid)
+                except Exception:  # noqa: BLE001 - selection is a convenience
+                    continue
+                break
+        self.on_change("qc_style")
 
     # ---- motion parameters view
     def motion_params(self) -> Optional[np.ndarray]:
@@ -3498,6 +3646,20 @@ class FmriController:
 
 
 # --------------------------------------------------------------------------- Tk widgets
+def _hist_plot(canvas: Any, values: np.ndarray, title: str, mean: Optional[float] = None, bins: int = 40) -> None:
+    """Histogram of ``values`` on a Tk canvas through the line-plot helper (a step outline; the mean marked)."""
+    v = np.asarray(values, dtype=float)
+    v = v[np.isfinite(v)]
+    if v.size == 0:
+        _line_plot(canvas, [], "%s: no values" % title)
+        return
+    counts, edges = np.histogram(v, bins=bins)
+    xs = np.repeat(edges, 2)[1:-1]
+    ys = np.repeat(counts, 2).astype(float)
+    _line_plot(canvas, [(xs, ys, None, _COLOURS[0])], "%s histogram (n=%d)" % (title, v.size),
+               [float(mean)] if mean is not None else ())
+
+
 def _line_plot(canvas: Any, series: Sequence[Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], str]],
                title: str = "", marks: Sequence[float] = ()) -> None:
     """Draw (x, y, optional SEM band, colour) series on a Tk canvas."""
@@ -5062,11 +5224,20 @@ class FmriViewerHook:
         fdc.grid(row=0, column=0, sticky="ew")
         dvc = tk.Canvas(qrf, width=200, height=110, background="white")
         dvc.grid(row=1, column=0, sticky="ew")
+        tsf = ttk.Frame(qrf)
+        tsf.grid(row=2, column=0, sticky="ew")
+        tsf.columnconfigure(0, weight=1)
+        tsl = tk.StringVar(value="tSNR: run QC")
+        ttk.Label(tsf, textvariable=tsl, wraplength=360, justify="left").grid(row=0, column=0, sticky="w", **PAD)
+        tsc = tk.Canvas(tsf, width=200, height=110, background="white")
+        tsc.grid(row=1, column=0, sticky="ew")
+        qtab = ttk.Frame(tsf)
+        qtab.grid(row=2, column=0, sticky="ew")
         qtext = tk.Text(qrf, height=6, width=20)
-        qtext.grid(row=2, column=0, sticky="ew")
+        qtext.grid(row=3, column=0, sticky="ew")
         rep_fmt = tk.StringVar(value="pdf")
         repf = ttk.Frame(qrf)
-        repf.grid(row=3, column=0, sticky="e")
+        repf.grid(row=4, column=0, sticky="e")
         ttk.Button(repf, text="Carpet", command=lambda: guarded(lambda: show_carpet())).pack(side="left", **PAD)
         ttk.Combobox(repf, textvariable=rep_fmt, values=("pdf", "png"), width=5, state="readonly").pack(
             side="left", **PAD)
@@ -5085,14 +5256,85 @@ class FmriViewerHook:
                 _line_plot(fdc, [], "FD: load motion parameters")
             _line_plot(dvc, [(t, r["dvars"], None, _COLOURS[1])], "DVARS (std)", marks)
 
+        def draw_tsnr(_e: Any = None) -> None:
+            if ctl.qc_result is None:
+                tsl.set("tSNR: run QC")
+                _line_plot(tsc, [], "tSNR histogram: run QC")
+                return
+            tsl.set(ctl.qc_tsnr_line())
+            _hist_plot(tsc, ctl.qc_tsnr_values(), "tSNR", float(ctl.qc_result["summary"]["tsnr_mean"]))
+
         fdc.bind("<Configure>", draw_qc_plots)
         dvc.bind("<Configure>", draw_qc_plots)
+        tsc.bind("<Configure>", draw_tsnr)
+        qrows: Dict[str, Dict[str, Any]] = {}
+        rw.update(qc_table=qtab, qc_rows=qrows, qc_line=tsl, qc_hist=tsc)
+        qcmaps = layer_cmaps(app)
+
+        def qc_fmt(v: Any) -> str:
+            return "" if v is None else "%.4g" % float(v)
+
+        def sync_qc_row(key: str) -> None:
+            r = qrows.get(key)
+            if r is None:
+                return
+            st_ = ctl.qc_style[key]
+            r["show"].set(bool(st_["show"]))
+            r["cmap"].set(st_["cmap"])
+            r["vmin"].set(qc_fmt(st_["vmin"]))
+            r["vmax"].set(qc_fmt(st_["vmax"]))
+            r["auto"].set(bool(st_["auto"]))
+            r["name"].configure(font=("TkDefaultFont", 9, "bold") if ctl.qc_visible == key else "TkDefaultFont")
+
+        def qc_row_change(key: str, **kw: Any) -> None:
+            guarded(lambda: ctl.qc_set(key, **kw))
+
+        def qc_entry_change(key: str) -> None:
+            r = qrows[key]
+            st_ = ctl.qc_style[key]
+            if r["vmin"].get() == qc_fmt(st_["vmin"]) and r["vmax"].get() == qc_fmt(st_["vmax"]):
+                return
+            guarded(lambda: ctl.qc_set(key, vmin=r["vmin"].get(), vmax=r["vmax"].get()))
+
+        def build_qc_table() -> None:
+            for w in qtab.winfo_children():
+                w.destroy()
+            qrows.clear()
+            keys = ctl.qc_keys()
+            map_table_header(qtab, {"padx": 3}, foreground=GREY)
+            if not keys:
+                ttk.Label(qtab, text="no maps yet: press Run QC", foreground=GREY).grid(
+                    row=1, column=0, columnspan=7, sticky="w", padx=3)
+                return
+            for i, key in enumerate(keys, start=1):
+                r = map_table_row(
+                    qtab, i, ctl.QC_ROW[key], qcmaps,
+                    {"show": lambda k=key: qc_row_change(k, show=bool(qrows[k]["show"].get())),
+                     "range": lambda k=key: qc_entry_change(k),
+                     "auto": lambda k=key: qc_row_change(k, auto=bool(qrows[k]["auto"].get())),
+                     "sym": lambda k=key: qc_row_change(k, sym=True, auto=False)},
+                    {"padx": 3}, 8, 7)
+                qrows[key] = r
+                r["name"].bind("<Button-1>", lambda e, k=key: guarded(lambda: ctl.qc_select(k)))
+                r["cmap_box"].bind("<<ComboboxSelected>>",
+                                   lambda e, k=key: qc_row_change(k, cmap=qrows[k]["cmap"].get()))
+                sync_qc_row(key)
+
+        def refresh_qc_table() -> None:
+            if set(qrows) != set(ctl.qc_keys()):
+                build_qc_table()
+            for key in list(qrows):
+                sync_qc_row(key)
+
+        build_qc_table()
+        rw.update(build_qc_table=build_qc_table, refresh_qc_table=refresh_qc_table)
 
         def draw_qc() -> None:
             r = ctl.qc_result
             if r is None:
                 return
             draw_qc_plots()
+            draw_tsnr()
             qtext.delete("1.0", "end")
             s = r["summary"]
             qtext.insert("end", "spikes: %s\n" % (", ".join(map(str, r["spikes"])) or "none"))
@@ -5312,6 +5554,10 @@ class FmriViewerHook:
                 draw_motion()
             if what == "qc":
                 draw_qc()
+            if what in ("qc", "qc_style", "invalidated", "data"):
+                refresh_qc_table()
+            if what in ("invalidated", "data"):
+                draw_tsnr()
             if what in ("events", "data", "tr", "source"):
                 refresh_hp()
             show_cl_btn.state(["!disabled"] if ctl.cluster_table else ["disabled"])
