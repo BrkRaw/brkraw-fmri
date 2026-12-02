@@ -398,3 +398,49 @@ def test_brain_mask_subtab_with_niseg(tmp_path, fake, monkeypatch):
         assert "niseg" not in v["pp_opts"]()
     finally:
         root.destroy()
+
+
+# ---- underlay: niseg at native resolution, mask nearest to the functional grid
+def test_grids_helpers():
+    assert niseg.grids_differ((8, 8, 4), AFFINE, (8, 8, 4), AFFINE) is False
+    assert niseg.grids_differ((8, 8, 4), AFFINE, (8, 8, 4), AFFINE + 1e-3 * np.eye(4))
+    assert niseg.grids_differ((8, 8, 4), AFFINE, (8, 8, 5), AFFINE)
+    assert niseg.grid_text((8, 8, 4), AFFINE) == "8x8x4 @ 2x2x3 mm"
+    assert not hasattr(niseg, "resample_image_nearest")
+
+
+def test_underlay_native_input_mask_nearest_to_functional(tmp_path, fake, monkeypatch):
+    ctl = make_ctl(tmp_path)
+    ctl.app.viewer_api.underlay = (np.random.default_rng(0).random((16, 16, 8)) + 1, np.diag([1.0, 1.0, 1.5, 1.0]))
+    seen = []
+    real = niseg.predict
+
+    def spy(img, aff, **kw):
+        seen.append((np.asarray(img).shape, np.asarray(aff)))
+        return real(img, aff, **kw)
+
+    monkeypatch.setattr(niseg, "predict", spy)
+    ctl.run_niseg(opts(niseg_input="underlay"))
+    ctl.wait()
+    arr = next(v[1] for v in ctl.app.viewer_api.layers.overlays.values() if v[0] == "brain (niseg)")
+    assert arr.shape == SHAPE[:3]
+    assert seen[0][0] == (16, 16, 8)
+    assert ctl.niseg_record["resample"] == "nearest-to-functional"
+    assert ctl.niseg_record["input"] == "underlay"
+    assert "resample=nearest-to-functional" in ctl.status
+
+
+def test_underlay_equal_grid_and_mean_and_cache_key(tmp_path, fake, isolated):
+    ctl = make_ctl(tmp_path)
+    ctl.run_niseg(opts())
+    ctl.wait()
+    assert "resample" not in ctl.niseg_record
+    ctl.app.viewer_api.underlay = (np.ones(SHAPE[:3]), AFFINE)
+    ctl.run_niseg(opts(niseg_input="underlay"))
+    ctl.wait()
+    assert ctl.niseg_record["resample"] == "none"
+    n0 = len(list((isolated / "fmri").glob("*_mask-*.npy")))
+    ctl.app.viewer_api.underlay = (np.ones((16, 16, 8)), np.diag([1.0, 1.0, 1.5, 1.0]))
+    ctl.run_niseg(opts(niseg_input="underlay"))
+    ctl.wait()
+    assert len(list((isolated / "fmri").glob("*_mask-*.npy"))) == n0 + 1
