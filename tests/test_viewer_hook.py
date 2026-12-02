@@ -204,7 +204,7 @@ def test_resting_state_calculates_maps_and_view_switches(tmp_path):
     ctl.rest_view("ReHo")
     assert api.derived[-1][0] == "ReHo"
     ctl.rest_view("Data")
-    assert api.closed == 1
+    assert api.derived[-1][0] == "Preprocessed" and api.closed == 0
     names = {p.name for p in ctl.save(only="rest")}
     assert names == {"sub-01_bold_alff.nii.gz", "sub-01_bold_falff.nii.gz", "sub-01_bold_desc-n7_reho.nii.gz",
                      "sub-01_bold_fcstrength.nii.gz", "sub-01_bold_desc-crosshair_seedfc.nii.gz"}
@@ -1104,7 +1104,7 @@ def test_layers_of_the_previous_image_are_removed_automatically(tmp_path):
     ctl.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})
     ctl.wait()
     assert len(api.layers.overlays) == 2
-    ctl.show_derived(np.zeros(SHAPE), "Other")  # another image is shown
+    api.events.emit("derived_shown", name="Other")  # a foreign change (no tab flag)
     assert list(api.layers.overlays) == [mine]
     ctl.run_glm({})
     ctl.wait()
