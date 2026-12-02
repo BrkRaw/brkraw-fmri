@@ -116,7 +116,14 @@ def test_mask_tooltip_and_log_lines(tmp_path):
     try:
         v, ctl = tab.fmri_vars, tab.fmri_controller
         tip = v["mask_tooltip"].tooltip_text
-        assert "GLM, Resting state and QC run only inside it" in tip and "label:" in tip
+        assert "run only inside the mask" in tip
+        for key, word, text in (("save_button", "output folder", "Save all results..."),
+                                ("mask_tooltip", "inside", "Mask"),
+                                ("mask_value_label", "non-zero", "Mask value"),
+                                ("atlas_label", "region", "Atlas (ROIs)"),
+                                ("marker_label", "bands", "Plot markers")):
+            assert str(v[key].cget("text")) == text
+            assert word in v[key].tooltip_text
         assert v["log_button"].winfo_manager() == "grid"
         v["log_button"].invoke()
         assert app.viewer_api.opened == 1
