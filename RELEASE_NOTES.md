@@ -1,3 +1,26 @@
+# Release v0.1.0b7
+
+Seventh beta of brkraw-fmri.
+
+## Requirements
+
+- brkraw >= 0.6.1rc2, < 0.7 (unchanged)
+- Optional viewer tab: `pip install "brkraw-fmri[viewer]"` (needs brkraw-viewer >= 0.5.0b8, unchanged)
+- Optional QC report: `pip install "brkraw-fmri[report]"` (matplotlib)
+- Optional brain mask: install niseg and its models in the same environment
+
+## Changes since 0.1.0b6
+
+fMRI tab:
+
+- Clearer names and tooltips on the panel top bar: Save results is now **Save all results...** (writes every
+  finished result), Mask / **Mask value** / **Atlas (ROIs)** (were Mask / label / Labels) and **Plot markers**;
+  every control there has a tooltip (WI-0240).
+- Scrolling a tab no longer leaves a gap above the content, also when the scroll bar is inactive; the
+  Preprocess rows and the rows of every other tab sit on one aligned label/field grid (WI-0250).
+
+---
+
 # Release v0.1.0b6
 
 Sixth beta of brkraw-fmri.

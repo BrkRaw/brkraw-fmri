@@ -10,8 +10,23 @@ line; the viewer keeps running.
 The tab row is pinned at the top of the tab. One row holds the TR (s) field with a **Use** button, the **View** selector (Raw, Preprocessed, Averaged;
 what is shown in the viewer) and the action buttons. The volume TR is
 entered by the user and is not filled in automatically, because header TR values can be per excitation;
-**Use** copies the header value, so check it before you run an analysis. **Save results** writes what is
-shown (see [Save](#save)).
+**Use** copies the header value, so check it before you run an analysis. **Save all results...** writes every
+finished result (see [Save](#save)).
+
+A second row holds the analysis controls. Every control on the top bar has a tooltip; hover a label to read it.
+
+- **Mask**: the region GLM, Resting state and QC run in; saved maps are 0 outside it. `auto (intensity)` builds
+  one from the signal; a file or a label layer can be chosen.
+- **Mask value**: with a label layer as Mask, empty means every non-zero voxel and a number means only that
+  label value.
+- **Atlas (ROIs)**: a label volume for region-wise work (FC between regions, ROI time series and averages,
+  label seeds). Unlike Mask it does not restrict the analysis.
+- **Plot markers**: how paradigm events are drawn on time-series and motion plots: `bands` (event spans),
+  `lines` (onset lines) or `off`.
+
+Scrolling a tab no longer leaves a gap above the content, also when the content fits and the scroll bar is
+inactive. The rows of every tab (Preprocess, Brain mask, Paradigm, Average, GLM model, Resting state, QC) sit
+on one aligned label/field grid.
 
 Sub-tabs, in order: **Preprocess**, **Brain mask**, **Paradigm**, **Average**, **GLM model**,
 **GLM results**, **Resting state**, **QC**.
@@ -90,7 +105,7 @@ without refitting. Colour maps come from the viewer; **jet** needs brkraw-viewer
 ## Resting state
 
 The whole-brain maps come first (ALFF, fALFF, ReHo, FC strength), then the **Seed FC** section. An option
-restricts the calculation to the mask. **Mask**, **Labels** and the seed are taken from the viewer's label
+restricts the calculation to the mask. **Mask**, **Atlas (ROIs)** and the seed are taken from the viewer's label
 layers. **Calculate** computes the first metric only.
 
 The results table has the columns **Show**, **Map**, **Colour map**, **Min**, **Max**, **Auto** and **Sym**.
@@ -121,7 +136,9 @@ and opening a dataset leaves the mode.
 
 ## Save
 
-**Save results** (disabled for an external NIfTI image) writes everything shown, using the viewer's own
+**Save all results...** (disabled for an external NIfTI image) writes every finished result (all GLM maps,
+not only the shown one; resting-state maps and FC tables `fc_matrix.csv`, `fc_timeseries.csv`,
+`fc_matrix.json`; QC maps; averages), using the viewer's own
 output rules: the Convert tab's output folder, the scan's rendered layout name, the viewer's sidecar
 switch and compression setting. The config key `fmri.output_dir` is joined to the output folder exactly
 as in the [CLI](cli.md#output-folder-rule). Files are `<layout name>[_desc-<label>]_<result>`: maps as
