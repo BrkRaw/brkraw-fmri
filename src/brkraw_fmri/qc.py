@@ -137,3 +137,146 @@ def qc_summary(data: np.ndarray, mask: np.ndarray | None = None,
     out["n_spikes"] = int(flags.sum())
     out["spike_indices"] = [int(i) for i in np.flatnonzero(flags)]
     return out
+
+
+def _import_mpl():
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        raise ImportError("install brkraw-fmri[report] (matplotlib) for QC reports") from None
+    return plt
+
+
+def _mosaic(ax, vol, mask, n=8):
+    """Axial slice mosaic of a 3D map into one axes."""
+    zs = np.flatnonzero(mask.any(axis=(0, 1))) if mask.any() else np.arange(vol.shape[2])
+    pick = zs[np.linspace(0, len(zs) - 1, min(n, len(zs))).round().astype(int)]
+    tiles = [np.where(mask[:, :, z], vol[:, :, z], np.nan).T[::-1] for z in pick]
+    cols = min(4, len(tiles))
+    rows = int(np.ceil(len(tiles) / cols))
+    h, w = tiles[0].shape
+    canvas = np.full((rows * h, cols * w), np.nan)
+    for i, t in enumerate(tiles):
+        r, c = divmod(i, cols)
+        canvas[r * h:(r + 1) * h, c * w:(c + 1) * w] = t
+    ax.imshow(canvas, cmap="gray", interpolation="nearest")
+    ax.set_xticks([])
+    ax.set_yticks([])
+
+
+def report(data4d, mask, tr, *, motion=None, fd=None, dvars=None, tsnr=None, title="QC report",
+           info=None, out_path, fd_thr=0.5, dvars_thr=1.5):
+    """Write a QC report: multi-page PDF (out_path ends .pdf) or one PNG summary page (.png).
+
+    Contents: header (scan, date, version, TR, volumes, preprocessing), motion parameters,
+    FD with threshold and spike marks, DVARS, tSNR / mean / SD mosaics, carpet plot, summary
+    table (mean/max FD, spikes, mean tSNR, GCOR). ``motion`` is (t, 6) FSL order (mm, rad);
+    ``fd``, ``dvars`` and ``tsnr`` are computed when not given. Returns the summary dict.
+    """
+    import os
+
+    plt = _import_mpl()
+    from . import __version__
+    from .motion import plot_data
+
+    data = np.asarray(data4d, dtype=float)
+    if data.ndim != 4:
+        raise ValueError("data4d must be 4D (x, y, z, t)")
+    m = _mask(data, mask)
+    ext = os.path.splitext(str(out_path))[1].lower()
+    if ext not in (".pdf", ".png"):
+        raise ValueError("out_path must end with .pdf or .png")
+    info = dict(info or {})
+    nt = data.shape[3]
+    if fd is None and motion is not None:
+        fd = framewise_displacement(motion)
+    dv = np.asarray(dvars if dvars is not None else globals()["dvars"](data, m), dtype=float)
+    ts_map = np.asarray(tsnr if tsnr is not None else globals()["tsnr"](data, m), dtype=float)
+    fdv = None if fd is None else np.asarray(fd, dtype=float)
+    flags = spikes(fdv if fdv is not None else np.zeros(nt), dv, fd_thr, dvars_thr)
+    summary = {
+        "fd_mean": None if fdv is None else float(fdv.mean()),
+        "fd_max": None if fdv is None else float(fdv.max()),
+        "n_spikes": int(flags.sum()),
+        "tsnr_mean": float(ts_map[m].mean()),
+        "gcor": gcor(data, m),
+    }
+    t = np.arange(nt) * tr
+
+    def fmt(v):
+        return "n/a" if v is None else "%.3f" % v
+
+    f1 = plt.figure(figsize=(8.5, 11))
+    f1.suptitle(title, fontsize=14)
+    ax = f1.add_axes([0.08, 0.80, 0.84, 0.12])
+    ax.axis("off")
+    head = [("scan", info.get("scan", "")), ("date", info.get("date", "")),
+            ("brkraw-fmri", __version__), ("TR (s)", "%g" % tr), ("volumes", str(nt)),
+            ("preprocessing", str(info.get("preprocessing", "")))]
+    ax.text(0, 1, "\n".join("%s: %s" % kv for kv in head), va="top", family="monospace", fontsize=9)
+    rows = [["mean FD (mm)", fmt(summary["fd_mean"])], ["max FD (mm)", fmt(summary["fd_max"])],
+            ["spikes", str(summary["n_spikes"])], ["mean tSNR", fmt(summary["tsnr_mean"])],
+            ["GCOR", fmt(summary["gcor"])]]
+    tab = f1.add_axes([0.08, 0.60, 0.84, 0.18])
+    tab.axis("off")
+    tab.table(cellText=rows, colLabels=["metric", "value"], loc="center", cellLoc="left")
+    a_fd = f1.add_axes([0.08, 0.34, 0.84, 0.18])
+    if fdv is not None:
+        a_fd.plot(t, fdv, lw=1)
+        a_fd.axhline(fd_thr, color="r", ls="--", lw=0.8)
+        idx = np.flatnonzero(fdv > fd_thr)
+        a_fd.plot(t[idx], fdv[idx], "rv", ms=4)
+    else:
+        a_fd.text(0.5, 0.5, "no motion data", ha="center", transform=a_fd.transAxes)
+    a_fd.set_ylabel("FD (mm)")
+    a_dv = f1.add_axes([0.08, 0.08, 0.84, 0.18])
+    a_dv.plot(t, dv, lw=1)
+    a_dv.axhline(dvars_thr, color="r", ls="--", lw=0.8)
+    a_dv.plot(t[dv > dvars_thr], dv[dv > dvars_thr], "rv", ms=4)
+    a_dv.set_ylabel("DVARS")
+    a_dv.set_xlabel("time (s)")
+    figs = [f1]
+
+    f2 = plt.figure(figsize=(8.5, 11))
+    f2.suptitle("Motion parameters", fontsize=12)
+    if motion is not None:
+        pd = plot_data(motion)
+        for i, (key, labs) in enumerate((("translations", "translation_labels"),
+                                          ("rotations", "rotation_labels"))):
+            a = f2.add_subplot(2, 1, i + 1)
+            for j, lab in enumerate(pd[labs]):
+                a.plot(t, pd[key][:, j], lw=1, label=lab)
+            a.legend(fontsize=8)
+            a.set_ylabel("mm" if i == 0 else "deg")
+        a.set_xlabel("time (s)")
+    else:
+        f2.text(0.5, 0.5, "no motion data", ha="center")
+    figs.append(f2)
+
+    f3 = plt.figure(figsize=(8.5, 11))
+    maps = [("tSNR", ts_map), ("mean", temporal_mean(data)), ("SD", temporal_std(data))]
+    for i, (name, vol) in enumerate(maps):
+        a = f3.add_axes([0.05, 0.70 - i * 0.2, 0.9, 0.18])
+        a.set_title(name, fontsize=9)
+        _mosaic(a, vol, m)
+    a = f3.add_axes([0.08, 0.04, 0.84, 0.18])
+    cp = carpet(data, m)
+    cp = cp[:: max(1, cp.shape[0] // 400)]
+    cp = (cp - cp.mean(axis=1, keepdims=True)) / np.maximum(cp.std(axis=1, keepdims=True), 1e-12)
+    a.imshow(cp, aspect="auto", cmap="gray", vmin=-2, vmax=2, interpolation="nearest")
+    a.set_title("carpet", fontsize=9)
+    a.set_xlabel("volume")
+    figs.append(f3)
+
+    if ext == ".pdf":
+        from matplotlib.backends.backend_pdf import PdfPages
+        with PdfPages(str(out_path)) as pdf:
+            for f in figs:
+                pdf.savefig(f)
+    else:
+        figs[0].savefig(str(out_path), dpi=100)
+    for f in figs:
+        plt.close(f)
+    return summary

@@ -433,3 +433,47 @@ def result_maps(result: GLMResult, mask: np.ndarray, contrasts: dict) -> dict:
         out["model:r2"] = vol(r2)
     out["model:residual_sd"] = vol(np.sqrt(result.sigma2))
     return out
+
+
+def residual_fwhm(result: GLMResult, mask: np.ndarray, shape=None) -> np.ndarray:
+    """Smoothness (FWHM in voxels per axis) from GLM residuals (Forman/Kiebel estimator).
+
+    Residuals are scaled to unit norm per voxel; for neighbouring voxel pairs inside the mask
+    the mean of sum_t (u_a - u_b)^2 equals 2 (1 - r), and for Gaussian-smoothed noise
+    r = exp(-1 / (4 s^2)), so s^2 = -1 / (4 ln r) and FWHM = s sqrt(8 ln 2).
+    """
+    mask = np.asarray(mask, dtype=bool)
+    if shape is not None and tuple(shape)[:3] != mask.shape:
+        raise ValueError("shape does not match mask")
+    res = np.asarray(result.residuals, dtype=float)  # (t, n)
+    if res.shape[1] != int(mask.sum()):
+        raise ValueError("residual columns do not match the mask")
+    res = res - res.mean(axis=0, keepdims=True)
+    norm = np.sqrt((res ** 2).sum(axis=0))
+    ok = norm > 0
+    u = np.zeros_like(res)
+    u[:, ok] = res[:, ok] / norm[ok]
+    vol = np.zeros(mask.shape + (res.shape[0],))
+    vol[mask] = u.T
+    valid = np.zeros(mask.shape, dtype=bool)
+    valid[mask] = ok
+    out = np.zeros(3)
+    for ax in range(3):
+        a = [slice(None)] * 3
+        b = [slice(None)] * 3
+        a[ax] = slice(0, -1)
+        b[ax] = slice(1, None)
+        a, b = tuple(a), tuple(b)
+        pair = valid[a] & valid[b]
+        if not pair.any():
+            out[ax] = np.nan
+            continue
+        d = ((vol[a] - vol[b]) ** 2).sum(axis=-1)[pair].mean()
+        r = 1.0 - d / 2.0
+        if r <= 0:
+            out[ax] = 0.0
+        elif r >= 1:
+            out[ax] = np.inf
+        else:
+            out[ax] = np.sqrt(-1.0 / (4.0 * np.log(r))) * np.sqrt(8.0 * np.log(2.0))
+    return out

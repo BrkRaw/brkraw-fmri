@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 
 import numpy as np
 
-__all__ = ["connected_components", "find_clusters", "cluster_timecourses"]
+__all__ = ["connected_components", "find_clusters", "cluster_timecourses", "extent_threshold", "cluster_p"]
 
 
 def _offsets(connectivity):
@@ -161,3 +162,97 @@ def cluster_timecourses(data4d, labels):
             continue
         out[int(lab)] = d2[flat == lab].astype(np.float64).mean(axis=0)
     return out
+
+
+_EXTENT_CACHE: dict = {}
+
+
+def _smooth(vol, sigma):
+    """Separable Gaussian smoothing with zero padding (numpy only)."""
+    out = vol
+    for ax, s in enumerate(sigma):
+        if s <= 0:
+            continue
+        r = max(1, int(np.ceil(3.0 * s)))
+        x = np.arange(-r, r + 1)
+        k = np.exp(-0.5 * (x / s) ** 2)
+        k /= k.sum()
+        n = out.shape[ax]
+        pad = [(0, 0)] * out.ndim
+        pad[ax] = (r, r)
+        padded = np.pad(out, pad)
+        acc = np.zeros_like(out)
+        for i, w in enumerate(k):
+            sl = [slice(None)] * out.ndim
+            sl[ax] = slice(i, i + n)
+            acc += w * padded[tuple(sl)]
+        out = acc
+    return out
+
+
+def extent_threshold(mask, threshold, *, fwhm_vox, two_sided=True, connectivity=26, alpha=0.05,
+                     n_sim=1000, seed=0, progress=None, cancel=None):
+    """Minimum cluster size by Monte Carlo (AFNI 3dClustSim style).
+
+    Gaussian noise on the mask grid is smoothed to ``fwhm_vox`` (3 values, voxels), z-scored
+    inside the mask and thresholded at |z| > threshold (z > threshold when one-sided); the
+    largest cluster of each simulation is kept. ``k`` is the smallest size whose exceedance
+    probability P(max size >= k) is <= alpha; clusters of size >= k are significant.
+    Returns dict(k, alpha, n_sim, fwhm_vox, max_sizes).
+    """
+    from . import _tick
+
+    mask = np.asarray(mask).astype(bool)
+    if mask.ndim != 3:
+        raise ValueError("mask must be 3D")
+    if not mask.any():
+        raise ValueError("mask is empty")
+    fwhm = np.asarray(fwhm_vox, dtype=float).ravel()
+    if fwhm.size == 1:
+        fwhm = np.repeat(fwhm, 3)
+    if fwhm.size != 3:
+        raise ValueError("fwhm_vox needs 3 values")
+    if not 0 < alpha < 1:
+        raise ValueError("alpha must be in (0, 1)")
+    n_sim = int(n_sim)
+    if n_sim < 1:
+        raise ValueError("n_sim must be >= 1")
+    key = (hashlib.sha1(np.packbits(mask).tobytes() + str(mask.shape).encode()).hexdigest(),
+           float(threshold), tuple(np.round(fwhm, 2)), int(connectivity), bool(two_sided),
+           n_sim, int(seed))
+    max_sizes = _EXTENT_CACHE.get(key)
+    if max_sizes is None:
+        sigma = fwhm / np.sqrt(8.0 * np.log(2.0))
+        rng = np.random.default_rng(seed)
+        max_sizes = np.zeros(n_sim, dtype=np.int64)
+        _tick(progress, cancel, "cluster simulation", 0.0)
+        for i in range(n_sim):
+            _tick(progress, cancel, "cluster simulation", i / n_sim)
+            noise = _smooth(rng.standard_normal(mask.shape), sigma)
+            vals = noise[mask]
+            sd = vals.std()
+            z = np.zeros(mask.shape)
+            z[mask] = (vals - vals.mean()) / (sd if sd > 0 else 1.0)
+            best = 0
+            for m in ([z > threshold, z < -threshold] if two_sided else [z > threshold]):
+                m &= mask
+                if not m.any():
+                    continue
+                lab, n = connected_components(m, connectivity)
+                best = max(best, int(np.bincount(lab.ravel())[1:].max()))
+            max_sizes[i] = best
+        _tick(progress, cancel, "cluster simulation", 1.0)
+        _EXTENT_CACHE[key] = max_sizes
+    sizes = np.arange(1, int(max_sizes.max()) + 2)
+    exceed = np.array([(max_sizes >= s).mean() for s in sizes])
+    k = int(sizes[np.argmax(exceed <= alpha)])
+    return {"k": k, "alpha": float(alpha), "n_sim": n_sim, "fwhm_vox": tuple(float(v) for v in fwhm),
+            "max_sizes": np.array(max_sizes)}
+
+
+def cluster_p(size, max_sizes):
+    """Corrected p per cluster: fraction of simulations whose largest cluster is >= size."""
+    ms = np.asarray(max_sizes)
+    sz = np.asarray(size)
+    p = (ms[None, :] >= np.atleast_1d(sz)[:, None]).mean(axis=1)
+    return float(p[0]) if sz.ndim == 0 else p

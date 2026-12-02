@@ -247,3 +247,18 @@ def write_par(path, params):
 def read_par(path):
     """Read a .par file written by :func:`write_par`; returns (t, 6)."""
     return np.atleast_2d(np.loadtxt(path, dtype=float))
+
+
+def plot_data(params):
+    """Arrays for plotting motion: translations (mm) and rotations (deg) with labels.
+
+    ``params`` is (t, 6) in FSL order (mm, mm, mm, rad, rad, rad). Returns a dict with
+    ``translations`` (t, 3), ``rotations`` (t, 3) in degrees, ``translation_labels`` and
+    ``rotation_labels``.
+    """
+    p = np.asarray(params, dtype=float)
+    if p.ndim != 2 or p.shape[1] != 6:
+        raise ValueError("params must have shape (t, 6)")
+    return {"translations": p[:, :3].copy(), "rotations": np.degrees(p[:, 3:]),
+            "translation_labels": ["tx (mm)", "ty (mm)", "tz (mm)"],
+            "rotation_labels": ["rx (deg)", "ry (deg)", "rz (deg)"]}
