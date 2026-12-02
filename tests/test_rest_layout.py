@@ -64,6 +64,8 @@ def test_restrict_on_is_nan_outside_the_mask_and_off_finite_everywhere(tmp_path)
     assert 0 < mask.sum() < mask.size
     ctl.run_rest({"metrics": ["alff", "reho"], "mask": True})
     ctl.wait()
+    assert set(_rs(ctl)) == {"RS ALFF"}  # Calculate adds only the first metric's layer
+    ctl.rest_set("reho", show=True)
     for name, vol in _rs(ctl).items():
         assert np.isnan(vol[~mask]).all() and np.isfinite(vol[mask]).all(), name
     saved = ctl.rest_results["alff"][2]
@@ -71,7 +73,7 @@ def test_restrict_on_is_nan_outside_the_mask_and_off_finite_everywhere(tmp_path)
     ctl.run_rest({"metrics": ["alff"], "mask": False})
     ctl.wait()
     assert np.isfinite(_rs(ctl)["RS ALFF"]).all()  # replaced, not duplicated
-    assert len([n for n in _rs(ctl)]) == 2 and set(_rs(ctl)) == {"RS ALFF", "RS ReHo"}
+    assert len(_rs(ctl)) == 2 and set(_rs(ctl)) == {"RS ALFF", "RS ReHo"}
     assert np.isnan(_rs(ctl)["RS ReHo"][~mask]).all()  # ReHo keeps the restriction of its own Calculate
 
 
@@ -87,17 +89,16 @@ def test_layers_default_styles_and_selection(tmp_path):
     assert (seed["vmin"], seed["vmax"], seed["auto"], seed["sym"]) == (-1.0, 1.0, False, True)
     assert ctl.rest_style["alff"]["auto"] is True
     lay = _lay(ctl)
-    lid = ctl.rest_layers["falff"]
-    assert lay.overlays[lid][2].get("visible") is False
-    # clicking a row: shown, the others hidden, the layer is the newest (raised) one
+    assert set(ctl.rest_layers) == {"alff"}  # only the first metric gets a layer
+    # clicking a row: that map is the one RS layer, the others are removed (not hidden)
     ctl.rest_select("falff")
     assert [k for k in ctl.rest_keys() if ctl.rest_style[k]["show"]] == ["falff"]
-    assert lay.overlays[ctl.rest_layers["falff"]][2].get("visible") is not False
-    assert lay.overlays[ctl.rest_layers["alff"]][2].get("visible") is False
-    assert list(lay.overlays)[-1] == ctl.rest_layers["falff"]
-    # several can be overlaid
+    assert set(ctl.rest_layers) == {"falff"} and list(lay.overlays)[-1] == ctl.rest_layers["falff"]
+    # Show adds a layer, unchecked Show removes it
     ctl.rest_set("alff", show=True)
-    assert lay.overlays[ctl.rest_layers["alff"]][2].get("visible") is True
+    assert set(ctl.rest_layers) == {"falff", "alff"}
+    ctl.rest_set("alff", show=False)
+    assert set(ctl.rest_layers) == {"falff"} and len(lay.overlays) == 1
     assert calls
 
 
@@ -107,6 +108,7 @@ def test_row_edits_apply_to_their_own_layer_only(tmp_path):
     _fake_set_overlay(lay)
     ctl.run_rest({"metrics": ["alff", "reho"]})
     ctl.wait()
+    ctl.rest_set("reho", show=True)
     other = dict(lay.overlays[ctl.rest_layers["reho"]][2])
     ctl.rest_set("alff", cmap="jet", vmin=0.0, vmax=2.0)
     f = lay.overlays[ctl.rest_layers["alff"]][2]

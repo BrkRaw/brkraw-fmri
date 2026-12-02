@@ -364,6 +364,7 @@ MAP_TABLE_HEAD = ("Show", "Map", "Colour map", "Min", "Max", "Auto", "Sym")
 
 def map_table_header(table: Any, pad: Dict[str, int], **font: Any) -> None:
     """The header row shared by the GLM Maps table and the Resting state Results table."""
+    from tkinter import ttk
     for c_, title in enumerate(MAP_TABLE_HEAD):
         ttk.Label(table, text=title, **font).grid(row=0, column=c_, sticky="w" if c_ == 1 else "", **pad)
 
@@ -373,6 +374,8 @@ def map_table_row(table: Any, r_: int, label: str, cmaps: Any, handlers: Dict[st
     """One row of a per-layer style table (Show | Map | Colour map | Min | Max | Auto | Sym), used by
     both the GLM Maps table and the Resting state Results table. `handlers` holds show, cmap, range,
     auto and sym callables; the returned dict has the Tk variables and the name label ("name")."""
+    import tkinter as tk
+    from tkinter import ttk
     rv: Dict[str, Any] = {"show": tk.BooleanVar(value=False), "cmap": tk.StringVar(value=""),
                           "vmin": tk.StringVar(value=""), "vmax": tk.StringVar(value=""),
                           "auto": tk.BooleanVar(value=True)}
@@ -2982,14 +2985,12 @@ class FmriController:
                 self.rest_style.setdefault(key, self._rest_default_style(key))
                 self.rest_style[key]["show"] = False
                 self.remove_layer(self.rest_layers.pop(key, None))
-            for key in keys[1:]:
-                self._rest_add(key)
             if fc is not None:
                 self.fc_result = fc
                 for lab, why in fc["skipped"]:
                     self.log("FC matrix: label %d left out (%s)" % (lab, why))
             if keys:
-                self.rest_select(keys[0])
+                self.rest_select(keys[0], exclusive=False)
             self.on_change("rest")
             if fc is not None:
                 self.on_change("fc")
@@ -3059,8 +3060,6 @@ class FmriController:
             fields["window"] = window
         lid = self.add_tagged(self.rest_volume(key), affine, **fields)
         self.rest_layers[key] = lid
-        if not st["show"]:
-            self._rest_set_layer(lid, visible=False)
         return lid
 
     def _rest_set_layer(self, lid: str, **fields: Any) -> None:
@@ -3074,12 +3073,14 @@ class FmriController:
     def _rest_apply(self, key: str) -> None:
         st = self.rest_style[key]
         lid = self.rest_layers.get(key)
+        if not st["show"]:  # an unchecked Show removes the layer from the Layers list
+            if lid is not None:
+                self.remove_layer(self.rest_layers.pop(key, None))
+            return
         if lid is None:
-            if not st["show"]:
-                return
             self._rest_add(key)
             return
-        self._rest_set_layer(lid, cmap=st["cmap"], window=self._rest_window(key), visible=bool(st["show"]))
+        self._rest_set_layer(lid, cmap=st["cmap"], window=self._rest_window(key))
 
     def rest_set(self, key: str, **style: Any) -> None:
         """Change one result's layer at once: show, cmap, vmin, vmax, auto, sym (a refused range is
@@ -3106,13 +3107,13 @@ class FmriController:
         self._rest_apply(key)
         self.on_change("rest_style")
 
-    def rest_select(self, key: str) -> None:
+    def rest_select(self, key: str, exclusive: bool = True) -> None:
         """Make one result the visible one: its layer is shown, raised to the top and selected in the
-        Layers list; the other resting-state layers are hidden."""
+        Layers list; the other resting-state layers are removed (their Show unchecked)."""
         if key not in self.rest_results:
             raise ValueError("results: got %r, expected one of %s" % (key, ", ".join(self.rest_keys())))
         for other in self.rest_keys():
-            if other != key and self.rest_style[other]["show"]:
+            if exclusive and other != key and self.rest_style[other]["show"]:
                 self.rest_style[other]["show"] = False
                 self._rest_apply(other)
         self.rest_style[key]["show"] = True
