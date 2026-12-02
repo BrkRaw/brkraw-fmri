@@ -1540,7 +1540,7 @@ class FmriController:
         """python, model, device: the brkraw config (fmri.niseg.*), each overridden by a non-empty field
         of ``opts`` (niseg_python, niseg_model, niseg_device)."""
         out = niseg_mod.settings(self._brkraw_config())
-        for key in ("python", "model", "device"):
+        for key in ("python", "model", "device", "home"):
             val = (opts or {}).get("niseg_" + key)
             if isinstance(val, str) and val.strip():
                 out[key] = val.strip()
@@ -1621,7 +1621,7 @@ class FmriController:
                     logging.getLogger(__name__).warning("fmri cache read (mask): %s", exc)
             with tempfile.TemporaryDirectory(prefix="fmri-niseg-") as wd:
                 mask, rec = niseg_mod.run(img, iaff, python=st["python"], model=st["model"], device=st["device"],
-                                          workdir=wd, timeout=timeout, cancel=cancel, progress=progress)
+                                          home=st["home"], workdir=wd, timeout=timeout, cancel=cancel, progress=progress)
             if under is not None:
                 progress("resampling to the functional grid", 0.93)
                 mask = niseg_mod.resample_nearest(mask, iaff, shape3, affine)
@@ -3245,6 +3245,7 @@ class FmriViewerHook:
         ns_cfg = ctl.niseg_settings()
         ns_on = tk.BooleanVar(value=False)
         ns = {"python": tk.StringVar(value=ns_cfg["python"]), "model": tk.StringVar(value=ns_cfg["model"]),
+              "home": tk.StringVar(value=ns_cfg.get("home", "")),
               "device": tk.StringVar(value=ns_cfg["device"] if ns_cfg["device"] in niseg_mod.DEVICES else "cpu"),
               "input": tk.StringVar(value=NISEG_INPUTS[0])}
         nf = frame(ppf, "Brain mask (first step)", 0)
@@ -3261,12 +3262,14 @@ class FmriViewerHook:
         ttk.Label(nf, text="model").grid(row=2, column=0, sticky="w", **PAD)
         ttk.Entry(nf, textvariable=ns["model"], width=40).grid(row=2, column=1, columnspan=4, sticky="ew", **PAD)
         ns_note = tk.StringVar(value="")
+        ttk.Label(nf, text="NISEG_HOME").grid(row=3, column=0, sticky="w", **PAD)
+        ttk.Entry(nf, textvariable=ns["home"], width=40).grid(row=3, column=1, columnspan=4, sticky="ew", **PAD)
         ttk.Label(nf, textvariable=ns_note, foreground=GREY, wraplength=440, justify="left").grid(
-            row=3, column=0, columnspan=5, sticky="w", **PAD)
+            row=4, column=0, columnspan=5, sticky="w", **PAD)
 
         def ns_opts() -> Dict[str, Any]:
             return {"niseg_python": ns["python"].get(), "niseg_model": ns["model"].get(),
-                    "niseg_device": ns["device"].get(),
+                    "niseg_device": ns["device"].get(), "niseg_home": ns["home"].get(),
                     "niseg_input": "underlay" if ns["input"].get() == NISEG_INPUTS[1] else "mean"}
 
         def refresh_niseg(*_a: Any) -> None:

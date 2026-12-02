@@ -25,7 +25,7 @@ _TAIL_LINES = 8
 
 
 def settings(cfg: Optional[Mapping[str, Any]]) -> Dict[str, str]:
-    """``fmri.niseg.{python,model,device}`` of a brkraw config dict (device defaults to cpu)."""
+    """``fmri.niseg.{python,model,device,home}`` of a brkraw config dict (device defaults to cpu)."""
     sec = (cfg or {}).get("fmri") if isinstance(cfg, Mapping) else None
     sec = sec.get("niseg") if isinstance(sec, Mapping) else None
     sec = sec if isinstance(sec, Mapping) else {}
@@ -34,7 +34,8 @@ def settings(cfg: Optional[Mapping[str, Any]]) -> Dict[str, str]:
         val = sec.get(key)
         return val.strip() if isinstance(val, str) else ""
 
-    return {"python": text("python"), "model": text("model"), "device": text("device") or "cpu"}
+    return {"python": text("python"), "model": text("model"), "device": text("device") or "cpu",
+            "home": text("home")}
 
 
 def find_python(cfg: Optional[Mapping[str, Any]]) -> Optional[str]:
@@ -96,7 +97,7 @@ def _versions(python: str) -> Dict[str, Optional[str]]:
     return {"niseg": ver, "brkraw_fmri": __version__}
 
 
-def run(image3d: np.ndarray, affine: Any, *, python: Any, model: Any, device: str = "cpu", workdir: Any,
+def run(image3d: np.ndarray, affine: Any, *, python: Any, model: Any, device: str = "cpu", workdir: Any, home: Any = "",
         timeout: Optional[float] = None, cancel: Any = None,
         progress: Optional[Callable[[str, float], None]] = None) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Write ``image3d`` as NIfTI in ``workdir``, run niseg, read the mask back.
@@ -127,12 +128,16 @@ def run(image3d: np.ndarray, affine: Any, *, python: Any, model: Any, device: st
     nib.save(nib.Nifti1Image(np.asarray(arr, dtype=np.float32), np.asarray(affine, dtype=float)), str(src))
     if cancel is not None and cancel.is_set():
         raise Cancelled("niseg")
+    env = dict(os.environ)
+    home_dir = os.path.expanduser(str(home or "").strip())
+    if home_dir:
+        env["NISEG_HOME"] = home_dir
     t0 = time.monotonic()
     if progress is not None:
         progress("niseg running", 0.1)
     with open(log_out, "wb") as fo, open(log_err, "wb") as fe:
         try:
-            proc = subprocess.Popen(cmd, stdout=fo, stderr=fe, stdin=subprocess.DEVNULL)
+            proc = subprocess.Popen(cmd, stdout=fo, stderr=fe, stdin=subprocess.DEVNULL, env=env)
         except OSError as exc:
             raise ValueError("niseg interpreter not found: %s (%s)" % (py, exc))
         try:

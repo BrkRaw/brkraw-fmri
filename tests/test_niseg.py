@@ -94,7 +94,7 @@ def test_build_command_and_device():
 def test_find_python_and_settings():
     cfg = {"fmri": {"niseg": {"python": " ~/venv/bin/python ", "model": "m", "device": ""}}}
     assert niseg.find_python(cfg) == os.path.expanduser("~/venv/bin/python")
-    assert niseg.settings(cfg) == {"python": " ~/venv/bin/python ".strip(), "model": "m", "device": "cpu"}
+    assert niseg.settings(cfg) == {"python": " ~/venv/bin/python ".strip(), "model": "m", "device": "cpu", "home": ""}
     assert niseg.find_python({}) is None
     assert niseg.find_python({"fmri": {"niseg": {"python": ""}}}) is None
     assert niseg.find_python(None) is None
@@ -133,7 +133,7 @@ def test_run_errors(tmp_path, fake):
     with pytest.raises(ValueError, match="model path not found: /no/model"):
         niseg.run(img, AFFINE, python=fake, model="/no/model", workdir=tmp_path)
     bad = script(tmp_path, FAKE.format(py=sys.executable, fail=True), "bad_python")
-    with pytest.raises(ValueError, match="exit 3.*CUDA exploded"):
+    with pytest.raises(ValueError, match=r"(?s)exit 3.*CUDA exploded"):
         niseg.run(img, AFFINE, python=bad, model="m", workdir=tmp_path)
     nothing = script(tmp_path, "#!%s\nimport sys\nsys.exit(0)\n" % sys.executable, "none_python")
     with pytest.raises(ValueError, match="wrote no mask"):
@@ -194,9 +194,9 @@ def test_mask_qc_numbers():
 def test_config_fallback_and_field_override(tmp_path, monkeypatch):
     ctl = make_ctl(tmp_path)
     assert not ctl.niseg_enabled()
-    cfg = {"fmri": {"niseg": {"python": "/cfg/python", "model": "cfg-model", "device": "gpu"}}}
+    cfg = {"fmri": {"niseg": {"python": "/cfg/python", "model": "cfg-model", "device": "gpu", "home": ""}}}
     monkeypatch.setattr(bconfig, "resolve_config", lambda root=None: cfg)
-    assert ctl.niseg_settings() == {"python": "/cfg/python", "model": "cfg-model", "device": "gpu"}
+    assert ctl.niseg_settings() == {"python": "/cfg/python", "model": "cfg-model", "device": "gpu", "home": ""}
     assert ctl.niseg_enabled()
     over = ctl.niseg_settings({"niseg_model": "other", "niseg_python": "  ", "niseg_device": "cpu"})
     assert over == {"python": "/cfg/python", "model": "other", "device": "cpu"}
@@ -364,3 +364,15 @@ def test_layout_average_data_on_top_and_one_mask_row(tmp_path):
         assert o["niseg"] is True and o["niseg_python"] == "/x/python" and o["niseg_input"] == "mean"
     finally:
         root.destroy()
+
+
+def test_run_passes_niseg_home_env(tmp_path, monkeypatch):
+    body = FAKE.format(py=sys.executable, fail=False) + (
+        "import os\nopen(out + '.home', 'w').write(os.environ.get('NISEG_HOME', '-'))\n")
+    envfake = script(tmp_path, body, "env_python")
+    img = np.ones((4, 4, 2))
+    monkeypatch.delenv("NISEG_HOME", raising=False)
+    niseg.run(img, AFFINE, python=envfake, model="m", home=str(tmp_path / "h"), workdir=tmp_path / "w1")
+    assert open(str(tmp_path / "w1" / "niseg_mask.nii.gz") + ".home").read() == str(tmp_path / "h")
+    niseg.run(img, AFFINE, python=envfake, model="m", home="", workdir=tmp_path / "w2")
+    assert open(str(tmp_path / "w2" / "niseg_mask.nii.gz") + ".home").read() == "-"
