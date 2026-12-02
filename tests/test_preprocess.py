@@ -112,3 +112,43 @@ def test_run_pipeline_order_and_record():
         pp.run_pipeline(d, 2.0, [{"name": "bogus"}], voxel_size=(1, 1, 1))
     with pytest.raises(ValueError):
         pp.run_pipeline(d, 2.0, [{"name": "regress", "motion": 6}], voxel_size=(1, 1, 1))
+
+
+def _prog_run(steps, split=None):
+    got = []
+    mot = np.zeros((20, 6))
+
+    def sink(label, frac):
+        got.append((label, frac))
+
+    d = _data(t=20)
+    kw = dict(voxel_size=(1, 1, 1), motion=mot)
+    if split is None:
+        pp.run_pipeline(d, 2.0, steps, progress=sink, **kw)
+    else:
+        cur, _ = pp.run_pipeline(d, 2.0, steps[:split], progress=sink, full_steps=steps, **kw)
+        pp.run_pipeline(cur, 2.0, steps[split:], progress=sink, full_steps=steps, start=split, **kw)
+    return got
+
+
+def test_progress_weighted_and_split(monkeypatch):
+    import brkraw_fmri.motion as motion_mod
+
+    def fake_realign(cur, *, voxel_size, reference, mask, progress, cancel):
+        n = cur.shape[3]
+        for k in range(n + 1):
+            progress("realign", k / n)
+        return cur, np.zeros((n, 6))
+
+    monkeypatch.setattr(motion_mod, "realign", fake_realign)
+    steps = [{"name": "discard", "n": 2}, {"name": "motion"}, {"name": "detrend", "order": 1},
+             {"name": "smooth", "fwhm_mm": 1.0}]
+    full = _prog_run(steps)
+    fr = [f for _, f in full]
+    assert fr == sorted(fr) and fr[-1] == 1.0
+    total = 20.0 + 3.0
+    start = 1.0 / total
+    n = 18
+    k = [i for i, (lab, _) in enumerate(full) if lab == "motion"]
+    assert abs(full[k[1 + n // 2]][1] - (start + 20.0 / total * (n // 2) / n)) < 0.01
+    assert _prog_run(steps, split=2) == full
