@@ -204,10 +204,28 @@ def normalise(data: np.ndarray, method: str = "none", mask: Optional[np.ndarray]
     raise ValueError("normalise: got %r, expected one of %s" % (method, ", ".join(NORMALISE_METHODS)))
 
 
+# Relative run-time weight of each pipeline step on the progress bar. Basis: desk estimate (motion
+# correction dominates the run time, the other steps are cheap), to be refined by measurement.
+STEP_WEIGHTS = {"motion": 20.0}
+DEFAULT_STEP_WEIGHT = 1.0
+
+
+def step_bounds(steps: list) -> list:
+    """(start, end) bar fractions of every step in ``steps``, by ``STEP_WEIGHTS``; spans 0 to 1."""
+    w = [float(STEP_WEIGHTS.get(dict(st).get("name"), DEFAULT_STEP_WEIGHT)) for st in steps]
+    total = sum(w) or 1.0
+    out, acc = [], 0.0
+    for x in w:
+        out.append((acc / total, (acc + x) / total))
+        acc += x
+    return out
+
+
 def run_pipeline(data: np.ndarray, tr: float, steps: list, *, voxel_size: Sequence[float],
                  mask: Optional[np.ndarray] = None,
                  motion: Optional[np.ndarray] = None,
-                 progress=None, cancel=None) -> tuple:
+                 progress=None, cancel=None, full_steps: Optional[list] = None,
+                 start: int = 0) -> tuple:
     """Run ``steps`` in order; return (data, record).
 
     Each step is a dict with ``name`` in discard, detrend, regress, bandpass, smooth, mask plus
@@ -220,6 +238,9 @@ def run_pipeline(data: np.ndarray, tr: float, steps: list, *, voxel_size: Sequen
     Also: motion {reference: "mean"|"first"} realigns the series and keeps its parameters for a
     later regress step (and in the record as ``params``); highpass {cutoff_hz}. ``progress``
     (label, fraction) is called per step; ``cancel`` (threading.Event) raises Cancelled.
+    The fraction follows ``STEP_WEIGHTS``. For a run of part of a pipeline pass the whole list as
+    ``full_steps`` and the index of ``steps[0]`` in it as ``start``: the bar stays continuous
+    (the closing "done" tick is sent only when the run reaches the end of ``full_steps``).
     """
     from . import _tick
 
@@ -227,11 +248,13 @@ def run_pipeline(data: np.ndarray, tr: float, steps: list, *, voxel_size: Sequen
     cur_mask = _check_mask(cur, mask)
     mot = None if motion is None else np.asarray(motion, dtype=float)
     record: list = []
-    n_steps = max(len(steps), 1)
+    whole = list(steps) if full_steps is None else list(full_steps)
+    bounds = step_bounds(whole)
+    finished = start + len(steps) >= len(whole)
     for i_step, step in enumerate(steps):
         step = dict(step)
         name = step.get("name")
-        _tick(progress, cancel, str(name), i_step / n_steps)
+        _tick(progress, cancel, str(name), bounds[start + i_step][0])
         if name == "discard":
             n = int(step["n"])
             cur = discard_volumes(cur, n)
@@ -267,10 +290,10 @@ def run_pipeline(data: np.ndarray, tr: float, steps: list, *, voxel_size: Sequen
                 ref = 0
             elif ref != "mean":
                 raise ValueError("motion reference must be 'mean' or 'first'")
-            base = i_step / n_steps
+            lo, hi = bounds[start + i_step]
             cur, mot = realign(
                 cur, voxel_size=voxel_size, reference=ref, mask=cur_mask,
-                progress=lambda lab, f, b=base: _tick(progress, None, "motion", b + f / n_steps),
+                progress=lambda lab, f, lo=lo, hi=hi: _tick(progress, None, "motion", lo + (hi - lo) * f),
                 cancel=cancel)
             step["params"] = mot.tolist()
         elif name == "smooth":
@@ -288,5 +311,6 @@ def run_pipeline(data: np.ndarray, tr: float, steps: list, *, voxel_size: Sequen
         else:
             raise ValueError("unknown step %r" % (name,))
         record.append(step)
-    _tick(progress, cancel, "done", 1.0)
+    if finished:
+        _tick(progress, cancel, "done", 1.0)
     return cur, record

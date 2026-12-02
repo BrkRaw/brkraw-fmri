@@ -1740,10 +1740,17 @@ class FmriController:
                     except Exception as exc:  # noqa: BLE001 - recompute
                         logging.getLogger(__name__).warning("fmri cache read: %s", exc)
 
+            bounds = preprocess.step_bounds(steps)
+
             def shown(label: str, frac: float) -> None:
-                i = min(int(frac * n_steps), n_steps - 1)
+                i = n_steps - 1
+                for j, (b0, b1) in enumerate(bounds):
+                    if frac < b1 - 1e-12:
+                        i = j
+                        break
                 if label == "motion":
-                    local = min(max(frac * n_steps - i, 0.0), 1.0)
+                    b0, b1 = bounds[i]
+                    local = min(max((frac - b0) / (b1 - b0), 0.0), 1.0) if b1 > b0 else 1.0
                     progress("motion correction %d/%d" % (int(round(local * n_left)), n_left), frac)
                 elif label == "done":
                     progress("preprocessing done", 1.0)
@@ -1753,20 +1760,15 @@ class FmriController:
             mask_arr = preprocess.intensity_mask(data)
             mc: Optional[np.ndarray] = None
             if n_mc:
-                def first(label: str, frac: float) -> None:
-                    if label != "done":
-                        shown(label, frac * n_mc / n_steps)
-
-                def second(label: str, frac: float) -> None:
-                    shown(label, (n_mc + frac * (n_steps - n_mc)) / n_steps)
-
                 cur, rec1 = preprocess.run_pipeline(data, tr, steps[:n_mc], voxel_size=vox, mask=mask_arr,
-                                                    motion=motion, progress=first, cancel=cancel)
+                                                    motion=motion, progress=shown, cancel=cancel,
+                                                    full_steps=steps, start=0)
                 mc = np.asarray(cur)
                 par = next((np.asarray(st["params"], dtype=float) for st in rec1 if st["name"] == "motion"), None)
                 if n_mc < n_steps:
                     out, rec2 = preprocess.run_pipeline(cur, tr, steps[n_mc:], voxel_size=vox, mask=mask_arr,
-                                                        motion=par, progress=second, cancel=cancel)
+                                                        motion=par, progress=shown, cancel=cancel,
+                                                        full_steps=steps, start=n_mc)
                 else:
                     out, rec2 = cur, []
                     shown("done", 1.0)
