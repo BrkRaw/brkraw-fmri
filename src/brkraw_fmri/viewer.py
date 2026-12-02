@@ -2098,7 +2098,7 @@ def _line_plot(canvas: Any, series: Sequence[Tuple[np.ndarray, np.ndarray, Optio
     canvas.delete("all")
     w = int(canvas.winfo_reqwidth()) if not canvas.winfo_width() > 1 else int(canvas.winfo_width())
     h = int(canvas.winfo_reqheight()) if not canvas.winfo_height() > 1 else int(canvas.winfo_height())
-    ml, mr, mt, mb = 46, 10, 20, 22  # y labels left of the plot area, x labels under it
+    mr, mt, mb = 10, 20, 22
     xs = [np.asarray(s[0], float) for s in series if len(s[0])]
     if not xs:
         canvas.create_text(w // 2, h // 2, text=title or "no data")
@@ -2120,6 +2120,15 @@ def _line_plot(canvas: Any, series: Sequence[Tuple[np.ndarray, np.ndarray, Optio
     if y1 == y0:
         y1 = y0 + 1.0
 
+    ylabels = ("%.3g" % y0, "%.3g" % y1)
+    try:
+        import tkinter.font as _tkfont
+        _font = _tkfont.nametofont("TkDefaultFont")
+        tw = max(int(_font.measure(t)) for t in ylabels)
+    except Exception:
+        tw = 7 * max(len(t) for t in ylabels)
+    ml = tw + 10  # y labels sit left of the frame, margin sized from the label text width
+
     def px(x: float) -> float:
         return ml + (x - x0) / (x1 - x0) * max(w - ml - mr, 1)
 
@@ -2130,8 +2139,8 @@ def _line_plot(canvas: Any, series: Sequence[Tuple[np.ndarray, np.ndarray, Optio
     canvas.create_text(w // 2, 9, text=title)
     canvas.create_text(ml, h - mb + 3, text="%.3g" % x0, anchor="nw")
     canvas.create_text(w - mr, h - mb + 3, text="%.3g" % x1, anchor="ne")
-    canvas.create_text(ml - 4, h - mb, text="%.3g" % y0, anchor="se")
-    canvas.create_text(ml - 4, mt, text="%.3g" % y1, anchor="ne")
+    canvas.create_text(ml - 4, h - mb, text=ylabels[0], anchor="se")
+    canvas.create_text(ml - 4, mt, text=ylabels[1], anchor="ne")
     for xm in marks:
         if x0 <= xm <= x1:
             canvas.create_line(px(xm), mt, px(xm), h - mb, fill="#d33", dash=(2, 2))
