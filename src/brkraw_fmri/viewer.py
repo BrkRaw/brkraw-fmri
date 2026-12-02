@@ -204,7 +204,8 @@ def compute_qc(data: np.ndarray, motion: Optional[np.ndarray], opts: Dict[str, A
     data = np.asarray(data, dtype=float)
     if data.ndim != 4:
         raise ValueError("data: got %dD, expected 4D" % data.ndim)
-    mask = preprocess.intensity_mask(data)
+    user = opts.get("mask_array")
+    mask = np.asarray(user, dtype=bool) if user is not None else preprocess.intensity_mask(data)
     radius = float(opts.get("radius_mm", 5.0))
     fd_thr = float(opts.get("fd_thr", 0.5))
     dv_thr = float(opts.get("dvars_thr", 1.5))
@@ -214,11 +215,14 @@ def compute_qc(data: np.ndarray, motion: Optional[np.ndarray], opts: Dict[str, A
         raise ValueError("motion: got %d rows, expected %d volumes" % (fd.shape[0], data.shape[3]))
     flags = qc.spikes(fd if fd is not None else np.zeros_like(dv), dv, fd_thr, dv_thr)
     summary = qc.qc_summary(data, mask, motion, radius_mm=radius, fd_thr=fd_thr, dvars_thr=dv_thr)
+    maps = [("tsnr", None, qc.tsnr(data, mask)), ("mean", None, qc.temporal_mean(data)),
+            ("std", None, qc.temporal_std(data))]
+    if user is not None:  # layers are NaN outside the chosen mask
+        maps = [(n, lb, np.where(mask, np.asarray(v, dtype=float), np.nan)) for n, lb, v in maps]
     return {
         "motion": motion, "fd": fd, "dvars": dv, "spikes": np.flatnonzero(flags).tolist(), "summary": summary,
         "carpet": qc.carpet(data, mask),
-        "maps": [("tsnr", None, qc.tsnr(data, mask)), ("mean", None, qc.temporal_mean(data)),
-                 ("std", None, qc.temporal_std(data))],
+        "maps": maps,
     }
 
 
@@ -282,6 +286,13 @@ DEFAULT_CMAPS = ("gray", "hot", "red", "green", "blue")
 GREY = "#6b6b6b"
 
 
+def _safe_int(text: str) -> Optional[int]:
+    try:
+        return int(float(text.strip()))
+    except ValueError:
+        return None
+
+
 def hrf_option(label: Any) -> str:
     """Internal hrf_model option ("none" for block, else "double-gamma") of a drop-down entry."""
     return "none" if str(label) in (HRF_BLOCK, "none", "boxcar") else "double-gamma"
@@ -341,6 +352,12 @@ def highpass_warning(cutoff_s: Optional[float], cycles: Dict[str, float]) -> Opt
     return None
 
 
+MASK_AUTO = "auto (intensity)"
+MASK_FILE = "file..."
+LABELS_NONE = "none"
+MISSING = "(missing)"
+
+
 class FmriController:
     """Everything the tab does, independent of Tk (``app`` supplies ``viewer_api``)."""
 
@@ -397,6 +414,11 @@ class FmriController:
         self._mask: Optional[np.ndarray] = None
         self.label_path: Optional[Path] = None
         self._labels: Optional[np.ndarray] = None
+        # Mask / Labels choices: None (auto / none), ("layer", id, name) or ("file", name)
+        self.mask_sel: Optional[Tuple[Any, ...]] = None
+        self.mask_value: Optional[int] = None
+        self.labels_sel: Optional[Tuple[Any, ...]] = None
+        self._layer_unsubs: List[Callable[[], None]] = []
         self._queue: "queue.Queue[Tuple[Callable, tuple]]" = queue.Queue()
         self._threads: List[threading.Thread] = []
         self._tokens: List[int] = []
@@ -447,6 +469,8 @@ class FmriController:
         self._labels = None
         self.mask_path = None
         self.label_path = None
+        self.mask_sel = None
+        self.labels_sel = None
         self.results = []
         self.layer_ids = []
         self.reset_working()
@@ -470,12 +494,102 @@ class FmriController:
     def load_mask(self, path: Any) -> None:
         self._mask = self._load_3d(path, "mask") != 0
         self.mask_path = Path(str(path))
+        self.mask_sel = ("file", self.mask_path.name)
         self.on_change("source")
 
     def load_labels(self, path: Any) -> None:
         self._labels = np.rint(self._load_3d(path, "labels")).astype(int)
         self.label_path = Path(str(path))
+        self.labels_sel = ("file", self.label_path.name)
         self.on_change("source")
+
+    # ---- mask and labels from viewer label layers
+    def mask_choices(self) -> List[str]:
+        """Entries of the Mask drop-down: auto, every label layer, the loaded file, file..."""
+        out = [MASK_AUTO] + [name for _i, name in self.label_layers()]
+        if self.mask_path is not None:
+            out.append("file: %s" % self.mask_path.name)
+        out.append(MASK_FILE)
+        return out
+
+    def labels_choices(self) -> List[str]:
+        out = [LABELS_NONE] + [name for _i, name in self.label_layers()]
+        if self.label_path is not None:
+            out.append("file: %s" % self.label_path.name)
+        out.append(MASK_FILE)
+        return out
+
+    def _selection_text(self, sel: Optional[Tuple[Any, ...]], default: str) -> str:
+        if sel is None:
+            return default
+        if sel[0] == "file":
+            return "file: %s" % sel[1]
+        if sel[1] not in {i for i, _n in self.label_layers()}:
+            return MISSING
+        return str(sel[2])
+
+    def mask_text(self) -> str:
+        return self._selection_text(self.mask_sel, MASK_AUTO)
+
+    def labels_text(self) -> str:
+        return self._selection_text(self.labels_sel, LABELS_NONE)
+
+    def _choose(self, text: str, what: str) -> Optional[Tuple[Any, ...]]:
+        default = MASK_AUTO if what == "mask" else LABELS_NONE
+        path = self.mask_path if what == "mask" else self.label_path
+        if text in (default, ""):
+            return None
+        if path is not None and text == "file: %s" % path.name:
+            return ("file", path.name)
+        for lid, name in self.label_layers():
+            if name == text:
+                return ("layer", lid, name)
+        cur = self.mask_sel if what == "mask" else self.labels_sel
+        if cur is not None and text == self._selection_text(cur, default):
+            return cur  # the (missing) layer stays chosen
+        raise ValueError("%s: got %r, expected %s, a label layer or a file" % (what, text, default))
+
+    def set_mask(self, text: str, value: Optional[int] = None) -> None:
+        """Choose the mask by its drop-down entry (a layer name, ``auto (intensity)`` or ``file: ...``)."""
+        self.mask_sel = self._choose(text, "mask")
+        self.mask_value = value
+        self.on_change("source")
+
+    def set_labels(self, text: str) -> None:
+        self.labels_sel = self._choose(text, "labels")
+        self.on_change("source")
+
+    def layer_array(self, sel: Tuple[Any, ...], what: str, shape: Sequence[int]) -> np.ndarray:
+        """Current content of the chosen label layer (integers), refused when gone or on another grid."""
+        if sel[1] not in {i for i, _n in self.label_layers()}:
+            raise ValueError("%s layer %s no longer exists" % (what, sel[2]))
+        arr = np.rint(np.asarray(self.layers.get_overlay_array(sel[1]), dtype=float)).astype(int)
+        if arr.shape != tuple(shape)[:3]:
+            raise ValueError("%s layer %s: grid %s differs from the data %s, expected the same shape"
+                             % (what, sel[2], arr.shape, tuple(shape)[:3]))
+        return arr
+
+    def user_mask(self, shape: Sequence[int]) -> Optional[np.ndarray]:
+        """The chosen layer mask (read now) or the loaded file mask; None for the automatic mask."""
+        sel = self.mask_sel
+        if sel is None:
+            return None
+        if sel[0] == "file":
+            if self._mask is not None and self._mask.shape == tuple(shape)[:3]:
+                return np.asarray(self._mask, dtype=bool)
+            return None
+        arr = self.layer_array(sel, "mask", shape)
+        m = (arr == int(self.mask_value)) if self.mask_value is not None else (arr != 0)
+        if not m.any():
+            raise ValueError("mask layer %s: got no voxels%s" % (
+                sel[2], "" if self.mask_value is None else " with label %d" % int(self.mask_value)))
+        return m
+
+    def current_labels(self, shape: Sequence[int]) -> Optional[np.ndarray]:
+        """Integer label volume of the loaded labels file (None when Labels is none or a layer)."""
+        if self.labels_sel is not None and self.labels_sel[0] == "file":
+            return self._labels
+        return None
 
     def _ijk(self) -> Tuple[int, int, int]:
         return tuple(int(v) for v in self.api.view.crosshair)  # type: ignore[return-value]
@@ -558,7 +672,8 @@ class FmriController:
                                  "(viewer_api.get_series) or open a 4D NIfTI")
         if np.ndim(data) != 4:
             raise ValueError("image: got %dD, expected a 4D scan" % np.ndim(data))
-        if self._mask is not None and self._mask.shape == tuple(np.shape(data)[:3]):
+        if (self._mask is not None and self.mask_sel is not None and self.mask_sel[0] == "file"
+                and self._mask.shape == tuple(np.shape(data)[:3])):
             data = data * self._mask[..., None]
         self._affine = np.asarray(affine, dtype=float)
         return data, self._affine
@@ -771,6 +886,12 @@ class FmriController:
             self._tokens.append(ev.subscribe(name, self._on_scan))
         for name in ("derived_shown", "derived_closed"):
             self._tokens.append(ev.subscribe(name, self._on_derived))
+        sub = getattr(getattr(api, "layers", None), "subscribe", None)
+        if callable(sub):  # layer added / removed / renamed: the Mask and Labels lists follow
+            try:
+                self._layer_unsubs.append(sub(self._on_layer_event))
+            except Exception:  # noqa: BLE001 - an older viewer
+                pass
 
     def detach(self) -> None:
         ev = getattr(getattr(self.app, "viewer_api", None), "events", None)
@@ -780,6 +901,15 @@ class FmriController:
             except Exception:  # noqa: BLE001
                 pass
         self._tokens = []
+        for unsub in self._layer_unsubs:
+            try:
+                unsub()
+            except Exception:  # noqa: BLE001
+                pass
+        self._layer_unsubs = []
+
+    def _on_layer_event(self, *args: Any, **kwargs: Any) -> None:
+        self.on_change("label_layers")
 
     def _on_crosshair(self, **kwargs: Any) -> None:
         self.on_change("crosshair")
@@ -844,7 +974,12 @@ class FmriController:
                                                   alpha=alpha))
 
     def analysis_mask(self, data: np.ndarray) -> np.ndarray:
-        """Brain mask of the working data (Averaged data are % change: the scan's mask is used)."""
+        """Mask of the working data: the chosen layer, else the intensity mask (Averaged data are
+        % change: the scan's mask is used; a file mask zeroes the scan outside it)."""
+        if self.mask_sel is not None and self.mask_sel[0] == "layer":
+            um = self.user_mask(np.shape(data))
+            if um is not None:
+                return um
         if self.data_kind == "Averaged" and self.averaged is not None:
             return preprocess.intensity_mask(self.raw_image()[0])
         return preprocess.intensity_mask(data)
@@ -1003,12 +1138,17 @@ class FmriController:
         percent = bool(opts.get("percent", True))
         durations = sorted(float(r["duration"]) for r in rows)
         duration = durations[len(durations) // 2]
+        um = self.user_mask(np.shape(data))
 
         def job(progress: Callable[[str, float], None], cancel: threading.Event) -> Dict[str, Any]:
             res = epochs.image_epoch_average(data, onsets, tr, pre=pre, post=post, percent=percent,
                                              progress=progress, cancel=cancel)
             if res["n_events"] == 0:
                 raise ValueError("average: every event window falls outside the run")
+            if um is not None:  # a chosen mask: voxels outside are NaN in the averaged image
+                avg = np.asarray(res["data"], dtype=float).copy()
+                avg[~um] = np.nan
+                res = dict(res, data=avg)
             return res
 
         def done(res: Dict[str, Any]) -> None:
@@ -1207,10 +1347,20 @@ class FmriController:
             data, _ = self.image()
             x, y, z = self._ijk()
             return np.asarray(data[x, y, z, :], dtype=float), "voxel %d,%d,%d" % (x, y, z)
-        if source == "label" and self._labels is not None:
+        if source == "label" and layer is None and self.labels_sel is not None and self.labels_sel[0] == "layer":
+            layer = self.labels_sel[1]
+        local = None
+        if source == "label" and layer is not None and hasattr(self.layers, "get_overlay_array") \
+                and layer in {i for i, _n in self.label_layers()}:
             data, _ = self.image()
-            ids = [int(label)] if label is not None else sorted(int(v) for v in np.unique(self._labels) if v)
-            sel = np.isin(self._labels, ids) if ids else np.zeros(self._labels.shape, bool)
+            local = self.layer_array(("layer", layer, self._layer_name(layer)), "labels", np.shape(data))
+        elif source == "label" and layer is None:
+            data, _ = self.image()
+            local = self.current_labels(np.shape(data))
+        if source == "label" and local is not None:
+            data, _ = self.image()
+            ids = [int(label)] if label is not None else sorted(int(v) for v in np.unique(local) if v)
+            sel = np.isin(local, ids) if ids else np.zeros(local.shape, bool)
             if not sel.any():
                 raise ValueError("label: got no voxels")
             return np.asarray(data[sel].mean(axis=0), dtype=float), "label %s" % (ids[0] if ids else "")
@@ -1340,6 +1490,9 @@ class FmriController:
         if not mask.any():
             raise ValueError("empty mask")
         return mask
+
+    def _layer_name(self, lid: str) -> str:
+        return next((n for i, n in self.label_layers() if i == lid), str(lid))
 
     def label_layers(self) -> List[Tuple[str, str]]:
         """(layer id, name) of the viewer's label layers."""
@@ -1518,6 +1671,10 @@ class FmriController:
         vox = voxel_size_from_affine(affine)
         correct = bool(opts.get("motion_correct"))
         cmap, alpha = str(opts.get("cmap", "viridis")), float(opts.get("alpha", 0.8))
+        opts = dict(opts)
+        um = self.user_mask(np.shape(data))
+        if um is not None:
+            opts["mask_array"] = um
 
         def job(progress: Callable[[str, float], None], cancel: threading.Event) -> dict:
             d, m = data, motion
@@ -1730,9 +1887,28 @@ class FmriViewerHook:
         srcf = ttk.Frame(top)
         srcf.grid(row=1, column=1, columnspan=4, sticky="w")
         ttk.Button(srcf, text="NIfTI file...", command=lambda: guarded_browse("data")).pack(side="left", **PAD)
-        ttk.Button(srcf, text="Mask...", command=lambda: guarded_browse("mask")).pack(side="left", **PAD)
-        ttk.Button(srcf, text="Labels...", command=lambda: guarded_browse("labels")).pack(side="left", **PAD)
         ttk.Label(srcf, textvariable=nii_var).pack(side="left", **PAD)
+        mk = ttk.Frame(top)
+        mk.grid(row=3, column=0, columnspan=5, sticky="w")
+        mask_var, mask_val = tk.StringVar(value=MASK_AUTO), tk.StringVar(value="")
+        labels_var = tk.StringVar(value=LABELS_NONE)
+        ttk.Label(mk, text="Mask").pack(side="left", **PAD)
+        mask_box = ttk.Combobox(mk, textvariable=mask_var, values=(MASK_AUTO, MASK_FILE), width=18,
+                                state="readonly", postcommand=lambda: refresh_mask_lists())
+        mask_box.pack(side="left", **PAD)
+        ttk.Label(mk, text="label").pack(side="left", **PAD)
+        ttk.Entry(mk, textvariable=mask_val, width=5).pack(side="left", **PAD)
+        ttk.Label(mk, text="Labels").pack(side="left", **PAD)
+        labels_box = ttk.Combobox(mk, textvariable=labels_var, values=(LABELS_NONE, MASK_FILE), width=18,
+                                  state="readonly", postcommand=lambda: refresh_mask_lists())
+        labels_box.pack(side="left", **PAD)
+        mask_tip = ("Mask: GLM, Resting state and QC run only inside it; saved maps are 0 outside, layers are NaN "
+                    "outside. Average uses the full image unless a mask is set (then voxels outside are NaN). "
+                    "label: empty = every non-zero voxel of the layer, a number = only that label value.")
+        mask_help = ttk.Label(mk, text="(?)")
+        mask_help.pack(side="left", **PAD)
+        for w_ in (mask_box, mask_help):
+            w_.bind("<Enter>", lambda e: status_var.set(mask_tip))
         ttk.Label(top, text="Data").grid(row=2, column=0, sticky="w", **PAD)
         data_box = ttk.Combobox(top, textvariable=data_var, values=("Raw",), width=14, state="readonly")
         data_box.grid(row=2, column=1, columnspan=2, sticky="w", **PAD)
@@ -1747,6 +1923,7 @@ class FmriViewerHook:
         run_buttons: List[Tuple[Any, Optional[Callable[[], bool]]]] = []
         prog_widgets: List[Tuple[Any, Any, Any]] = []
         on_labels: List[Tuple[Any, str]] = []
+        seed_boxes: List[Any] = []
 
         def num(var: Any, default: float) -> float:
             try:
@@ -1763,6 +1940,48 @@ class FmriViewerHook:
                 nii_var.set(Path(path).name)
             else:
                 (ctl.load_mask if kind == "mask" else ctl.load_labels)(path)
+                refresh_mask_lists()
+
+        def mask_value() -> Optional[int]:
+            txt = mask_val.get().strip()
+            if not txt:
+                return None
+            try:
+                return int(float(txt))
+            except ValueError:
+                raise ValueError("mask label: got %r, expected a number or empty" % txt)
+
+        def refresh_mask_lists() -> None:
+            mask_box.configure(values=tuple(ctl.mask_choices()))
+            labels_box.configure(values=tuple(ctl.labels_choices()))
+            mask_var.set(ctl.mask_text())
+            labels_var.set(ctl.labels_text())
+            names = tuple(n for _i, n in ctl.label_layers())
+            for box in seed_boxes:
+                box.configure(values=names)
+
+        def on_mask_chosen(_e: Any = None) -> None:
+            def go() -> None:
+                if mask_var.get() == MASK_FILE:
+                    refresh_mask_lists()
+                    guarded_browse("mask")
+                    return
+                ctl.set_mask(mask_var.get(), mask_value())
+                status_var.set("mask: %s" % ctl.mask_text())
+            guarded(go)
+
+        def on_labels_chosen(_e: Any = None) -> None:
+            def go() -> None:
+                if labels_var.get() == MASK_FILE:
+                    refresh_mask_lists()
+                    guarded_browse("labels")
+                    return
+                ctl.set_labels(labels_var.get())
+            guarded(go)
+
+        mask_box.bind("<<ComboboxSelected>>", on_mask_chosen)
+        labels_box.bind("<<ComboboxSelected>>", on_labels_chosen)
+        mask_val.trace_add("write", lambda *_a: setattr(ctl, "mask_value", _safe_int(mask_val.get())))
 
         def guarded(fn: Callable[[], Any]) -> None:
             try:
@@ -2158,15 +2377,23 @@ class FmriViewerHook:
         ttk.Label(mtf, text="seed from").grid(row=4, column=0, sticky="w", **PAD)
         ttk.Combobox(mtf, textvariable=rv["seed"], values=("crosshair", "roi", "label"), width=10,
                      state="readonly").grid(row=4, column=1, sticky="w", **PAD)
-        entry(mtf, "label layer", rv["layer"], 5, 0, 8)
+        ttk.Label(mtf, text="label layer").grid(row=5, column=0, sticky="w", **PAD)
+        seed_box = ttk.Combobox(mtf, textvariable=rv["layer"], values=(), width=14, state="readonly",
+                                postcommand=lambda: refresh_mask_lists())
+        seed_box.grid(row=5, column=1, sticky="w", **PAD)
+        seed_boxes.append(seed_box)
         entry(mtf, "label", rv["label"], 5, 2, 5)
+
+        def seed_layer_id() -> Optional[str]:
+            name = rv["layer"].get()
+            return next((i for i, n in ctl.label_layers() if n == name), None) if name else None
 
         def rest_opts() -> Dict[str, Any]:
             mets = [m for m, k in (("alff", "alff"), ("falff", "falff"), ("reho", "reho"),
                                    ("fc_strength", "fc"), ("seed_fc", "seed")) if rb[k].get()]
             return {"low": num(rv["low"], 0.01), "high": num(rv["high"], 0.1), "mask": rb["mask"].get(),
                     "metrics": mets, "reho_neighbours": int(num(rv["reho"], 27)), "seed": rv["seed"].get(),
-                    "seed_layer": rv["layer"].get() or None, "seed_label_index": int(num(rv["label"], 1)),
+                    "seed_layer": seed_layer_id(), "seed_label_index": int(num(rv["label"], 1)),
                     "tr": ctl.tr}
 
         action(rf, 2, "Calculate", lambda: guarded(lambda: ctl.run_rest(rest_opts())))
@@ -2339,6 +2566,8 @@ class FmriViewerHook:
                 pass
             if what == "tr" and ctl.tr is not None:
                 tr_var.set("%g" % ctl.tr)
+            if what in ("source", "label_layers", "invalidated", "header_tr"):
+                refresh_mask_lists()
             if what in ("header_tr", "source"):
                 h = ctl.header_tr()
                 hdr_var.set("header: %g s" % h if h is not None else "")
