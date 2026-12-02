@@ -2706,13 +2706,13 @@ class FmriViewerHook:
         res_hint = tk.StringVar(value="Run the GLM in GLM model first")
         res_hint_label = ttk.Label(rp, textvariable=res_hint, foreground=GREY)
         res_hint_label.grid(row=0, column=0, sticky="w", padx=6, pady=6)
-        rb = ttk.Frame(rp)
-        rb.columnconfigure(0, weight=1)
+        results_frame = ttk.Frame(rp)
+        results_frame.columnconfigure(0, weight=1)
         cl_con, cl_map = tk.StringVar(value=""), tk.StringVar(value="z")
         cl_min, cl_two = tk.StringVar(value="5"), tk.BooleanVar(value=True)
         cl_conn, cl_adv = tk.StringVar(value="26"), tk.BooleanVar(value=False)
 
-        mpf = frame(rb, "Map", 0)
+        mpf = frame(results_frame, "Map", 0)
         ttk.Label(mpf, text="contrast").grid(row=0, column=0, sticky="w", **PAD)
         cl_combo = ttk.Combobox(mpf, textvariable=cl_con, values=(), width=14, state="readonly")
         cl_combo.grid(row=0, column=1, sticky="w", **PAD)
@@ -2722,7 +2722,7 @@ class FmriViewerHook:
         entry(mpf, "threshold |value|", g["thr"], 1, 0, 6)
         ttk.Checkbutton(mpf, text="two-sided", variable=cl_two).grid(row=1, column=2, columnspan=2, sticky="w", **PAD)
 
-        lyf = frame(rb, "Show as layer (all maps are computed and saved)", 1)
+        lyf = frame(results_frame, "Show as layer (all maps are computed and saved)", 1)
         layer_box = ttk.Frame(lyf)
         layer_box.grid(row=0, column=0, columnspan=4, sticky="ew")
         ttk.Label(lyf, text="colour map").grid(row=1, column=0, sticky="w", **PAD)
@@ -2755,7 +2755,7 @@ class FmriViewerHook:
                                 command=lambda: guarded(apply_layers)).grid(
                     row=i // 4, column=i % 4, sticky="w", padx=4)
 
-        clf = frame(rb, "Clusters", 2)
+        clf = frame(results_frame, "Clusters", 2)
         ttk.Label(clf, text="min size (voxels)").grid(row=0, column=0, sticky="w", **PAD)
         ttk.Entry(clf, textvariable=cl_min, width=6).grid(row=0, column=1, sticky="w", **PAD)
         adv = ttk.Frame(clf)
@@ -2808,7 +2808,7 @@ class FmriViewerHook:
         ctree.grid(row=2, column=0, columnspan=4, sticky="ew", **PAD)
 
         # time plot
-        tpf = frame(rb, "Time plot (data and fitted model, in the viewer's plot window)", 3)
+        tpf = frame(results_frame, "Time plot (data and fitted model, in the viewer's plot window)", 3)
         tp_src, tp_idx, tp_cond = tk.StringVar(value="crosshair"), tk.StringVar(value="1"), tk.BooleanVar(value=False)
         ttk.Label(tpf, text="at").grid(row=0, column=0, sticky="w", **PAD)
         ttk.Combobox(tpf, textvariable=tp_src, values=("crosshair", "ROI", "cluster", "label"), width=10,
@@ -2867,9 +2867,9 @@ class FmriViewerHook:
         def show_results(on: bool) -> None:
             if on:
                 res_hint_label.grid_remove()
-                rb.grid(row=1, column=0, sticky="ew")
+                results_frame.grid(row=1, column=0, sticky="ew")
             else:
-                rb.grid_remove()
+                results_frame.grid_remove()
                 res_hint_label.grid()
 
 
@@ -3034,7 +3034,7 @@ class FmriViewerHook:
             "cmap": g["cmap"], "pp": pp, "glm": g, "avg_glm_button": avg_glm_btn,
             "hrf_fields": hrf_fields, "reset_button": reset_btn, "derivatives_box": der_box,
             "contrasts_box": ctext, "contrasts_text": ct_get, "cluster_tree": ctree, "results_tab": rp,
-            "results_hint": res_hint_label, "results_body": rb, "contrast": cl_con, "map": cl_map,
+            "results_hint": res_hint_label, "results_body": results_frame, "contrast": cl_con, "map": cl_map,
             "tp_source": tp_src, "tp_number": tp_idx, "tp_box": tp_box, "find_clusters": find_clusters_gui,
             "run_glm": run_glm_gui, "notebook": nb}
         root.fmri_glm_opts = glm_opts  # type: ignore[attr-defined]
