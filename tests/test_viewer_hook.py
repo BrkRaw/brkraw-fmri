@@ -875,11 +875,13 @@ class DerivedAPI(LabelAPI):
     def show_derived(self, data, affine, *, name, tr=None):
         self.derived.append((name, np.asarray(data), tr))
         self.derived_name = name
+        self.events.emit("viewer_invalidated")
         self.events.emit("derived_shown", name=name)
 
     def close_derived(self):
         self.closed += 1
         self.derived_name = None
+        self.events.emit("viewer_invalidated")
         self.events.emit("derived_closed")
 
 
@@ -1148,3 +1150,14 @@ def test_thresholded_layers_are_nan_below_threshold_and_outside_mask(tmp_path):
         assert np.isnan(a[~keep]).all() and np.isfinite(a[keep]).all()
     assert np.isfinite(arrs["GLM beta: stim"]).all()  # not a t/z map: unthresholded
     assert np.isfinite(np.asarray(ctl.glm_maps["stim:z"])).all()  # saved maps stay unthresholded
+
+
+def test_own_show_derived_keeps_data_foreign_invalidation_discards(tmp_path):
+    ctl = derived_ctl(tmp_path)
+    ctl.run_preprocess({"discard": 2, "detrend": 1})
+    ctl.wait()
+    assert ctl.data_kind == "Preprocessed"
+    ctl.show_derived(np.zeros((4, 4, 2, 3)), "Other")
+    assert ctl.data_kind == "Preprocessed" and ctl.preprocessed is not None
+    ctl.app.viewer_api.events.emit("viewer_invalidated")
+    assert ctl.data_kind == "Raw" and ctl.preprocessed is None

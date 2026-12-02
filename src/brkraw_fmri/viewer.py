@@ -420,6 +420,8 @@ class FmriController:
             return ("external", getattr(api, "scan_id", None))
         return (getattr(api, "scan_id", None), getattr(api, "reco_id", None))
 
+    _own_show = False
+
     def reset_working(self) -> None:
         """Forget Preprocessed / Averaged data and layers of the previous image (back to Raw)."""
         self.preprocessed = None
@@ -668,7 +670,11 @@ class FmriController:
         tr = self.tr if isinstance(self.tr, (int, float)) and self.tr and self.tr > 0 else None
         fn = getattr(self.api, "show_derived", None)
         if callable(fn):
-            fn(arr, affine, name=name, tr=tr)
+            self._own_show = True  # the viewer fires viewer_invalidated/derived_shown for our own call
+            try:
+                fn(arr, affine, name=name, tr=tr)
+            finally:
+                self._own_show = False
             return True
         self.remove_layer(self.derived_layer)
         vol = arr.mean(axis=3) if arr.ndim == 4 else arr
@@ -710,10 +716,14 @@ class FmriController:
         self.on_change("header_tr")
 
     def _on_derived(self, **kwargs: Any) -> None:
+        if self._own_show:
+            return
         self.remove_tab_layers()  # another image is shown: drop the layers made for the previous one
         self.on_change("layers")
 
     def _on_invalidated(self, **kwargs: Any) -> None:
+        if self._own_show:
+            return
         self._series = None
         self._affine = None
         self.reset_working()
