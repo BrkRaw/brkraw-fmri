@@ -1278,8 +1278,8 @@ def test_tab_fixes_in_tk(tmp_path):
                   and str(w.cget("textvariable")) == str(v["cmap"])]
         assert len(combos) == 1 and str(combos[0].cget("state")) == "readonly"
         assert tuple(combos[0].cget("values")) == viewer.layer_cmaps(None)
-        # 6 averaged button disabled until an average exists
-        assert "disabled" in v["avg_glm_button"].state()
+        # 6 the GLM data drop-down offers no Averaged until an average exists; no averaged-block button
+        assert "avg_glm_button" not in v and "Averaged" not in v["input_boxes"]["glm"][1].cget("values")
     finally:
         root.destroy()
 
@@ -1526,7 +1526,7 @@ def test_rerun_glm_on_preprocessed_keeps_clusters_and_uses_full_series(tmp_path)
     assert ctl.cluster_table and ctl.cluster_layer
     layer = ctl.cluster_layer
     n_avg = int(ctl.glm_result.X.shape[0])
-    ctl.select_data("Preprocessed")
+    ctl.set_input("glm", "Preprocessed")
     ctl.run_glm({"contrasts": [{"name": "stim", "vector": "1"}]})
     ctl.wait()
     assert ctl.glm_maps, ctl.status

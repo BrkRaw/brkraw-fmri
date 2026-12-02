@@ -176,6 +176,34 @@ def mask_mean(data: np.ndarray, mask: Optional[np.ndarray]) -> np.ndarray:
     return arr[m].mean(axis=0)
 
 
+NORMALISE_METHODS = ("none", "grand-mean", "percent", "zscore")
+NORMALISE_UNITS = {"grand-mean": "grand mean = 100", "percent": "% signal change", "zscore": "z-score"}
+
+
+def normalise(data: np.ndarray, method: str = "none", mask: Optional[np.ndarray] = None) -> np.ndarray:
+    """Signal normalisation. ``grand-mean``: the mean over the mask (default all voxels) and time -> 100
+    (SPM); ``percent``: (x - voxel temporal mean) / voxel temporal mean * 100 (0 where the mean is 0);
+    ``zscore``: (x - mean) / SD per voxel over time (0 where the SD is 0)."""
+    arr = _as4d(data)
+    if method == "none":
+        return arr.copy()
+    if method == "grand-mean":
+        m = _check_mask(arr, mask)
+        mean = float(arr.mean() if m is None or not m.any() else arr[m].mean())
+        if mean == 0:
+            raise ValueError("grand-mean scaling: the mean is 0")
+        return arr * (100.0 / mean)
+    mu = arr.mean(axis=3, keepdims=True)
+    if method == "percent":
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.where(mu != 0, 100.0 * (arr - mu) / np.where(mu != 0, mu, 1.0), 0.0)
+    if method == "zscore":
+        sd = arr.std(axis=3, keepdims=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.where(sd > 0, (arr - mu) / np.where(sd > 0, sd, 1.0), 0.0)
+    raise ValueError("normalise: got %r, expected one of %s" % (method, ", ".join(NORMALISE_METHODS)))
+
+
 def run_pipeline(data: np.ndarray, tr: float, steps: list, *, voxel_size: Sequence[float],
                  mask: Optional[np.ndarray] = None,
                  motion: Optional[np.ndarray] = None,
@@ -186,6 +214,8 @@ def run_pipeline(data: np.ndarray, tr: float, steps: list, *, voxel_size: Sequen
     its parameters: discard {n}; detrend {order}; regress {motion: 6|12|24, global: bool,
     mask_mean: bool}; bandpass {low, high}; smooth {fwhm_mm}; mask {threshold} (sets the mask
     from intensity when no mask is given). ``record`` lists the applied steps in order.
+
+    normalise {method: none|grand-mean|percent|zscore} (the last step; the record carries its units).
 
     Also: motion {reference: "mean"|"first"} realigns the series and keeps its parameters for a
     later regress step (and in the record as ``params``); highpass {cutoff_hz}. ``progress``
@@ -245,6 +275,12 @@ def run_pipeline(data: np.ndarray, tr: float, steps: list, *, voxel_size: Sequen
             step["params"] = mot.tolist()
         elif name == "smooth":
             cur = smooth(cur, float(step["fwhm_mm"]), voxel_size)
+        elif name == "normalise":
+            method = str(step.get("method", "none"))
+            if method not in NORMALISE_METHODS:
+                raise ValueError("normalise: got %r, expected one of %s" % (method, ", ".join(NORMALISE_METHODS)))
+            cur = normalise(cur, method, cur_mask)
+            step["units"] = NORMALISE_UNITS.get(method, "")
         elif name == "mask":
             if cur_mask is None:
                 cur_mask = intensity_mask(cur, step.get("threshold"))

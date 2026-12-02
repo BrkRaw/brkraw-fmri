@@ -13,13 +13,14 @@ Rules kept here:
 """
 from __future__ import annotations
 
+import contextlib
 import inspect
 import logging
 import queue
 import re
 import threading
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -501,6 +502,8 @@ class FmriController:
         self.motion_corrected: Optional[np.ndarray] = None  # Preprocess: the series right after motion correction
         self._mc_key: Optional[str] = None
         self.sem_shown = False  # Data shows the SEM image of the Averaged data
+        self.glm_kind: Optional[str] = None  # the data the last GLM ran on
+        self.inputs: Dict[str, str] = {}  # per action: the data it runs on (empty = default)
         self.marker_mode = "bands"  # paradigm markers on plots sent to the viewer: bands | lines | off
         self.cluster_extent: Optional[Dict[str, Any]] = None  # last auto min size (k, fwhm_vox, n_sim ...)
         self.extent_text = ""
@@ -733,6 +736,7 @@ class FmriController:
         self.sem_shown = False
         self.cluster_extent, self.extent_text = None, ""
         self.data_kind = "Raw"
+        self.inputs = {}
         self.remove_tab_layers()
         # results belong to one image: no cache across scans (saved files stay on disk)
         had = bool(self.results or self.rest_results or self.glm_maps)
@@ -920,7 +924,8 @@ class FmriController:
                 out["Averaged (cached)"] = files[0]
         return out
 
-    def _use_cached(self, label: str) -> None:
+    def _use_cached(self, label: str, show: bool = True) -> None:
+        view = (self.data_kind, self.sem_shown)
         path = self._cached_labels().get(label)
         if path is None:
             raise ValueError("data: %s does not exist, expected one of %s" % (label, ", ".join(self.available_data())))
@@ -932,7 +937,8 @@ class FmriController:
             self.block_events = []
             self.sem_shown = False
             self.data_kind = MC_NAME
-            self.show_derived(self.motion_corrected, MC_NAME)
+            if show:
+                self.show_derived(self.motion_corrected, MC_NAME)
         elif label.startswith("Preprocessed"):
             data, record = self._read_cached_preprocessed(path)
             self.preprocessed = data
@@ -944,14 +950,107 @@ class FmriController:
             self.preproc_motion = next((np.asarray(st["params"], dtype=float) for st in record
                                         if st["name"] == "motion"), None)
             self.data_kind = "Preprocessed"
-            self.show_derived(self.preprocessed, "Preprocessed")
+            if show:
+                self.show_derived(self.preprocessed, "Preprocessed")
         else:
             self.averaged = self._read_cached_averaged(path)
             self.block_events = []
             self.data_kind = "Averaged"
             self.sem_shown = False
-            self.show_derived(self.averaged["data"], "Averaged")
+            if show:
+                self.show_derived(self.averaged["data"], "Averaged")
+        if not show:  # an input choice never changes what the viewer shows
+            self.data_kind, self.sem_shown = view
         self.set_status("%s: read from the cache" % label.split(" (")[0])
+
+    # ---- the data each action runs on (View, the top bar, only says what the viewer shows)
+    INPUT_ALLOWED: Dict[str, Tuple[str, ...]] = {
+        "average": ("Raw", MC_NAME, "Preprocessed"),
+        "glm": ("Raw", MC_NAME, "Preprocessed", "Averaged"),
+        "rest": (MC_NAME, "Preprocessed"),
+        "qc": ("Raw", MC_NAME, "Preprocessed"),
+    }
+    INPUT_TITLE = {"average": "Average", "glm": "GLM", "rest": "Resting state", "qc": "QC"}
+    _PROCESSED = ("Averaged", "Preprocessed", MC_NAME, "Raw")  # most processed first
+
+    def input_options(self, action: str) -> List[str]:
+        """Data ``action`` can run on for the shown scan (in memory, or cached: '... (cached)')."""
+        allowed = self.INPUT_ALLOWED[action]
+        return [n for n in self.available_data() if n.split(" (")[0] in allowed]
+
+    def _input_present(self, kind: str) -> bool:
+        return {"Raw": True, MC_NAME: self.motion_corrected is not None,
+                "Preprocessed": self.preprocessed is not None,
+                "Averaged": self.averaged is not None}.get(kind, False)
+
+    def input_for(self, action: str) -> Optional[str]:
+        """The data ``action`` runs on: the chosen one, else the shown data when the action accepts it,
+        else the most processed data it accepts. None when it accepts nothing that exists."""
+        allowed = self.INPUT_ALLOWED[action]
+        pick = self.inputs.get(action)
+        if pick in allowed and self._input_present(pick):
+            return pick
+        if self.data_kind in allowed and self._input_present(self.data_kind):
+            return self.data_kind
+        for kind in self._PROCESSED:
+            if kind in allowed and self._input_present(kind):
+                return kind
+        return None
+
+    def data_units(self, kind: Optional[str] = None) -> str:
+        """Units of the data an action runs on: what Preprocess' normalise step made them, else ''."""
+        kind = self.data_kind if kind is None else kind
+        if kind != "Preprocessed":
+            return ""
+        for st in self.pipeline_record:
+            if st.get("name") == "normalise":
+                return str(st.get("units") or preprocess.NORMALISE_UNITS.get(str(st.get("method")), ""))
+        return ""
+
+    def glm_block_events(self) -> List[Row]:
+        a = self.averaged
+        return epochs.single_block_events(a["pre"], a["duration"]) if a is not None else []
+
+    def input_text(self, action: str) -> str:
+        """'GLM on: Averaged (5 events, -2..20 s)': the input an action names in its status or Model text."""
+        kind = self.input_for(action)
+        title = self.INPUT_TITLE[action]
+        if kind is None:
+            return "%s on: no data" % title
+        extra = ""
+        if kind == "Averaged" and self.averaged is not None:
+            a = self.averaged
+            extra = " (%d events, -%g..%g s)" % (a["n_events"], a["pre"], a["post"])
+        return "%s on: %s%s" % (title, kind, extra)
+
+    def set_input(self, action: str, label: str) -> None:
+        """Choose the data of one action. Cached data are read from the cache (the viewer keeps its view)."""
+        opts = self.input_options(action)
+        if label not in opts:
+            raise ValueError("data for %s: got %r, expected one of %s" % (action, label, ", ".join(opts) or "none"))
+        if label.endswith("(cached)"):
+            self._use_cached(label, show=False)
+        kind = label.split(" (")[0]
+        self.inputs[action] = kind
+        if action == "glm":
+            self.block_events = self.glm_block_events() if kind == "Averaged" else []
+            self.on_change("events")
+        self.on_change("inputs")
+        self.set_status(self.input_text(action))
+
+    @contextlib.contextmanager
+    def input_scope(self, action: str) -> Iterator[Optional[str]]:
+        """While open, the working data (``data_kind``) is the input of ``action``; the view is restored."""
+        kind = self.input_for(action)
+        prev, prev_sem = self.data_kind, self.sem_shown
+        if kind is not None:
+            self.data_kind = kind
+        if action == "glm":
+            self.block_events = self.glm_block_events() if kind == "Averaged" else []
+        try:
+            yield kind
+        finally:
+            self.data_kind, self.sem_shown = prev, prev_sem
 
     def available_data(self) -> List[str]:
         out = ["Raw"]
@@ -1379,7 +1478,7 @@ class FmriController:
         return cut
 
     # ---- preprocess
-    PREPROCESS_ORDER = ("discard", "motion", "detrend", "filter", "regress", "smooth")
+    PREPROCESS_ORDER = ("discard", "motion", "detrend", "filter", "regress", "smooth", "normalise")
 
     def preprocess_steps(self, opts: Dict[str, Any]) -> List[dict]:
         """Selected steps in their fixed order (discard, motion, detrend, filter, regress, smooth)."""
@@ -1407,6 +1506,11 @@ class FmriController:
                           "global": bool(opts.get("global_signal"))})
         if opts.get("smooth"):
             steps.append({"name": "smooth", "fwhm_mm": float(opts["smooth"])})
+        norm = str(opts.get("normalise", "none") or "none")
+        if norm not in preprocess.NORMALISE_METHODS:
+            raise ValueError("normalise: got %r, expected one of %s" % (norm, ", ".join(preprocess.NORMALISE_METHODS)))
+        if norm != "none":
+            steps.append({"name": "normalise", "method": norm})
         if not steps:
             self.set_status("choose at least one preprocessing step")
             raise ValueError("steps: got none, expected at least one preprocessing step")
@@ -1424,7 +1528,7 @@ class FmriController:
         n_steps = len(steps)
         label_of = {"discard": "discard volumes", "motion": "motion correction", "detrend": "detrend",
                     "highpass": "high-pass filter", "bandpass": "band-pass filter",
-                    "regress": "nuisance regression", "smooth": "smoothing"}
+                    "regress": "nuisance regression", "smooth": "smoothing", "normalise": "normalise"}
         n_left = n_vol - sum(int(st["n"]) for st in steps if st["name"] == "discard")  # discard runs first
         folder = self.scan_cache_folder()
         did = self._data_id()
@@ -1540,6 +1644,10 @@ class FmriController:
         return self.raw_image()[0], 0.0
 
     def run_average(self, opts: Dict[str, Any]) -> threading.Thread:
+        with self.input_scope("average"):
+            return self._run_average(opts)
+
+    def _run_average(self, opts: Dict[str, Any]) -> threading.Thread:
         """Image-level epoch average of the chosen data; the averaged 4D is shown with show_derived."""
         tr = self.need_tr(opts)
         affine = self.raw_image()[1]
@@ -1560,13 +1668,15 @@ class FmriController:
         onsets = [float(r["onset"]) - shift for r in rows]
         pre, post = float(opts.get("pre", 2.0)), float(opts.get("post", 20.0))
         percent = bool(opts.get("percent", True))
+        # data already in % signal change (Preprocess normalise): "% change from pre" subtracts the pre mean
+        subtract = percent and source_name == "Preprocessed" and self.data_units("Preprocessed") == "% signal change"
         durations = sorted(float(r["duration"]) for r in rows)
         duration = durations[len(durations) // 2]
         um = self.user_mask(np.shape(data))
         folder = self.scan_cache_folder()
         did = self._data_id()
         key = self._proc_key("averaged", {"source": (pp_key if source_name != MC_NAME else "mc:%s" % pp_key) if from_pp else "raw", "cond": cond or "all",
-                           "pre": pre, "post": post, "percent": percent, "tr": tr, "shift": shift,
+                           "pre": pre, "post": post, "percent": percent, "subtract": subtract, "tr": tr, "shift": shift,
                            "events": [[float(r["onset"]), float(r["duration"]), str(r["trial_type"])]
                                       for r in rows], "mask": self._mask_key()})
         note0 = self._cache_note(folder)
@@ -1582,7 +1692,7 @@ class FmriController:
                     except Exception as exc:  # noqa: BLE001 - recompute
                         logging.getLogger(__name__).warning("fmri cache read: %s", exc)
             res = epochs.image_epoch_average(data, onsets, tr, pre=pre, post=post, percent=percent,
-                                             progress=progress, cancel=cancel)
+                                             subtract=subtract, progress=progress, cancel=cancel)
             if res["n_events"] == 0:
                 raise ValueError("average: every event window falls outside the run")
             if um is not None:  # a chosen mask: voxels outside are NaN in the averaged image
@@ -1593,7 +1703,7 @@ class FmriController:
                     sem_arr = np.asarray(sem_arr, dtype=float).copy()
                     sem_arr[~um] = np.nan
                 res = dict(res, data=avg, sem=sem_arr)
-            res = dict(res, pre=pre, post=post, condition=cond or "all", duration=duration, percent=percent,
+            res = dict(res, pre=pre, post=post, condition=cond or "all", duration=duration, percent=percent, subtract=subtract,
                        source=source_name, onsets=[float(o) for o in onsets])
             note = note0
             if folder is not None:
@@ -1618,17 +1728,19 @@ class FmriController:
             self.data_kind = "Averaged"
             self.sem_shown = False
             self.show_derived(res["data"], "Averaged")
-            self._done_status("%d events averaged, %d skipped%s" % (res["n_events"], res["n_skipped"],
-                                                                    " (%s)" % note if note else ""))
+            self._done_status("%d events averaged, %d skipped%s%s" % (
+                res["n_events"], res["n_skipped"], " (%s)" % note if note else "",
+                "; data already in % signal change: pre mean subtracted" if res.get("subtract") else ""))
             self.on_change("data")
 
         return self.job("Average", job, done)
 
     def glm_on_averaged_block(self) -> None:
-        """Switch Data to Averaged and fill one block (onset pre, the condition's duration) for GLM."""
+        """Choose Averaged as the GLM data (the block is set up automatically; no button needs this)."""
         if self.averaged is None:
             raise ValueError("average: run Average first")
         a = self.averaged
+        self.inputs["glm"] = "Averaged"
         self.block_events = epochs.single_block_events(a["pre"], a["duration"])
         self.data_kind = "Averaged"
         self.on_change("events")
@@ -1643,9 +1755,24 @@ class FmriController:
                 out[k] = float(opts[k])
         return out
 
-    def describe_glm_model(self, opts: Dict[str, Any], events: Optional[Sequence[Row]] = None) -> List[str]:
-        """Current model text: HRF and regressor lines (no data needed)."""
-        ev = self.shifted_events() if events is None else events
+    def describe_glm_model(self, opts: Dict[str, Any], events: Optional[Sequence[Row]] = None,
+                           kind: Optional[str] = None) -> List[str]:
+        """Current model text: the input data, HRF and regressor lines (no data needed)."""
+        if events is None:
+            with self.input_scope("glm") as kind:
+                ev = self.shifted_events()
+                return self._glm_model_lines(opts, ev, kind)
+        return self._glm_model_lines(opts, events, kind)
+
+    def _glm_model_lines(self, opts: Dict[str, Any], ev: Sequence[Row], kind: Optional[str]) -> List[str]:
+        head = []
+        if kind == "Averaged" and self.averaged is not None:
+            head = [self.input_text("glm") + "; one block at onset = pre, the Paradigm events are not used"]
+        elif kind is not None:
+            head = ["GLM on: %s" % kind]
+        units = self.data_units(kind)
+        if units:
+            head.append("data: %s (Preprocess); betas are in these units" % units)
         hrf_model = "none" if hrf_option(opts.get("hrf", "double-gamma")) == "none" else "spm"
         der = {"none": (), "time": ("time",), "time+dispersion": ("time", "dispersion")}[
             str(opts.get("derivatives", "none"))]
@@ -1659,9 +1786,9 @@ class FmriController:
             if hrf_model == "spm":
                 names += [c + "_derivative"] * ("time" in der) + [c + "_dispersion"] * ("dispersion" in der)
         names += ["drift%d" % (i + 1) for i in range(1)] + ["constant"]
-        return glm.describe_model(names, hrf_params=self.hrf_params(opts), hrf_model=hrf_model,
-                                  drift_cutoff=1.0 / cutoff if cutoff > 0 else None,
-                                  ar1=bool(opts.get("ar1", False)), derivatives=der)
+        return head + glm.describe_model(names, hrf_params=self.hrf_params(opts), hrf_model=hrf_model,
+                                         drift_cutoff=1.0 / cutoff if cutoff > 0 else None,
+                                         ar1=bool(opts.get("ar1", False)), derivatives=der)
 
     def hrf_curve(self, opts: Dict[str, Any], tr: float = 1.0) -> Tuple[np.ndarray, np.ndarray]:
         """(t, h) of the HRF with the entered peak/undershoot/ratio (boxcar for model none)."""
@@ -1671,6 +1798,10 @@ class FmriController:
         return glm.hrf(float(tr), **self.hrf_params(opts))
 
     def run_glm(self, opts: Dict[str, Any]) -> threading.Thread:
+        with self.input_scope("glm"):
+            return self._run_glm(opts)
+
+    def _run_glm(self, opts: Dict[str, Any]) -> threading.Thread:
         """Fit the GLM on the working data. All maps are computed; only ``opts["layers"]`` become
         layers (default: the t map of the first contrast)."""
         data, _ = self.image()
@@ -1691,6 +1822,8 @@ class FmriController:
             opts = dict(opts, contrasts=default_contrasts(conds))
         self.glm_contrasts_used = [dict(c) for c in opts["contrasts"]]
         mask = self.analysis_mask(data)
+        kind = self.data_kind
+        model_text = self.describe_glm_model(opts, events, kind)
 
         def job(progress: Callable[[str, float], None], cancel: threading.Event) -> Dict[str, Any]:
             ft = np.arange(np.shape(data)[3]) * float(tr)
@@ -1700,18 +1833,19 @@ class FmriController:
             fit = glm.fit_glm_4d(data, mask, X, ar1=ar1, names=names, progress=progress, cancel=cancel)
             maps = glm.result_maps(fit, mask, {n: c for n, c in cons})
             return {"fit": fit, "mask": mask, "maps": maps, "contrasts": [n for n, _ in cons],
-                    "names": names, "model": self.describe_glm_model(opts, events)}
+                    "names": names, "model": model_text}
 
         def done(res: Dict[str, Any]) -> None:
             self.glm_result, self.glm_mask, self.glm_maps = res["fit"], res["mask"], res["maps"]
             self.glm_model, self.glm_events_used, self.glm_tr = res["model"], events, tr
             self.glm_contrasts = res["contrasts"]
             self.glm_names = res["names"]
+            self.glm_kind = kind
             out: List[Result] = []
             for key, vol in res["maps"].items():
-                c, kind = key.split(":", 1)
-                kind = "log10p" if kind == "-log10p" else kind
-                out.append((kind, None if c == "model" else c, vol))
+                c, mk = key.split(":", 1)
+                mk = "log10p" if mk == "-log10p" else mk
+                out.append((mk, None if c == "model" else c, vol))
             self.results = out
             first = res["contrasts"][0] if res["contrasts"] else None
             for k in list(self.map_layers):  # a re-run replaces this tab's layers
@@ -1825,7 +1959,8 @@ class FmriController:
         if mask is None or not mask.any():
             return None
         res = epochs.region_epoch_average(series, mask, onsets, tr, pre=float(a["pre"]), post=float(a["post"]),
-                                          percent=bool(a.get("percent", False))).get(1)
+                                          percent=bool(a.get("percent", False)),
+                                          subtract=bool(a.get("subtract", False))).get(1)
         if res is None:
             return None
         return {"time": np.asarray(res["time"], dtype=float), "mean": np.asarray(res["mean"], dtype=float),
@@ -1863,6 +1998,16 @@ class FmriController:
 
     def show_time_plot(self, source: str = "crosshair", label: Any = None,
                        per_condition: bool = False) -> bool:
+        prev = self.data_kind
+        if self.glm_kind is not None and self._input_present(self.glm_kind):
+            self.data_kind = self.glm_kind  # the plot shows the data the GLM ran on
+        try:
+            return self._show_time_plot(source, label, per_condition)
+        finally:
+            self.data_kind = prev
+
+    def _show_time_plot(self, source: str = "crosshair", label: Any = None,
+                        per_condition: bool = False) -> bool:
         """Data and fitted model (and each condition's fit) in the viewer's plot window, x = time (s)."""
         if self.glm_result is None:
             raise ValueError("GLM: run it first")
@@ -2296,13 +2441,18 @@ class FmriController:
                  "seed_fc": ("seed FC", "seedfc", None)}
 
     def run_rest(self, opts: Dict[str, Any]) -> threading.Thread:
+        self.need_tr(opts)
+        if self.input_for("rest") is None:
+            self.set_status(REST_MSG)
+            raise ValueError(REST_MSG)
+        with self.input_scope("rest"):
+            return self._run_rest(opts)
+
+    def _run_rest(self, opts: Dict[str, Any]) -> threading.Thread:
         """ALFF, fALFF, ReHo, FC strength and seed FC of the Preprocessed (or Averaged) data."""
         opts = dict(opts)
         tr = self.need_tr(opts)
         data, affine = self.image()
-        if self.data_kind == "Raw":
-            self.set_status(REST_MSG)
-            raise ValueError(REST_MSG)
         which = [m for m in (opts.get("metrics") or []) if m != "seed_fc"]
         seed_ts = None
         seed_name = "crosshair"
@@ -2375,6 +2525,10 @@ class FmriController:
         return None
 
     def run_qc(self, opts: Dict[str, Any]) -> threading.Thread:
+        with self.input_scope("qc"):
+            return self._run_qc(opts)
+
+    def _run_qc(self, opts: Dict[str, Any]) -> threading.Thread:
         self.need_tr(opts)
         data, affine = self.image()
         motion = self.qc_motion()
@@ -2474,6 +2628,10 @@ class FmriController:
 
     # ---- QC report
     def save_qc_report(self, fmt: str = "pdf") -> Optional[threading.Thread]:
+        with self.input_scope("qc"):
+            return self._save_qc_report(fmt)
+
+    def _save_qc_report(self, fmt: str = "pdf") -> Optional[threading.Thread]:
         """Write ``<scan>_qc.pdf`` (or .png) with qc.report to the output folder of Save results."""
         fmt = str(fmt).lower().lstrip(".")
         if fmt not in ("pdf", "png"):
@@ -2745,7 +2903,7 @@ class FmriViewerHook:
         marker_box = ttk.Combobox(top, textvariable=marker_var, values=MARKER_MODES, width=8, state="readonly")
         marker_box.grid(row=4, column=1, sticky="w", **PAD)
         marker_box.bind("<<ComboboxSelected>>", lambda e: guarded(lambda: ctl.set_marker_mode(marker_var.get())))
-        ttk.Label(top, text="Data").grid(row=2, column=0, sticky="w", **PAD)
+        ttk.Label(top, text="View").grid(row=2, column=0, sticky="w", **PAD)
         data_box = ttk.Combobox(top, textvariable=data_var, values=("Raw",), width=18, state="readonly")
         data_box.grid(row=2, column=1, columnspan=2, sticky="w", **PAD)
         data_box.bind("<<ComboboxSelected>>", lambda e: guarded(lambda: ctl.select_data(data_var.get())))
@@ -2758,7 +2916,7 @@ class FmriViewerHook:
 
         run_buttons: List[Tuple[Any, Optional[Callable[[], bool]]]] = []
         prog_widgets: List[Tuple[Any, Any, Any]] = []
-        on_labels: List[Tuple[Any, str]] = []
+        input_boxes: Dict[str, Tuple[Any, Any]] = {}
         seed_boxes: List[Any] = []
 
         def num(var: Any, default: float) -> float:
@@ -2897,14 +3055,23 @@ class FmriViewerHook:
                 ttk.Label(f, textvariable=hint, foreground=GREY, wraplength=440, justify="left").grid(
                     row=1, column=0, columnspan=4, sticky="w")
 
-        def on_label(parent_: Any, prefix: str) -> None:
-            var = tk.StringVar(value="%s on: Raw" % prefix)
-            ttk.Label(parent_, textvariable=var, font=("TkDefaultFont", 9, "bold")).grid(
-                row=0, column=0, sticky="w", padx=6, pady=2)
-            on_labels.append((var, prefix))
+        def input_box(parent_: Any, action: str, row: int = 0) -> None:
+            """The "data" drop-down of one action: only the data that exist and the action accepts."""
+            f = ttk.Frame(parent_)
+            f.grid(row=row, column=0, sticky="w", padx=6, pady=2)
+            ttk.Label(f, text="data", font=("TkDefaultFont", 9, "bold")).pack(side="left", **PAD)
+            var = tk.StringVar(value=ctl.input_for(action) or "")
+            box = ttk.Combobox(f, textvariable=var, values=tuple(ctl.input_options(action)), width=22,
+                               state="readonly")
+            box.pack(side="left", **PAD)
+            box.bind("<<ComboboxSelected>>", lambda e: guarded(lambda: ctl.set_input(action, var.get())))
+            input_boxes[action] = (var, box)
 
         def has_events() -> bool:
-            return bool(ctl.events) or (ctl.data_kind == "Averaged" and bool(ctl.block_events))
+            return bool(ctl.events)
+
+        def glm_has_events() -> bool:
+            return bool(ctl.events) or ctl.input_for("glm") == "Averaged"
 
         # ---- Preprocess
         ppf = scrolled("Preprocess")
@@ -2912,7 +3079,7 @@ class FmriViewerHook:
             discard=False, motion=False, detrend=True, nuisance=False, glob=False, smooth=False).items()}
         pp = {k: tk.StringVar(value=v) for k, v in dict(
             discard="4", ref="mean", order="1", filt="none", cutoff="128", unit="s", low="0.01", high="0.1",
-            nuis="6", fwhm="0.5").items()}
+            nuis="6", fwhm="0.5", norm="none").items()}
         sf = frame(ppf, "Steps (run in this order)", 0)
         ttk.Checkbutton(sf, text="Discard first N volumes", variable=pp_on["discard"]).grid(
             row=0, column=0, sticky="w", **PAD)
@@ -2950,6 +3117,9 @@ class FmriViewerHook:
             row=8, column=0, sticky="w", **PAD)
         ttk.Label(sf, text="FWHM (mm)").grid(row=8, column=1, sticky="e", **PAD)
         ttk.Entry(sf, textvariable=pp["fwhm"], width=6).grid(row=8, column=2, sticky="w", **PAD)
+        ttk.Label(sf, text="Normalise (last)").grid(row=9, column=0, sticky="w", **PAD)
+        ttk.Combobox(sf, textvariable=pp["norm"], values=preprocess.NORMALISE_METHODS, width=11,
+                     state="readonly").grid(row=9, column=1, columnspan=2, sticky="w", **PAD)
 
         def pp_opts() -> Dict[str, Any]:
             return {"discard": int(num(pp["discard"], 0)) if pp_on["discard"].get() else 0,
@@ -2960,7 +3130,8 @@ class FmriViewerHook:
                     "low": num(pp["low"], 0.01), "high": num(pp["high"], 0.1),
                     "nuisance": int(num(pp["nuis"], 6)) if pp_on["nuisance"].get() else 0,
                     "global_signal": bool(pp_on["glob"].get()),
-                    "smooth": num(pp["fwhm"], 0.0) if pp_on["smooth"].get() else 0.0, "tr": ctl.tr}
+                    "smooth": num(pp["fwhm"], 0.0) if pp_on["smooth"].get() else 0.0,
+                    "normalise": pp["norm"].get(), "tr": ctl.tr}
 
         pp_hint = tk.StringVar(value="Preprocessing applies to task and resting-state runs alike.")
         action(ppf, 1, "Run", lambda: guarded(lambda: ctl.run_preprocess(pp_opts())), hint=pp_hint)
@@ -3024,14 +3195,11 @@ class FmriViewerHook:
         arf = frame(af, "Result", 3)
         avg_var = tk.StringVar(value="")
         ttk.Label(arf, textvariable=avg_var, wraplength=440, justify="left").grid(row=0, column=0, sticky="w")
-        avg_glm_btn = ttk.Button(arf, text="GLM on averaged block",
-                                 command=lambda: guarded(ctl.glm_on_averaged_block))
-        avg_glm_btn.grid(row=1, column=0, sticky="w", **PAD)
-        avg_glm_btn.state(["disabled"])
+        input_box(af, "average", 2)
 
         # ---- GLM
         gf = page("GLM model")
-        on_label(gf, "GLM")
+        input_box(gf, "glm")
         mf = frame(gf, "Model", 1)
         mtext = tk.Text(mf, height=4, width=20, wrap="word", state="disabled")
         mtext.grid(row=0, column=0, sticky="ew")
@@ -3141,7 +3309,7 @@ class FmriViewerHook:
         def refresh_model(*_a: Any) -> None:
             try:
                 opts = glm_opts()
-                if ctl.events or ctl.block_events:
+                if glm_has_events():
                     lines = ctl.describe_glm_model(opts)
                 else:
                     lines = ["(add events in Paradigm to list the regressors)"] + ctl.describe_glm_model(
@@ -3170,7 +3338,7 @@ class FmriViewerHook:
                 ct_set(contrasts_text(ctl.glm_contrasts_used))  # the default contrasts, visible
             return th
 
-        action(gf, 3, "Run GLM", lambda: guarded(run_glm_gui), has_events, hint=glm_hint)
+        action(gf, 3, "Run GLM", lambda: guarded(run_glm_gui), glm_has_events, hint=glm_hint)
 
         # ---- GLM results
         rp = page("GLM results")
@@ -3365,7 +3533,7 @@ class FmriViewerHook:
 
         # ---- Resting state
         rf = scrolled("Resting state")
-        on_label(rf, "Resting state")
+        input_box(rf, "rest")
         mtf = frame(rf, "Metrics", 1)
         rb = {k: tk.BooleanVar(value=v) for k, v in dict(
             mask=True, alff=True, falff=True, reho=False, fc=False, seed=False).items()}
@@ -3437,7 +3605,7 @@ class FmriViewerHook:
 
         # ---- QC
         qf = scrolled("QC")
-        on_label(qf, "QC")
+        input_box(qf, "qc")
         qif = frame(qf, "Options", 1)
         radius, mc_qc = tk.StringVar(value="5"), tk.BooleanVar(value=False)
         entry(qif, "FD radius (mm)", radius, 0, 0, 5)
@@ -3576,7 +3744,7 @@ class FmriViewerHook:
             "avg_hint": avg_hint, "avg_result": avg_var, "glm_hint": glm_hint, "pp_hint": pp_hint,
             "pp_cutoff_conv": pp_conv, "pp_warning": pp_warn, "drift_conv": g_conv,
             "drift_hint": g_drift_hint, "status": status_var, "hrf": g["hrf"], "derivatives": g["der"],
-            "cmap": g["cmap"], "pp": pp, "glm": g, "avg_glm_button": avg_glm_btn,
+            "cmap": g["cmap"], "pp": pp, "glm": g, "input_boxes": input_boxes,
             "hrf_fields": hrf_fields, "reset_button": reset_btn, "derivatives_box": der_box,
             "contrasts_box": ctext, "contrasts_text": ct_get, "cluster_tree": ctree, "results_tab": rp,
             "results_hint": res_hint_label, "results_hint_text": res_hint, "results_body": results_frame, "contrast": cl_con, "map": cl_map,
@@ -3590,8 +3758,7 @@ class FmriViewerHook:
             running = bool(ctl.running)
             no_ev = not has_events()
             avg_hint.set("Average needs events (Paradigm, task analysis only)." if no_ev else "")
-            glm_hint.set("GLM needs events (Paradigm, task analysis only)." if no_ev else "")
-            avg_glm_btn.state(["!disabled"] if (ctl.averaged is not None and not running) else ["disabled"])
+            glm_hint.set("GLM needs events (Paradigm, task analysis only)." if not glm_has_events() else "")
             label, frac = ctl.progress
             for bar, var, cancel in prog_widgets:
                 bar.configure(value=100.0 * frac if running else 0.0)
@@ -3605,8 +3772,9 @@ class FmriViewerHook:
             kinds = ctl.available_data()
             data_box.configure(values=tuple(kinds))
             data_var.set(SEM_NAME if ctl.sem_shown else ctl.data_kind)
-            for var, prefix in on_labels:
-                var.set("%s on: %s" % (prefix, ctl.data_kind))
+            for action, (var, box) in input_boxes.items():
+                box.configure(values=tuple(ctl.input_options(action)))
+                var.set(ctl.input_for(action) or "")
             if ctl.discarded:
                 shift_var.set("%d volumes discarded: onsets shifted by %g s (Average and GLM on Preprocessed data)"
                               % (ctl.discarded, ctl.discarded * float(ctl.tr or 0.0)))
@@ -3628,7 +3796,7 @@ class FmriViewerHook:
                 text = nb.tab(nb.select(), "text")
             except tk.TclError:
                 return
-            if text in ("Average", "GLM model", "GLM results") and not has_events():
+            if text in ("Average", "GLM model", "GLM results") and not glm_has_events():
                 status_var.set(EVENTS_MSG)
 
         nb.bind("<<NotebookTabChanged>>", on_tab_changed)

@@ -165,6 +165,7 @@ def image_epoch_average(
     pre: float,
     post: float,
     percent: bool = False,
+    subtract: bool = False,
     progress: Any = None,
     cancel: Any = None,
 ) -> Dict[str, Any]:
@@ -172,7 +173,8 @@ def image_epoch_average(
 
     Returns ``data`` (x, y, z, n_time), ``time`` (s from -pre to +post), ``n_events``,
     ``n_skipped`` (windows outside the run) and ``tr``. With ``percent`` each voxel is the
-    percent change from that event's pre-onset mean (``pre`` must be > 0).
+    percent change from that event's pre-onset mean (``pre`` must be > 0); with ``subtract`` too
+    (data already in % signal change) the pre-onset mean is subtracted instead of dividing.
     """
     from . import _tick
 
@@ -204,8 +206,11 @@ def image_epoch_average(
         ep = arr[..., start:start + n_time]
         if percent:
             base = ep[..., :n_pre].mean(axis=3, keepdims=True)
-            with np.errstate(divide="ignore", invalid="ignore"):
-                ep = np.where(base != 0, 100.0 * (ep - base) / np.where(base != 0, base, 1.0), 0.0)
+            if subtract:
+                ep = ep - base
+            else:
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    ep = np.where(base != 0, 100.0 * (ep - base) / np.where(base != 0, base, 1.0), 0.0)
         used += 1
         delta = ep - acc  # Welford: acc holds the running mean
         acc += delta / used
@@ -219,7 +224,7 @@ def image_epoch_average(
     return {"data": out, "sem": sem, "time": time, "n_events": used, "n_skipped": skipped, "tr": float(tr)}
 
 
-def region_epoch_average(series_4d, region_mask_or_labels, onsets, tr, *, pre, post, percent=False):
+def region_epoch_average(series_4d, region_mask_or_labels, onsets, tr, *, pre, post, percent=False, subtract=False):
     """Event-locked average of region-mean signals with the SEM across EVENTS.
 
     ``region_mask_or_labels`` is a 3D bool mask (one region, key 1) or an integer label volume
@@ -258,7 +263,10 @@ def region_epoch_average(series_4d, region_mask_or_labels, onsets, tr, *, pre, p
             ep = sig[start:start + n_time].copy()
             if percent:
                 base = ep[:n_pre].mean()
-                ep = 100.0 * (ep - base) / base if base != 0 else np.zeros_like(ep)
+                if subtract:
+                    ep = ep - base
+                else:
+                    ep = 100.0 * (ep - base) / base if base != 0 else np.zeros_like(ep)
             eps.append(ep)
         n = len(eps)
         epochs = np.stack(eps) if n else np.empty((0, n_time))
