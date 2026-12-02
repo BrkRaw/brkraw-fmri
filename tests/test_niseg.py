@@ -199,7 +199,7 @@ def test_config_fallback_and_field_override(tmp_path, monkeypatch):
     assert ctl.niseg_settings() == {"python": "/cfg/python", "model": "cfg-model", "device": "gpu", "home": ""}
     assert ctl.niseg_enabled()
     over = ctl.niseg_settings({"niseg_model": "other", "niseg_python": "  ", "niseg_device": "cpu"})
-    assert over == {"python": "/cfg/python", "model": "other", "device": "cpu"}
+    assert over == {"python": "/cfg/python", "model": "other", "device": "cpu", "home": ""}
     # device defaults to cpu
     monkeypatch.setattr(bconfig, "resolve_config", lambda root=None: {"fmri": {"niseg": {"python": "p", "model": "m"}}})
     assert ctl.niseg_settings()["device"] == "cpu"
@@ -351,7 +351,7 @@ def test_layout_average_data_on_top_and_one_mask_row(tmp_path):
         others = [int(w.grid_info()["row"]) for w in data_frame.master.grid_slaves() if w is not data_frame]
         assert others and min(others) > 0 and rows
         # the Preprocess tab has the three fields, prefilled and editable, and the step is disabled without config
-        assert set(v["niseg"]) == {"python", "model", "device", "input"}
+        assert set(v["niseg"]) == {"python", "model", "device", "home", "input"}
         assert v["niseg"]["device"].get() == "cpu"
         assert v["niseg_note"].get() == niseg.DISABLED_MSG
         assert "disabled" in v["niseg_check"].state()
