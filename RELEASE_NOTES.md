@@ -1,3 +1,23 @@
+# Release v0.1.0b8
+
+Eighth beta of brkraw-fmri. Packaging and documentation only; no behaviour change.
+
+## Requirements
+
+- brkraw >= 0.6.1rc2, < 0.7 (unchanged)
+- Optional viewer tab: `pip install "brkraw-fmri[viewer]"` (needs brkraw-viewer >= 0.5.0b8, < 0.6)
+- Optional QC report: `pip install "brkraw-fmri[report]"` (matplotlib)
+- Optional brain mask: install niseg and its models in the same environment
+
+## Changes since 0.1.0b7
+
+- The `viewer` extra is capped below 0.6: 0.1.x is the line for brkraw-viewer 0.5.x.
+- brkraw-fmri for brkraw-viewer 0.6 comes as 0.2.0. It works on the Bruker scan or NIfTI file that is open in
+  the viewer.
+- `docs/viewer.md` carries the same install note.
+
+---
+
 # Release v0.1.0b7
 
 Seventh beta of brkraw-fmri.
