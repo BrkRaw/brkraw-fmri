@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Refuse a release that is not on main or on its release branch (stdlib only, Python 3.9+).
 
-Rules: the tag's commit must be an ancestor of, or equal to, the main ref or the ref
-<release-ref-prefix>X.Y.Z (X.Y.Z = the tag's base version; a missing branch is skipped).
+Rules: main keeps only final releases. A prerelease tag's commit must be an ancestor of, or
+equal to, <release-ref-prefix>X.Y.Z (X.Y.Z = the tag's base version); on main it is refused.
+A final tag is accepted on that release ref or on the main ref.
 A final version X.Y.Z also needs a prerelease tag X.Y.ZaN/bN/rcN before it, listed on
 TestPyPI (unless --skip-testpypi). A prerelease tag only gets the ref check.
 """
@@ -84,16 +85,22 @@ def main(argv=None):
         return 0
     if not tag_exists(a.tag):
         return fail(f"tag {a.tag} not found")
-    tried = [a.main_ref]
     bm = BASE_RE.match(a.tag)
+    is_final = bool(FINAL_RE.match(a.tag))
+    tried = []
     if bm:
         tried.append(f"{a.release_ref_prefix}{bm.group(1)}")
+    if is_final:
+        tried.append(a.main_ref)
     where = None
     for ref in tried:
         if ref_exists(ref) and is_ancestor(f"{a.tag}^{{commit}}", ref):
             where = ref
             break
     if where is None:
+        if not is_final and ref_exists(a.main_ref) and is_ancestor(f"{a.tag}^{{commit}}", a.main_ref):
+            return fail(f"prerelease {a.tag} is on {a.main_ref}; main keeps only final releases, "
+                        f"prereleases are tagged on {a.release_ref_prefix}X.Y.Z")
         return fail(f"tag {a.tag} is not on {' or '.join(tried)}")
     m = FINAL_RE.match(a.tag)
     if not m:

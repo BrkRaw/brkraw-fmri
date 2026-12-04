@@ -57,7 +57,7 @@ def test_tag_on_neither_refused(repo, capsys):
     run(repo, "tag", "0.5.0b1")
     assert crr.main(["--tag", "0.5.0b1"]) == 1
     out = capsys.readouterr().out
-    assert "origin/main" in out and "origin/release/0.5.0" in out
+    assert "origin/release/0.5.0" in out
 
 
 def test_wrong_release_branch_refused(repo):
@@ -65,9 +65,16 @@ def test_wrong_release_branch_refused(repo):
     assert crr.main(["--tag", "0.5.0b1"]) == 1
 
 
-def test_tag_on_main(repo):
+def test_prerelease_on_main_refused(repo, capsys):
     run(repo, "tag", "0.5.0b1")
-    assert crr.main(["--tag", "0.5.0b1"]) == 0
+    assert crr.main(["--tag", "0.5.0b1"]) == 1
+    assert "main keeps only final releases" in capsys.readouterr().out
+
+
+def test_final_on_main(repo):
+    run(repo, "tag", "0.5.0b1")
+    run(repo, "tag", "0.5.0")
+    assert crr.main(["--tag", "0.5.0", "--skip-testpypi"]) == 0
 
 
 def test_tag_base_ref(repo, capsys):
