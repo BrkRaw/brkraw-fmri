@@ -29,7 +29,7 @@ fmri = "brkraw_fmri.cli:register"
 fmri = "brkraw_fmri.viewer:hook"
 
 [project.optional-dependencies]
-viewer = ["brkraw-viewer>=0.5.0b8,<0.6"]
+viewer = ["brkraw-viewer>=0.5.0b8,<0.5.0rc1"]
 report = ["matplotlib>=3.5"]
 
 [dependency-groups]
