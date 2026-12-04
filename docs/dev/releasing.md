@@ -58,6 +58,23 @@ and run it against `origin/main`. A final version also needs an earlier
 prerelease tag `X.Y.ZaN`, `bN` or `rcN` that is listed on TestPyPI (unless
 `--skip-testpypi` is given); a prerelease tag only gets the ref check.
 
+## Main keeps only final releases
+
+`main` holds only the last final release. New work goes to `release/X.Y.Z`.
+Prereleases (`aN`, `bN`, `rcN`) are tags on `release/X.Y.Z` and never reach
+`main`. After the final `X.Y.Z` is tagged on `release/X.Y.Z`, the branch is
+merged to `main` by pull request and deleted.
+
+- `scripts/check_release_ref.py` accepts a prerelease tag only when its commit
+  is on `origin/release/X.Y.Z`; on `main` it is refused. A final tag is accepted
+  on the release branch or on the main ref.
+- The CI job `main-final-only` runs on pull requests with base `main` and runs
+  `python3 scripts/check_main_version.py`, which fails when the package version
+  is a prerelease.
+- A squash merge also tags: the release-on-merge workflow looks up the pull
+  request of every pushed commit through the API, so it does not depend on a
+  "Merge pull request" message. On `main` it never tags a prerelease version.
+
 ## TestPyPI and PyPI
 
 | Release kind | Example tag | Target | GitHub environment |
