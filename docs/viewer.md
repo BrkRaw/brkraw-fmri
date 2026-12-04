@@ -1,9 +1,10 @@
 # Viewer tab
 
 !!! note "Viewer version"
-    brkraw-fmri 0.1.x is the line for brkraw-viewer 0.5.x: the `viewer` extra needs brkraw-viewer >= 0.5.0b8 and
-    < 0.6. Do not use it with viewer 0.6 or later. brkraw-fmri for viewer 0.6 comes as 0.2.0 and uses the
-    viewer's open Bruker scan or NIfTI file.
+    brkraw-fmri 0.1.x is the line for brkraw-viewer 0.5.0b8 to 0.5.0b9: the `viewer` extra needs
+    brkraw-viewer >= 0.5.0b8 and < 0.5.0rc1. Do not use it with viewer 0.5.0rc1 or later: those versions open
+    NIfTI files themselves and gate the extensions that need data. brkraw-fmri for them comes as 0.2.0 and uses
+    the viewer's open Bruker scan or NIfTI file.
 
 With brkraw-viewer >= 0.5.0b6 installed (`pip install "brkraw-fmri[viewer]"`) the viewer shows an
 **fMRI** tab for the loaded scan. The tab reads the whole 4D series of the raw scan shown in the viewer
