@@ -5,8 +5,7 @@ release process; brkraw is the reference implementation.
 
 brkraw-fmri is a private repository. Publishing is therefore **dispatch-only**:
 no workflow runs on a plain push or a tag push, and every publishing step is
-started by hand with `workflow_dispatch` (or by the merge trigger once the
-release workflows are added).
+started by hand with `workflow_dispatch`.
 
 ## Release flow
 
@@ -17,12 +16,15 @@ release workflows are added).
    version and the `RELEASE_NOTES.md` section, and refreshes the contributor
    list through `scripts/update_contributors.py`.
 2. **Release PR.** Open a pull request labelled `release` and merge it to
-   `main`. `release_on_merge.yml` detects the version change and starts the
-   release after `scripts/verify_release_version.py` confirms that the tag
-   equals the package version.
-3. **Tag and GitHub Release.** `release.yml` (dispatch and merge trigger only)
-   creates the bare tag `X.Y.Z` or `X.Y.ZrcN` (no `v` prefix) and a GitHub
-   Release, marked prerelease for `a`, `b` and `rc` versions.
+   `main` (or to `release/X.Y.Z`, see below).
+3. **Tag and GitHub Release.** Run the Create Release workflow (`release.yml`)
+   from the Actions tab with the tag `X.Y.Z` or `X.Y.ZrcN` (no `v` prefix).
+   When the tag does not exist yet, the workflow runs
+   `scripts/verify_release_version.py` and creates it at the tip of
+   `origin/release/X.Y.Z` if that branch exists, else at `origin/main`
+   (`scripts/check_release_ref.py --print-base-ref` names the ref). It then runs
+   `scripts/check_release_ref.py` on the tag and creates a GitHub Release,
+   marked prerelease for `a`, `b` and `rc` versions, and starts `publish.yml`.
 4. **Publish.** `publish.yml` uses trusted publishing (no API tokens).
 5. **Docs.** `docs.yml` deploys to gh-pages for a final release only, never for
    a prerelease. `docs-check.yml` builds the docs on pull requests.
@@ -31,9 +33,8 @@ release workflows are added).
 
 ## Release branches
 
-A release can also be cut from a per-version branch `release/X.Y.Z`. The old
-flow above, a release PR merged to `main` and tagged there, keeps working until
-every BrkRaw repository uses the branch model.
+A release can be cut from `main` or from a per-version branch `release/X.Y.Z`.
+Both are accepted; the steps below describe the branch model.
 
 1. **Create the branch.** Create `release/X.Y.Z` from `main`. For a patch line,
    create it from the `X.Y.(Z-1)` tag. The owner may name any earlier tag
@@ -52,10 +53,10 @@ every BrkRaw repository uses the branch model.
 `origin/release/X.Y.Z` (X.Y.Z is the tag's base version, so `0.5.0b2` and
 `0.5.0` both map to `release/0.5.0`) or on the main ref. Use
 `--release-ref-prefix` to change the default prefix `origin/release/`. If the
-release branch no longer exists, only the main ref is checked. The release
-workflows fetch the release branches before this check, and
-`release_on_merge.yml` also runs on a push to `release/**`, tagging the tip of
-the pushed branch.
+release branch no longer exists, only the main ref is checked. `release.yml` and `publish.yml` fetch the release branches before this check
+and run it against `origin/main`. A final version also needs an earlier
+prerelease tag `X.Y.ZaN`, `bN` or `rcN` that is listed on TestPyPI (unless
+`--skip-testpypi` is given); a prerelease tag only gets the ref check.
 
 ## TestPyPI and PyPI
 
@@ -82,6 +83,17 @@ carries a current contributor list.
 
 ## Current status
 
-Only `scripts/verify_release_version.py` exists in this repository today. The
-other scripts and workflows named above are added by sibling work items of the
-same goal; until then, follow the flow by hand and keep the versions equal.
+This repository has these release files today:
+
+- `scripts/check_release_ref.py`, with its tests in
+  `scripts/test_check_release_ref.py`: refuses a tag that is on neither the main
+  ref nor `release/X.Y.Z`.
+- `scripts/verify_release_version.py`: checks that the tag equals the package
+  version in `pyproject.toml` and `__version__`.
+- `scripts/release_prep.py` and `scripts/update_contributors.py`.
+- `.github/workflows/release.yml` (Create Release) and
+  `.github/workflows/publish.yml` (Publish Package), both dispatch-only.
+- `.github/workflows/ci.yml`, `docs.yml` and `docs-check.yml`.
+
+There is no `release_on_merge.yml`: a release always starts by running
+`release.yml` by hand.
