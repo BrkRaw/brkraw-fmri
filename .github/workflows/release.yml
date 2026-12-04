@@ -4,7 +4,7 @@ name: Create Release
 # no tag-push trigger: a tag pushed by mistake must not release.
 # One dispatch is enough: if the tag does not exist yet, this workflow creates it
 # at origin/main HEAD (after the version check) and pushes only that tag.
-# Releases only from main: scripts/check_release_ref.py refuses tags not on origin/main.
+# Releases only from main or release/X.Y.Z: scripts/check_release_ref.py refuses tags on neither origin/main nor origin/release/<base version>.
 on:
   workflow_dispatch:
     inputs:
@@ -51,7 +51,9 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
           fetch-depth: 0
-      - name: Check release ref is on main
+      - name: Fetch release branches
+        run: git fetch origin 'refs/heads/release/*:refs/remotes/origin/release/*' || true
+      - name: Check release ref is on main or release/X.Y.Z
         env:
           TAG: ${{ inputs.tag }}
         run: python3 scripts/check_release_ref.py --tag "$TAG" --main-ref origin/main
