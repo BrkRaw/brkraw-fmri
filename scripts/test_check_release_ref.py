@@ -68,3 +68,12 @@ def test_wrong_release_branch_refused(repo):
 def test_tag_on_main(repo):
     run(repo, "tag", "0.5.0b1")
     assert crr.main(["--tag", "0.5.0b1"]) == 0
+
+
+def test_tag_base_ref(repo, capsys):
+    assert crr.tag_base_ref("0.5.0b1") == "origin/main"
+    on_release(repo, "0.5.0", "0.5.0b1")
+    assert crr.tag_base_ref("0.5.0b2") == "origin/release/0.5.0"
+    assert crr.tag_base_ref("0.6.0") == "origin/main"
+    assert crr.main(["--tag", "0.5.0", "--print-base-ref"]) == 0
+    assert capsys.readouterr().out.strip() == "origin/release/0.5.0"

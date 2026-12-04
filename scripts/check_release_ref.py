@@ -53,6 +53,16 @@ def testpypi_versions(project):
         return set(json.load(resp).get("releases", {}))
 
 
+def tag_base_ref(tag, main_ref="origin/main", prefix="origin/release/"):
+    """Ref a new tag is created at: the release branch tip when it exists, else main."""
+    bm = BASE_RE.match(tag)
+    if bm:
+        ref = f"{prefix}{bm.group(1)}"
+        if ref_exists(ref):
+            return ref
+    return main_ref
+
+
 def fail(msg):
     print(f"refused: {msg}")
     return 1
@@ -63,10 +73,15 @@ def main(argv=None):
     p.add_argument("--tag", required=True)
     p.add_argument("--main-ref", default="origin/main")
     p.add_argument("--release-ref-prefix", default="origin/release/")
+    p.add_argument("--print-base-ref", action="store_true",
+                   help="print the ref to create the tag at and exit")
     p.add_argument("--skip-testpypi", action="store_true")
     p.add_argument("--project", default=PROJECT)
     a = p.parse_args(argv)
 
+    if a.print_base_ref:
+        print(tag_base_ref(a.tag, a.main_ref, a.release_ref_prefix))
+        return 0
     if not tag_exists(a.tag):
         return fail(f"tag {a.tag} not found")
     tried = [a.main_ref]

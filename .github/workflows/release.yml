@@ -3,7 +3,8 @@ name: Create Release
 # workflow_dispatch only while the repository is private. There is deliberately
 # no tag-push trigger: a tag pushed by mistake must not release.
 # One dispatch is enough: if the tag does not exist yet, this workflow creates it
-# at origin/main HEAD (after the version check) and pushes only that tag.
+# at the tip of origin/release/<base version> when that branch exists, else at
+# origin/main HEAD (after the version check), and pushes only that tag.
 # Releases only from main or release/X.Y.Z: scripts/check_release_ref.py refuses tags on neither origin/main nor origin/release/<base version>.
 on:
   workflow_dispatch:
@@ -38,13 +39,15 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           git fetch --tags origin
+          git fetch origin 'refs/heads/release/*:refs/remotes/origin/release/*' || true
           if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
             echo "Tag $TAG already exists; using it as is"
           else
             python3 scripts/verify_release_version.py --tag "$TAG"
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git tag "$TAG" origin/main
+            BASE_REF="$(python3 scripts/check_release_ref.py --tag "$TAG" --print-base-ref)"
+            git tag "$TAG" "$BASE_REF"
             git push origin "refs/tags/$TAG"
           fi
       - uses: actions/checkout@v4
