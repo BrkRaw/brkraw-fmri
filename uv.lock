@@ -73,7 +73,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "brkraw", git = "https://github.com/BrkRaw/brkraw?branch=import%2F0.6.1rc2" },
-    { name = "brkraw-viewer", marker = "extra == 'viewer'", specifier = ">=0.5.0b8,<0.5.0rc1", git = "https://github.com/BrkRaw/brkraw-viewer?branch=release%2F0.5.0b8" },
+    { name = "brkraw-viewer", marker = "extra == 'viewer'", specifier = ">=0.5.0b8,<0.6,!=0.5.0rc1", git = "https://github.com/BrkRaw/brkraw-viewer?branch=release%2F0.5.0b8" },
     { name = "matplotlib", marker = "extra == 'report'", specifier = ">=3.5" },
     { name = "nibabel" },
     { name = "numpy" },
