@@ -29,6 +29,34 @@ release workflows are added).
 6. **CI.** `ci.yml` runs tests on pull requests and `main`. Jobs that publish
    or deploy carry the guard `if: github.repository == 'BrkRaw/brkraw-fmri'`.
 
+## Release branches
+
+A release can also be cut from a per-version branch `release/X.Y.Z`. The old
+flow above, a release PR merged to `main` and tagged there, keeps working until
+every BrkRaw repository uses the branch model.
+
+1. **Create the branch.** Create `release/X.Y.Z` from `main`. For a patch line,
+   create it from the `X.Y.(Z-1)` tag. The owner may name any earlier tag
+   instead.
+2. **Changes by pull request.** Changes for that version reach `release/X.Y.Z`
+   only by pull request. Run `scripts/release_prep.py <version>` on the branch.
+3. **Prereleases.** A prerelease `X.Y.ZaN`, `X.Y.ZbN` or `X.Y.ZrcN` is a tag on
+   `release/X.Y.Z`. It is published as a GitHub pre-release and to TestPyPI
+   (`release.yml`, then `publish.yml` with the `testpypi` environment).
+4. **Final release.** The final `X.Y.Z` tag is made on `release/X.Y.Z` and
+   published to PyPI (`publish.yml` with the `pypi` environment).
+5. **Merge back.** Afterwards merge `release/X.Y.Z` to `main` by pull request
+   and delete the branch.
+
+`scripts/check_release_ref.py` accepts a tag whose commit is on
+`origin/release/X.Y.Z` (X.Y.Z is the tag's base version, so `0.5.0b2` and
+`0.5.0` both map to `release/0.5.0`) or on the main ref. Use
+`--release-ref-prefix` to change the default prefix `origin/release/`. If the
+release branch no longer exists, only the main ref is checked. The release
+workflows fetch the release branches before this check, and
+`release_on_merge.yml` also runs on a push to `release/**`, tagging the tip of
+the pushed branch.
+
 ## TestPyPI and PyPI
 
 | Release kind | Example tag | Target | GitHub environment |
