@@ -12,13 +12,13 @@ they sit next to what `brkraw convert` writes.
 
 ## Install
 
-The package needs brkraw >= 0.6.1rc2, numpy and nibabel.
+The package needs brkraw >= 0.6.1, numpy and nibabel.
 
     pip install brkraw brkraw-fmri
     # or
     uv pip install brkraw brkraw-fmri
 
-For the viewer tab add the `viewer` extra (brkraw-viewer >= 0.5.0b3):
+For the viewer tab add the `viewer` extra (brkraw-viewer >= 0.5.0):
 
     pip install "brkraw-fmri[viewer]"
 
