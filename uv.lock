@@ -8,9 +8,6 @@ resolution-markers = [
     "python_full_version < '3.10'",
 ]
 
-[manifest]
-overrides = [{ name = "brkraw", git = "https://github.com/BrkRaw/brkraw?branch=import%2F0.6.1rc2" }]
-
 [[package]]
 name = "attrs"
 version = "26.1.0"
@@ -22,8 +19,8 @@ wheels = [
 
 [[package]]
 name = "brkraw"
-version = "0.6.1rc2"
-source = { git = "https://github.com/BrkRaw/brkraw?branch=import%2F0.6.1rc2#f60a189a1a30c55671991257261b50a490d62638" }
+version = "0.6.1"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jsonschema", version = "4.25.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.10'" },
     { name = "jsonschema", version = "4.26.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.10'" },
@@ -38,10 +35,14 @@ dependencies = [
     { name = "pyyaml", version = "6.0.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.10'" },
     { name = "typing-extensions" },
 ]
+sdist = { url = "https://files.pythonhosted.org/packages/ec/c1/b76bcc45a69be1ca13230f998a5480685896b3039a6c8ec5d19d30bb7fae/brkraw-0.6.1.tar.gz", hash = "sha256:e6ac76cf63ea642ed802fd92108ca178944322acc61e6d36d10a9d9f1a2e9fc8", size = 1583459, upload-time = "2026-12-08T12:12:17.271Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f9/8e/eaa207778aa75902ae714c598cdc4cc24fd1c90f186feb077708e42eae0b/brkraw-0.6.1-py3-none-any.whl", hash = "sha256:0ff55f5df8befb09e69cb8eca0e3bc6cbaeed6ba8decb88eec8cd9498103e151", size = 234116, upload-time = "2026-12-08T12:12:15.673Z" },
+]
 
 [[package]]
 name = "brkraw-fmri"
-version = "0.1.0b8"
+version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "brkraw" },
@@ -72,8 +73,8 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "brkraw", git = "https://github.com/BrkRaw/brkraw?branch=import%2F0.6.1rc2" },
-    { name = "brkraw-viewer", marker = "extra == 'viewer'", specifier = ">=0.5.0b8,<0.6,!=0.5.0rc1", git = "https://github.com/BrkRaw/brkraw-viewer?branch=release%2F0.5.0b8" },
+    { name = "brkraw", specifier = ">=0.6.1,<0.7" },
+    { name = "brkraw-viewer", marker = "extra == 'viewer'", specifier = ">=0.5.0,<0.6" },
     { name = "matplotlib", marker = "extra == 'report'", specifier = ">=3.5" },
     { name = "nibabel" },
     { name = "numpy" },
@@ -85,8 +86,8 @@ dev = [{ name = "pytest" }]
 
 [[package]]
 name = "brkraw-viewer"
-version = "0.5.0b8"
-source = { git = "https://github.com/BrkRaw/brkraw-viewer?branch=release%2F0.5.0b8#ded85c266cc2905e86e2b01e8a1896c100582fc4" }
+version = "0.5.0"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "brkraw" },
     { name = "nibabel", version = "5.3.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.10'" },
@@ -96,6 +97,10 @@ dependencies = [
     { name = "pillow", version = "12.3.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.10.*'" },
     { name = "pillow", version = "13.0.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "ruamel-yaml" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/7f/95/b80f592486c56a596f9452eb45fb6cdd190d9c2d98fbece135dc33a8158b/brkraw_viewer-0.5.0.tar.gz", hash = "sha256:80b317468a57d468793c0cbdaaa8cf2818c7502ef405f9d6f50de392f590a392", size = 447008, upload-time = "2026-12-08T15:45:40.146Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/19/48/0e7ee517bedf0f6892cb0d4f4703dc55f73369c91f244dc8115554187d97/brkraw_viewer-0.5.0-py3-none-any.whl", hash = "sha256:f11c01af82e9b318bf62dff2f947ab39c7b835c5e139a2058e900ab12023a053", size = 316411, upload-time = "2026-12-08T15:45:38.854Z" },
 ]
 
 [[package]]
