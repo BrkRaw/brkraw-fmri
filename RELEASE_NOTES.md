@@ -1,10 +1,10 @@
 # Release v0.1.0
 
-Date: unreleased
+Date: 2026-12-08
 
 First final release of brkraw-fmri and its first release on PyPI. It is the line for brkraw-viewer 0.5.x
 (brkraw-viewer 0.5.0 is released together with it). It collects everything from the eight betas (0.1.0b1 to
-0.1.0b8); there is no behaviour change since 0.1.0b8.
+0.1.0b8), plus one viewer fix made for brkraw-viewer 0.5.0 (see Fixed).
 
 ## Requirements
 
@@ -12,6 +12,11 @@ First final release of brkraw-fmri and its first release on PyPI. It is the line
 - Optional viewer tab: `pip install "brkraw-fmri[viewer]"` (needs `brkraw-viewer>=0.5.0,<0.6`)
 - Optional QC report: `pip install "brkraw-fmri[report]"` (matplotlib)
 - Optional brain mask: install niseg and its models in the same environment
+
+## Fixed since 0.1.0b8
+
+- Viewer GLM panel layout: the threshold Apply button and the time-plot Plot button moved to their own row, so the
+  result columns line up on brkraw-viewer 0.5.0.
 
 ## What brkraw-fmri 0.1.0 provides
 
