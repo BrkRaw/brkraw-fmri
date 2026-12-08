@@ -4685,10 +4685,13 @@ class FmriViewerHook:
         ttk.Label(mpf, text="threshold |z|", width=13, anchor="e").grid(row=0, column=2, sticky="e", **PADR)
         thr_entry = ttk.Entry(mpf, textvariable=g["thr"], width=ENT_W)
         thr_entry.grid(row=0, column=3, sticky="w", **PADR)
-        ttk.Checkbutton(mpf, text="two-sided", variable=cl_two).grid(row=0, column=4, sticky="w", **PADR)
-        mpf.columnconfigure(5, weight=1)
+        # the second row holds two-sided and Apply: a button in a column of its own after the weighted one
+        # widens the section past the page on a narrow window, so its right edge no longer lines up
+        ttk.Checkbutton(mpf, text="two-sided", variable=cl_two).grid(
+            row=1, column=0, columnspan=2, sticky="w", **PADR)
+        mpf.columnconfigure(3, weight=1)
         apply_btn = ttk.Button(mpf, text="Apply", width=8, command=lambda: guarded(apply_layers))
-        apply_btn.grid(row=0, column=6, sticky="e", **PADR)
+        apply_btn.grid(row=1, column=2, columnspan=2, sticky="e", **PADR)
         add_tip(apply_btn, "hide voxels whose |z| for this contrast is below the threshold, on every shown map "
                            "of this contrast")
         thr_entry.bind("<Return>", lambda e: guarded(apply_layers))
@@ -4916,7 +4919,7 @@ class FmriViewerHook:
         ttk.Label(tpf, text="go to").grid(row=0, column=4, sticky="e", **PADR)
         ttk.Combobox(tpf, textvariable=tp_goto, values=("peak", "centroid"), width=COMBO_W - 4,
                      state="readonly").grid(row=0, column=5, sticky="w", **PADR)
-        tpf.columnconfigure(6, weight=1)
+        tpf.columnconfigure(5, weight=1)
         ttk.Checkbutton(tpf, text="each condition's fit", variable=tp_cond).grid(
             row=1, column=0, columnspan=4, sticky="w", **PADR)
 
@@ -4927,7 +4930,7 @@ class FmriViewerHook:
             return ctl.show_time_plot(tp_source(), tp_map.get(tp_idx.get()), bool(tp_cond.get()))
 
         plot_btn = ttk.Button(tpf, text="Plot", width=8, command=lambda: guarded(plot_time))
-        plot_btn.grid(row=1, column=7, sticky="e", **PADR)
+        plot_btn.grid(row=1, column=4, columnspan=2, sticky="e", **PADR)
 
         def refresh_ids(*_a: Any) -> None:
             src = tp_source()

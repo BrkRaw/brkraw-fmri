@@ -1,3 +1,72 @@
+# Release v0.1.0
+
+Date: 2026-12-08
+
+First final release of brkraw-fmri and its first release on PyPI. It is the line for brkraw-viewer 0.5.x
+(brkraw-viewer 0.5.0 is released together with it). It collects everything from the eight betas (0.1.0b1 to
+0.1.0b8), plus one viewer fix made for brkraw-viewer 0.5.0 (see Fixed).
+
+## Requirements
+
+- brkraw >= 0.6.1, < 0.7
+- Optional viewer tab: `pip install "brkraw-fmri[viewer]"` (needs `brkraw-viewer>=0.5.0,<0.6`)
+- Optional QC report: `pip install "brkraw-fmri[report]"` (matplotlib)
+- Optional brain mask: install niseg and its models in the same environment
+
+## Fixed since 0.1.0b8
+
+- Viewer GLM panel layout: the threshold Apply button and the time-plot Plot button moved to their own row, so the
+  result columns line up on brkraw-viewer 0.5.0.
+
+## What brkraw-fmri 0.1.0 provides
+
+- CLI `brkraw fmri glm|average|rest|qc`; output options follow `brkraw convert`.
+- Opt-in BIDS sidecar specs for functional scans.
+- Paradigm and events (`events.tsv` with `onset`, `duration`, `trial_type`) with block generation.
+- Preprocessing for task and rest data: discard volumes, motion correction (numpy rigid-body realignment, or
+  supplied parameters), detrend, high-pass or band-pass, smoothing, normalise (grand-mean, % signal change, z-score).
+- GLM with contrasts, HRF derivatives, cosine drift, AR(1) whitening and motion confounds; clusters with p (FWE).
+- Epoch and block averages (mean and SEM per condition), including image-level averages.
+- Resting state metrics: ALFF, fALFF, ReHo, FC strength, seed FC, tSNR.
+- QC: FD and DVARS traces, spikes, tSNR/mean/SD maps, carpet plot, PDF or PNG report.
+- Optional brain mask through the niseg Python API.
+- fMRI tab in brkraw-viewer with Preprocess, Paradigm, Average, GLM model, GLM results, Resting state, QC and
+  Brain mask sub-tabs; results appear as overlay layers; processed data is cached under `<brkraw cache>/fmri/`.
+
+## Known limitations
+
+- SliceTiming is on hold.
+- A Rust motion-correction core is planned; the current implementation is numpy.
+- Tested mainly on synthetic data; validate results on your own data before relying on them.
+- Scans with several slice packs are not supported.
+- brkraw-fmri 0.2.0 is for brkraw-viewer 0.6.
+
+The beta sections below keep the detailed history.
+
+---
+
+# Release v0.1.0b8
+
+Eighth beta of brkraw-fmri. Packaging and documentation only; no behaviour change.
+
+## Requirements
+
+- brkraw >= 0.6.1rc2, < 0.7 (unchanged)
+- Optional viewer tab: `pip install "brkraw-fmri[viewer]"` (needs brkraw-viewer >= 0.5.0b8, < 0.6, != 0.5.0rc1)
+- Optional QC report: `pip install "brkraw-fmri[report]"` (matplotlib)
+- Optional brain mask: install niseg and its models in the same environment
+
+## Changes since 0.1.0b7
+
+- The `viewer` extra is `brkraw-viewer>=0.5.0b8,<0.6,!=0.5.0rc1`: 0.1.x is the line for brkraw-viewer 0.5.x
+  (viewer 0.5.0 final is built from 0.5.0b9).
+- brkraw-viewer 0.5.0rc1 previewed the 0.6 changes (NIfTI mode, data-gated Extensions) and is excluded.
+- brkraw-fmri 0.2.0 is for brkraw-viewer 0.6 and uses the viewer's open data (the Bruker scan or NIfTI file that is
+  open in the viewer).
+- `docs/viewer.md` carries the same install note.
+
+---
+
 # Release v0.1.0b7
 
 Seventh beta of brkraw-fmri.

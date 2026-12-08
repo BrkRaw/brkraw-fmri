@@ -1,6 +1,11 @@
 # Viewer tab
 
-With brkraw-viewer >= 0.5.0b6 installed (`pip install "brkraw-fmri[viewer]"`) the viewer shows an
+!!! note "Viewer version"
+    brkraw-fmri 0.1.x is the line for brkraw-viewer 0.5.x: the `viewer` extra is
+    `brkraw-viewer>=0.5.0,<0.6`. brkraw-fmri 0.2.0 is for viewer 0.6 and
+    uses the viewer's open data.
+
+With brkraw-viewer >= 0.5.0 installed (`pip install "brkraw-fmri[viewer]"`) the viewer shows an
 **fMRI** tab for the loaded scan. The tab reads the whole 4D series of the raw scan shown in the viewer
 (not only NIfTI); events outside the run are refused with a clear message. Errors appear in the status
 line; the viewer keeps running.
@@ -34,7 +39,7 @@ Sub-tabs, in order: **Preprocess**, **Brain mask**, **Paradigm**, **Average**, *
 ## Bottom bar
 
 A bottom bar shared by all sub-tabs holds the progress bar, the status text, **Run**, **Cancel** (stops the
-running job) and **Log**. **Log** opens the viewer's shared Log window; it needs brkraw-viewer >= 0.5.0b8 and
+running job) and **Log**. **Log** opens the viewer's shared Log window; it needs brkraw-viewer >= 0.5.0 and
 is hidden with older viewers. The preprocessing progress bar is weighted by the cost of each step, so it
 advances evenly through the whole pipeline.
 
@@ -59,7 +64,7 @@ environment as the viewer; install niseg and its models there (models are looked
 **model** and **device** (cpu or gpu) and the **input** in the tab, then **Run**.
 
 The input is **Mean of data** or **Underlay**. Underlay is enabled when the viewer offers
-`viewer_api.get_underlay` (brkraw-viewer >= 0.5.0b7) and an underlay is chosen. niseg always runs on the
+`viewer_api.get_underlay` (brkraw-viewer >= 0.5.0) and an underlay is chosen. niseg always runs on the
 underlay at its native (higher) resolution. When that grid differs from the functional grid, the resulting
 mask is down-sampled with nearest neighbour to the functional grid. A hint line shows both grids, and the
 record and QC line states `resample=none` or `resample=nearest-to-functional`.
@@ -100,7 +105,7 @@ automatically by a Monte Carlo cluster-extent test (FWE p < 0.05), or you can ty
 The **Range** row sets the display range of the shown maps: **Min** and **Max**, and **Auto** (on by
 default). With Auto on, choose **Symmetric** (-max..max of the absolute values) or **From data** (1st to 99th
 percentile of the shown maps). Changing the colour map or the range updates the shown layers in place,
-without refitting. Colour maps come from the viewer; **jet** needs brkraw-viewer >= 0.5.0b7.
+without refitting. Colour maps come from the viewer; **jet** needs brkraw-viewer >= 0.5.0.
 
 ## Resting state
 
