@@ -42,10 +42,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install brkraw (import/0.6.1rc2) and this package
+      - name: Install brkraw (from PyPI) and this package
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "brkraw @ git+https://github.com/BrkRaw/brkraw.git@import/0.6.1rc2"
           python -m pip install -e . pytest
       - name: Run tests
         run: python -m pytest -q
