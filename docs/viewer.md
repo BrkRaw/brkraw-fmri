@@ -10,6 +10,12 @@ With brkraw-viewer >= 0.5.0 installed (`pip install "brkraw-fmri[viewer]"`) the 
 (not only NIfTI); events outside the run are refused with a clear message. Errors appear in the status
 line; the viewer keeps running.
 
+![fMRI tab in the viewer window](img/fmri-window.png)
+*The fMRI tab in the viewer window.*
+
+!!! note "Screenshots"
+    The screenshots on this page come from synthetic data, not from a real subject.
+
 ## Top bar
 
 The tab row is pinned at the top of the tab. One row holds the TR (s) field with a **Use** button, the **View** selector (Raw, Preprocessed, Averaged;
@@ -50,6 +56,9 @@ When the scan changes, the layers and results of the previous scan are removed.
 
 ## Preprocess
 
+![Preprocess sub-tab](img/fmri-preprocess.png)
+*The Preprocess sub-tab with its step options.*
+
 Works for task and resting-state data. Steps: discard volumes, motion correction (see
 [Methods](methods.md#motion)), detrend, high-pass or band-pass filtering, nuisance regression and
 smoothing, and a final **Normalise** step (none, grand-mean, % signal change or z-score). Cutoffs are shown in Hz; a warning appears when a cutoff cycle clashes with the cycle of the
@@ -57,6 +66,9 @@ task events. The result is selectable as **Preprocessed** in the View selector a
 Motion corrected data is kept and cached, and motion parameter and FD plots are shown.
 
 ## Brain mask
+
+![Brain mask sub-tab](img/fmri-brain-mask.png)
+*The Brain mask sub-tab with model, device and input choices.*
 
 Computes a brain mask with the niseg Python API. The tab works only when niseg is installed in the same
 environment as the viewer; install niseg and its models there (models are looked up in `NISEG_HOME`, or
@@ -74,16 +86,25 @@ the number of connected components and the fraction of the largest component.
 
 ## Paradigm
 
+![Paradigm sub-tab](img/fmri-paradigm.png)
+*The Paradigm sub-tab with the event table.*
+
 The event table (`onset`, `duration`, `trial_type`). Add or remove rows, **Generate blocks** (first onset,
 on, off, repeats, condition; the default condition name is `event`), **Load events.tsv**, **Save events.tsv**.
 
 ## Average
+
+![Average sub-tab](img/fmri-average.png)
+*The Average sub-tab with epoch window settings.*
 
 Image-level epoch average: pre + onset + post seconds around each event, shown in the viewer as % change.
 The result is selectable as **Averaged** in the View selector, and can be used as input data of the GLM.
 The average image also shows its SEM, and plots show the SEM across events and event markers.
 
 ## GLM model
+
+![GLM model sub-tab](img/fmri-glm-model.png)
+*The GLM model sub-tab with HRF and contrast options.*
 
 Shows its model and HRF. The HRF peak, undershoot and ratio are editable; the SPM canonical HRF has its
 own label, and a block (boxcar) option is available. Other options: drift cutoff, AR(1), display
@@ -93,6 +114,9 @@ mask are applied as NaN, so masked voxels are transparent. The time plot shows t
 model.
 
 ## GLM results
+
+![GLM results sub-tab](img/fmri-glm-results.png)
+*The GLM results sub-tab with maps and clusters.*
 
 Maps and clusters of the last GLM run, in three sub-tabs: **Display**, **Layers** and **Clusters**.
 **Apply** applies the display threshold. The **Maps** table lists the maps; **Show** adds or removes the
@@ -109,6 +133,9 @@ without refitting. Colour maps come from the viewer; **jet** needs brkraw-viewer
 
 ## Resting state
 
+![Resting state sub-tab](img/fmri-resting-state.png)
+*The Resting state sub-tab with whole-brain maps and seed FC.*
+
 The whole-brain maps come first (ALFF, fALFF, ReHo, FC strength), then the **Seed FC** section. An option
 restricts the calculation to the mask. **Mask**, **Atlas (ROIs)** and the seed are taken from the viewer's label
 layers. **Calculate** computes the first metric only.
@@ -117,6 +144,9 @@ The results table has the columns **Show**, **Map**, **Colour map**, **Min**, **
 As in GLM results, **Show** adds or removes an "RS ..." layer for the map.
 
 ## QC
+
+![QC sub-tab](img/fmri-qc.png)
+*The QC sub-tab with FD, DVARS and tSNR summaries.*
 
 FD radius, **Run QC** (FD and DVARS traces, spikes, summary) and **Carpet**. The temporal SNR (tSNR) is
 reported in a summary line and a histogram, and the QC maps table lists the tSNR, mean and SD maps; each
