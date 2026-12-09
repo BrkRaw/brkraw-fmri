@@ -52,13 +52,54 @@ def hide_popups(root):
     root.update()
 
 
-def grab(root, path):
+def trim_bands(img, top, bottom, limit=24):
+    """Collapse empty uniform-colour row bands taller than ``limit`` px to ``limit`` px.
+
+    Rows above ``top`` (top bar, tab row) and from ``bottom`` down (status row) are kept as they are.
+    A row counts as empty when its middle 80% is one colour, so scrollbars and frame borders at the
+    edges do not keep a band alive and are cut with it.
+    """
+    from PIL import Image
+    src = img.convert("RGB")
+    w, h = src.size
+    x0, x1 = int(w * 0.1), int(w * 0.9)
+    px = src.load()
+
+    def empty(y):
+        c = px[x0, y]
+        return all(px[x, y] == c for x in range(x0, x1))
+
+    keep, y = [], 0
+    while y < h:
+        if y < top or y >= bottom or not empty(y):
+            keep.append(y)
+            y += 1
+            continue
+        end = y
+        while end < bottom and empty(end):
+            end += 1
+        keep.extend(range(y, y + min(end - y, limit)))
+        y = end
+    out = Image.new("RGB", (w, len(keep)))
+    start = 0
+    while start < len(keep):  # copy contiguous runs
+        stop = start
+        while stop + 1 < len(keep) and keep[stop + 1] == keep[stop] + 1:
+            stop += 1
+        out.paste(src.crop((0, keep[start], w, keep[stop] + 1)), (0, start))
+        start = stop + 1
+    return out
+
+
+def grab(root, path, top=None, status=28):
     from PIL import ImageGrab
     hide_popups(root)
     root.update_idletasks()
     root.update()
     x, y = root.winfo_rootx(), root.winfo_rooty()
     img = ImageGrab.grab(bbox=(x, y, x + root.winfo_width(), y + root.winfo_height()))
+    if top is not None:
+        img = trim_bands(img, top, img.size[1] - status)
     img.save(str(path))
     return path
 
@@ -106,21 +147,23 @@ def main(argv=None):
         root.update()
 
     nb = v["notebook"]
+    root.update()
+    body_top = nb.winfo_rooty() - root.winfo_rooty() + 30  # top bar and the tab row stay untouched
     saved = []
     for t in nb.tabs():
         title = nb.tab(t, "text")
         nb.select(t)
         root.update()
-        saved.append(grab(root, out / ("fmri-%s.png" % slug(title))))
+        saved.append(grab(root, out / ("fmri-%s.png" % slug(title)), top=body_top))
         if title.lower().startswith("glm results"):  # Display, Layers, Clusters sub-tabs
             inner = [w for w in v["results_tab"].winfo_children() if isinstance(w, ttk.Notebook)]
             for w in inner[:1]:
                 for it in w.tabs():
                     w.select(it)
                     root.update()
-                    saved.append(grab(root, out / ("fmri-glm-results-%s.png" % slug(w.tab(it, "text")))))
+                    saved.append(grab(root, out / ("fmri-glm-results-%s.png" % slug(w.tab(it, "text"))), top=body_top))
     nb.select(nb.tabs()[0])
-    saved.append(grab(root, out / "fmri-window.png"))
+    saved.append(grab(root, out / "fmri-window.png", top=body_top))
     root.destroy()
     for p in saved:
         print(p)
