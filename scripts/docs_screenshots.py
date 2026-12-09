@@ -40,8 +40,21 @@ def synthetic_bold(seed=0):
     return data
 
 
+def hide_popups(root):
+    """Withdraw every other toplevel (cluster table, plot windows) so a shot shows only the tab window."""
+    stack = list(root.winfo_children())
+    while stack:
+        w = stack.pop()
+        if w.winfo_class() == "Toplevel":
+            w.withdraw()
+        else:
+            stack.extend(w.winfo_children())
+    root.update()
+
+
 def grab(root, path):
     from PIL import ImageGrab
+    hide_popups(root)
     root.update_idletasks()
     root.update()
     x, y = root.winfo_rootx(), root.winfo_rooty()
@@ -57,7 +70,7 @@ def slug(text):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", required=True, help="output folder for the PNG files")
-    ap.add_argument("--size", default="640x480", help="window size WxH; keep it within the X screen (xvfb default 640x480; use xvfb-run -s \"-screen 0 1280x1024x24\" for larger shots)")
+    ap.add_argument("--size", default="900x1000", help="window size WxH; keep it within the X screen (use xvfb-run -s \"-screen 0 1600x1100x24\")")
     args = ap.parse_args(argv)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -86,6 +99,8 @@ def main(argv=None):
     ctl.make_clusters({"contrast": "stim", "map": "z", "threshold": 3.0, "min_size": 3})
     ctl.wait()
     ctl.run_qc({})
+    ctl.wait()
+    ctl.run_average({"pre": 2.0, "post": 20.0, "condition": "all", "percent": False, "tr": TR})
     ctl.wait()
     for _ in range(5):
         root.update()
