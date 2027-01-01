@@ -197,8 +197,12 @@ def _check_free(paths: Sequence[Path], overwrite: bool) -> None:
 
 def write_map(data3d: np.ndarray, affine: np.ndarray, base: PathLike, result: str, *,
               sidecar: Optional[Mapping[str, Any]] = None, compress: bool = True,
-              overwrite: bool = False, label: Optional[str] = None) -> Path:
-    """Write ``<base>_<result>.nii[.gz]`` and, when ``sidecar`` is given, its JSON sidecar."""
+              overwrite: bool = False, label: Optional[str] = None,
+              header: Optional[Any] = None) -> Path:
+    """Write ``<base>_<result>.nii[.gz]`` and, when ``sidecar`` is given, its JSON sidecar.
+
+    ``header``: the NIfTI header of an input, whose units and TR the result keeps (data stay float32).
+    """
     arr = np.asarray(data3d)
     if arr.ndim not in (3, 4):
         raise ValueError("data3d must be a 3D (or 4D) array")
@@ -206,7 +210,11 @@ def write_map(data3d: np.ndarray, affine: np.ndarray, base: PathLike, result: st
     side = path.with_name(_strip_ext(path.name) + ".json")
     _check_free([path] + ([side] if sidecar is not None else []), overwrite)
     path.parent.mkdir(parents=True, exist_ok=True)
-    img = nib.Nifti1Image(arr.astype(np.float32), np.asarray(affine, dtype=float))
+    img = nib.Nifti1Image(arr.astype(np.float32, copy=False), np.asarray(affine, dtype=float),
+                          header=header)
+    if header is not None:  # the image holds a copy of it
+        img.set_data_dtype(np.float32)
+        img.header.set_slope_inter(None, None)
     nib.save(img, str(path))
     if sidecar is not None:
         side.write_text(json.dumps(sidecar, indent=2, sort_keys=True, default=_json_default) + "\n",

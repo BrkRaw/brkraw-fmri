@@ -1,9 +1,10 @@
-"""Resting-state preprocessing (numpy only; no motion correction).
+"""Resting-state preprocessing.
 
 4D data are (x, y, z, t) float arrays; masks are 3D bool arrays; time is the last axis.
 """
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Any, Optional, Sequence
 
 import numpy as np
@@ -48,12 +49,19 @@ def _apply_ts(data: np.ndarray, mask: Optional[np.ndarray], func) -> np.ndarray:
     return out
 
 
-def _regress(ts: np.ndarray, design: np.ndarray, keep_mean: bool = True) -> np.ndarray:
-    """Remove the ``design`` columns (an intercept is always fitted) from ts (n, t)."""
+def _regress(ts: np.ndarray, design: np.ndarray, keep_mean: bool = True,
+             together: Optional[np.ndarray] = None) -> np.ndarray:
+    """Remove the ``design`` columns (an intercept is always fitted) from ts (n, t).
+
+    The ``together`` columns are part of the fit but are not removed.
+    """
     t = ts.shape[1]
     full = np.column_stack([np.ones(t), design]) if design.size else np.ones((t, 1))
+    removed = full.shape[1]
+    if together is not None:
+        full = np.column_stack([full, together])
     beta, *_ = np.linalg.lstsq(full, ts.T, rcond=None)
-    fitted = full[:, 1:] @ beta[1:] if design.size else 0.0
+    fitted = full[:, 1:removed] @ beta[1:removed] if design.size else 0.0
     res = ts.T - fitted
     if not keep_mean:
         res = res - beta[0]
@@ -72,8 +80,13 @@ def detrend(data: np.ndarray, order: int = 1, mask: Optional[np.ndarray] = None)
 
 
 def regress_nuisance(data: np.ndarray, confounds: np.ndarray,
-                     mask: Optional[np.ndarray] = None) -> np.ndarray:
-    """Regress confound columns (t, k) out of every voxel; the voxel mean is kept."""
+                     mask: Optional[np.ndarray] = None,
+                     together: Optional[np.ndarray] = None) -> np.ndarray:
+    """Regress confound columns (t, k) out of every voxel; the voxel mean is kept.
+
+    ``together`` holds columns (t, m), for a task the model, that are fitted with the confounds
+    but not subtracted, so the confounds do not take the response with them.
+    """
     arr = _as4d(data)
     c = np.asarray(confounds, dtype=float)
     if c.ndim == 1:
@@ -81,7 +94,81 @@ def regress_nuisance(data: np.ndarray, confounds: np.ndarray,
     if c.shape[0] != arr.shape[-1]:
         raise ValueError("confounds rows (%d) must equal volumes (%d)" % (c.shape[0], arr.shape[-1]))
     c = c - c.mean(axis=0)
-    return _apply_ts(arr, mask, lambda ts: _regress(ts, c))
+    w = None
+    if together is not None:
+        w = np.asarray(together, dtype=float)
+        if w.ndim == 1:
+            w = w[:, None]
+        if w.ndim != 2 or w.shape[0] != arr.shape[-1]:
+            raise ValueError("together must have one row per volume (%d)" % arr.shape[-1])
+        w = w - w.mean(axis=0)
+    return _apply_ts(arr, mask, lambda ts: _regress(ts, c, together=w))
+
+
+def _keep_array(keep, n: int) -> np.ndarray:
+    keep = np.asarray(keep)
+    if keep.dtype != bool or keep.shape != (n,):
+        raise ValueError("keep must be a boolean array with one entry per volume (%d)" % n)
+    if not keep.any():
+        raise ValueError("keep leaves no volume")
+    return keep
+
+
+# The fewest kept volumes each calculation accepts when censoring leaves volumes out (the one place
+# for these numbers; without a left-out volume nothing is checked). ``fit_glm`` also needs one
+# degree of freedom and ``dvars`` two neighbors that are both kept.
+MIN_KEPT = {
+    "roi_timeseries": 1, "temporal_mean": 1, "carpet": 1, "fit_glm": 1,
+    "label_timeseries": 2, "temporal_std": 2, "tsnr": 2, "dvars": 2,
+    "alff": 3, "falff": 3, "reho": 3, "fc_strength": 3, "seed_correlation": 3,
+    "connectivity_matrix": 3, "fc_matrix": 3, "gcor": 3, "qc_summary": 3, "report": 3,
+    # epoch averages: an event or a time without a kept volume is left out or NaN by itself
+    "epoch_average": 1, "window_average": 1, "image_epoch_average": 1,
+    "region_epoch_average": 1,
+}
+
+
+def used_volumes(keep, n: int, measure: str) -> Optional[np.ndarray]:
+    """The volumes ``measure`` uses of ``n``: ``keep`` (boolean, True = used) checked.
+
+    None when no volume is left out (``keep`` None or all True). ValueError for another type or
+    length, or for fewer kept volumes than ``MIN_KEPT[measure]``.
+    """
+    if keep is None:
+        return None
+    keep = np.asarray(keep)
+    if keep.dtype != bool or keep.shape != (n,):
+        raise ValueError("keep must be a boolean array with one entry per volume (%d), got %s of "
+                         "shape %s" % (n, keep.dtype, keep.shape))
+    if keep.all():
+        return None
+    kept = int(keep.sum())
+    if kept < MIN_KEPT[measure]:
+        raise ValueError("%s needs at least %d kept volumes; keep leaves %d of %d"
+                         % (measure, MIN_KEPT[measure], kept, n))
+    return keep
+
+
+def spike_columns(keep: np.ndarray) -> np.ndarray:
+    """One regressor (n, left out) per volume that ``keep`` (boolean, n) leaves out."""
+    keep = _keep_array(keep, np.asarray(keep).size)
+    return np.eye(keep.size)[:, ~keep]
+
+
+def fill_left_out(values: np.ndarray, keep: np.ndarray) -> tuple:
+    """Fill the left-out volumes of (n, m) series by linear interpolation over the kept ones.
+
+    Returns ``(filled, ok)``: ``ok`` marks the series that are finite in every kept volume; the
+    others are 0 in ``filled``.
+    """
+    values = np.asarray(values, dtype=float)
+    keep = _keep_array(keep, values.shape[0])
+    t = np.arange(values.shape[0])
+    filled = np.zeros_like(values)
+    ok = np.isfinite(values[keep]).all(axis=0)
+    for col in np.nonzero(ok)[0]:
+        filled[:, col] = np.interp(t, t[keep], values[keep, col])
+    return filled, ok
 
 
 def motion_confounds(params: np.ndarray, model: int = 6) -> np.ndarray:
@@ -128,20 +215,75 @@ def _gauss_kernel(sigma_vox: float) -> np.ndarray:
     return k / k.sum()
 
 
+@lru_cache(maxsize=1)
+def _accelerator() -> tuple:
+    """``(smooth, version)`` of the Rust module ``brkraw_fmri._accel``, ``(None, "")`` when it is absent.
+
+    The one place that decides which code smooths, once per process. The module is one compiled file
+    inside this package; the general wheel and a plain install from source do not have it. A module that
+    does not load or has no ``smooth`` counts as absent.
+    """
+    try:
+        from . import _accel
+
+        func, version = _accel.smooth, str(getattr(_accel, "__version__", "?"))
+    except Exception:  # noqa: BLE001 - a broken module must not stop the smoothing
+        return None, ""
+    return (func, version) if callable(func) else (None, "")
+
+
+def smoothing_code() -> str:
+    """What :func:`smooth` runs with: "rust <version>" or "numpy"."""
+    func, version = _accelerator()
+    return "numpy" if func is None else "rust %s" % version
+
+
+def _smooth_rust(func, arr: np.ndarray, kernels: list) -> np.ndarray:
+    """``arr`` (3D or 4D, float32 or float64, not empty) smoothed by ``func`` of the Rust module."""
+    from .motion import _default_jobs
+
+    kind = np.float32 if arr.dtype.itemsize == 4 else np.float64
+    ready = np.require(arr, dtype=kind, requirements=["C", "A"])
+    if arr.ndim == 3:
+        ready = ready[..., None]
+    return func(ready, kernels, _default_jobs()).reshape(arr.shape)
+
+
 def smooth(data: np.ndarray, fwhm_mm: float, voxel_size: Sequence[float]) -> np.ndarray:
-    """Separable Gaussian smoothing over x, y, z (FWHM in mm, edges replicated)."""
-    arr = np.asarray(data, dtype=float)
+    """Separable Gaussian smoothing over x, y, z (FWHM in mm, edges replicated).
+
+    Runs in Rust when the package holds its compiled module ``brkraw_fmri._accel``, else in numpy; the
+    values are the same. It also runs in numpy when the module's file is there but does not load or has no
+    callable ``smooth``.
+    The Rust function takes only a C-contiguous, aligned array and refuses any other with a ValueError;
+    any other array given here is copied into that form first.
+    Rust does not follow numpy's floating-point error settings (``np.errstate``, ``np.seterr``) and gives
+    no RuntimeWarning: infinities of both signs side by side give NaN, as in numpy, without a message.
+    """
+    func, _version = _accelerator()
+    if (func is not None and isinstance(data, np.ndarray) and data.size
+            and data.dtype.kind == "f" and data.dtype.itemsize == 4):
+        arr = np.asarray(data)  # Rust reads float32 as it is
+    else:
+        arr = np.asarray(data, dtype=float)
     if arr.ndim not in (3, 4):
         raise ValueError("data must be 3D or 4D")
     vs = list(voxel_size)[:3]
     if len(vs) != 3:
         raise ValueError("voxel_size needs 3 values")
     if fwhm_mm <= 0:
-        return arr.copy()
+        return arr.copy() if arr.dtype == float else arr.astype(float, order="C")
+    if func is not None and arr.size:
+        return _smooth_rust(func, arr, [_gauss_kernel(fwhm_mm * _FWHM_TO_SIGMA / float(v))
+                                        for v in vs])
+    return _smooth_numpy(arr, [_gauss_kernel(fwhm_mm * _FWHM_TO_SIGMA / float(v)) for v in vs])
+
+
+def _smooth_numpy(arr, kernels):
     out = arr
-    for axis in range(3):
-        sigma = fwhm_mm * _FWHM_TO_SIGMA / float(vs[axis])
-        k = _gauss_kernel(sigma)
+    for axis, k in enumerate(kernels):
+        if len(k) == 1:
+            continue
         r = len(k) // 2
         pad = [(0, 0)] * out.ndim
         pad[axis] = (r, r)
@@ -154,6 +296,42 @@ def smooth(data: np.ndarray, fwhm_mm: float, voxel_size: Sequence[float]) -> np.
             acc += w * padded[tuple(sl)]
         out = acc
     return out
+
+
+def smooth_file(source, out, fwhm_mm, voxel_size=None, *, n_jobs=None, progress=None, cancel=None,
+                floating=False):
+    """Smooth a file into the run cache and return its Held handle.
+
+    ``out`` has the number form of the cache by the range of the source, or float32 with
+    ``floating``.
+    """
+    from .held import Held, _backend, _jobs, _report, _series_range
+
+    image = source if isinstance(source, Held) else Held.open(source)
+    jobs = _jobs(n_jobs)
+    vs = np.linalg.norm(image.affine[:3, :3], axis=0) if voxel_size is None else list(voxel_size)[:3]
+    if len(vs) != 3 or not np.all(np.isfinite(vs)) or min(vs) <= 0:
+        raise ValueError("voxel_size needs three positive values")
+    kernels = ([_gauss_kernel(fwhm_mm * _FWHM_TO_SIGMA / float(v)) for v in vs]
+               if fwhm_mm > 0 else [[1.0]] * 3)
+    func = _backend("smooth_file")
+    if func is not None:
+        func(image.path, out, kernels, jobs, _report(progress, cancel, "smooth"), image._first,
+             bool(floating))
+        return Held.open(out)
+
+    def volume(t):
+        return _smooth_numpy(image._volume(t), kernels)
+
+    def writing(label, fraction):
+        progress("smooth", fraction)
+
+    report = writing if progress is not None else None
+    # The number form comes from the source, as in Rust: smoothing stays inside its range.
+    scale = ((0.0, 0.0, 0.0) if floating
+             else _series_range(image._volume, image.shape, progress=report, cancel=cancel))
+    return Held.write(out, volume, image.affine, image.tr, shape=image.shape, scale=scale,
+                      progress=report, cancel=cancel, floating=floating)
 
 
 def intensity_mask(data: np.ndarray, threshold: Optional[float] = None) -> np.ndarray:

@@ -4,7 +4,8 @@ name: Create Release
 # no tag-push trigger: a tag pushed by mistake must not release.
 # One dispatch is enough: if the tag does not exist yet, this workflow creates it
 # at the tip of origin/release/<base version> when that branch exists, else at
-# origin/main HEAD (after the version check), and pushes only that tag.
+# origin/main HEAD (after the version check of that commit), and pushes only that tag.
+# publish.yml is started from the tag.
 # Releases only from main or release/X.Y.Z: scripts/check_release_ref.py refuses tags on neither origin/main nor origin/release/<base version>.
 on:
   workflow_dispatch:
@@ -34,7 +35,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
-      - name: Create tag on main if missing
+      - name: Create tag on the release branch or main if missing
         env:
           TAG: ${{ inputs.tag }}
         run: |
@@ -43,10 +44,11 @@ jobs:
           if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
             echo "Tag $TAG already exists; using it as is"
           else
+            BASE_REF="$(python3 scripts/check_release_ref.py --tag "$TAG" --print-base-ref)"
+            git checkout --detach "$BASE_REF"
             python3 scripts/verify_release_version.py --tag "$TAG"
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            BASE_REF="$(python3 scripts/check_release_ref.py --tag "$TAG" --print-base-ref)"
             git tag "$TAG" "$BASE_REF"
             git push origin "refs/tags/$TAG"
           fi
@@ -88,4 +90,4 @@ jobs:
           PRERELEASE: ${{ steps.prerelease.outputs.value }}
         run: |
           if [ "$PRERELEASE" = "true" ]; then target=testpypi; else target=pypi; fi
-          gh workflow run publish.yml -f target="$target" -f tag="$TAG"
+          gh workflow run publish.yml --ref "$TAG" -f target="$target" -f tag="$TAG"

@@ -108,7 +108,9 @@ def opts(**kw):
 # ---- niseg module
 def test_available_and_models(fake, no_niseg):
     ok, why = niseg.available()
-    assert not ok and "pip install" in why and "brkraw-fmri[niseg]" in why
+    assert not ok
+    assert why == niseg.DISABLED_MSG == (
+        'niseg is not installed: install it in the viewer (Plugin manager) or with "pip install niseg"')
 
 
 def test_available_with_fake_and_model_list(fake):
@@ -116,6 +118,31 @@ def test_available_with_fake_and_model_list(fake):
     assert niseg.models() == [("smallunet3d/r1", "smallunet3d", "20261027T161020", "best"),
                               ("smallunet3d/r2", "smallunet3d", "20261027T161020", "")]
     assert niseg.needs_torch("smallunet3d") and not niseg.needs_torch("other")
+
+
+def test_removed_niseg_still_in_import_cache(fake, tmp_path):
+    from importlib.machinery import SourceFileLoader
+
+    sys.modules["niseg"].__loader__ = SourceFileLoader("niseg", str(tmp_path / "removed.py"))
+    assert niseg.available() == (False, niseg.DISABLED_MSG)
+
+
+def test_device_problem(monkeypatch):
+    monkeypatch.setattr(niseg, "device_support", lambda: (False, "no device here"))
+    assert niseg.device_problem("cpu") == ""  # cpu is never asked about
+    assert niseg.device_problem("gpu") == "no device here"
+    monkeypatch.setattr(niseg, "device_support", lambda: (True, "a note"))
+    assert niseg.device_problem("gpu") == ""
+
+
+def test_find_model_by_reference_run_id_and_alias():
+    found = [("smallunet3d/r1", "smallunet3d", "20261027T161020", "best"),
+             ("smallunet3d/r2", "smallunet3d", "20261027T161020", "")]
+    for name in ("smallunet3d/r1", "r1", "best"):
+        assert niseg.find_model(found, name) == "smallunet3d/r1"
+    assert niseg.find_model(found, "r2") == "smallunet3d/r2"
+    for name in ("r3", "", None):
+        assert niseg.find_model(found, name) == ""
 
 
 def test_settings_from_config():
@@ -444,3 +471,154 @@ def test_underlay_equal_grid_and_mean_and_cache_key(tmp_path, fake, isolated):
     ctl.run_niseg(opts(niseg_input="underlay"))
     ctl.wait()
     assert len(list((isolated / "fmri").glob("*_mask-*.npy"))) == n0 + 1
+
+
+# ---- the grid a model was trained on
+TRAINED = "20261027T161020_0092"
+BRAIN = np.array([4.5, 6.5, 3.5])  # half axes (mm) of the brain of a mouse along right, front, up
+MARKS = np.array([[-6.0, 0, 0], [0, 8.2, 0], [0, 0, 5.0]])  # left, front and up of its center
+TURNS = [((0, 1, 2), (0, 0, 0)), ((1, 0, 2), (0, 0, 0)), ((0, 2, 1), (1, 0, 0)), ((2, 0, 1), (0, 1, 0)),
+         ((1, 2, 0), (0, 0, 1)), ((2, 1, 0), (1, 1, 0)), ((0, 1, 2), (0, 1, 1)), ((0, 1, 2), (1, 1, 1))]
+#: size of the image (mm) and place of the brain from its middle: about the cube, smaller, larger and 5 mm off
+PLACES = {"as large": ((25, 26, 24), (1, 0, -1)), "smaller": ((16, 20, 13), (0, 0, 0)),
+          "larger": ((38, 42, 34), (3.0, -3.0, 2.65))}
+
+
+def head(perm, flips, place, oblique=False, scale=1.0):
+    """(image, affine, truth): a brain with a mark on its left, in front and above, voxels of uneven size."""
+    size, off = (scale * np.array(v, dtype=float) for v in PLACES[place])
+    voxel = scale * np.array([0.45, 0.3, 0.5])
+    turn = np.zeros((3, 3))
+    for column, row in enumerate(perm):
+        turn[row, column] = -1.0 if flips[column] else 1.0
+    if oblique:
+        a, b = 0.3, 0.2
+        turn = (np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]])
+                @ np.array([[1, 0, 0], [0, np.cos(b), -np.sin(b)], [0, np.sin(b), np.cos(b)]]) @ turn)
+    shape = tuple(int(round(size[row] / v)) for row, v in zip(perm, voxel))
+    affine = np.eye(4)
+    affine[:3, :3] = turn * voxel
+    middle = np.array([7.0, -11.0, 30.0])  # far from the origin of the world
+    affine[:3, 3] = middle - affine[:3, :3] @ ((np.array(shape) - 1) / 2.0)
+    at = np.moveaxis(np.indices(shape), 0, -1) @ affine[:3, :3].T + affine[:3, 3] - middle - off
+    truth = ((at / (scale * BRAIN)) ** 2).sum(axis=-1) <= 1.0
+    image = 100.0 * truth
+    for mark in scale * MARKS:
+        image[((at - mark) ** 2).sum(axis=-1) <= (0.8 * scale) ** 2] = 300.0
+    return image, affine, truth
+
+
+def network(seen):
+    """A stand-in for the network: it sees voxels only, and knows a head on a LAS cube of 25.6 mm."""
+    def run(predictor, image):
+        seen.append((np.array(image.dataobj), np.array(image.affine)))
+        data = seen[-1][0]
+        brain, marks = (data > 50) & (data < 150), data > 200
+        none = np.zeros(data.shape, dtype=np.uint8)
+        if data.shape != (96, 96, 96) or not brain.any() or not marks.any():
+            return none
+        step = 25.6 / 96
+        center = np.argwhere(brain).mean(axis=0)
+        volume = 4 / 3.0 * np.pi * BRAIN.prod() / step ** 3
+        if abs(brain.sum() / volume - 1) > 0.12:
+            return none
+        expected = MARKS * (-1, 1, 1) / step  # the first voxel axis goes to the left
+        for mark in expected:
+            index = tuple(np.rint(center + mark).astype(int))
+            if min(index) < 0 or max(index) > 95 or not marks[index]:
+                return none
+        out = brain.astype(np.uint8)
+        out[tuple(slice(int(c) - 2, int(c) + 2) for c in center)] = 0  # a hole
+        return out
+    return run
+
+
+@pytest.fixture
+def trained(fake, monkeypatch):
+    fake.runs.append(Run("smallunet3d", TRAINED, "sordino"))
+    seen = []
+    monkeypatch.setattr(sys.modules["niseg.engine.predict"], "run_predictor", network(seen))
+    return seen
+
+
+def dice(a, b):
+    return 2.0 * np.sum(a & b) / (np.sum(a) + np.sum(b))
+
+
+@pytest.mark.parametrize("place", sorted(PLACES))
+@pytest.mark.parametrize("turn", range(len(TURNS)))
+def test_the_mask_is_the_brain_however_the_image_lies(trained, turn, place):
+    oblique = (turn + sorted(PLACES).index(place)) % 2 == 1  # each turn and each place both ways
+    image, affine, truth = head(TURNS[turn][0], TURNS[turn][1], place, oblique)
+    mask, rec = niseg.predict(image, affine, model="sordino")
+    assert mask.dtype == bool and mask.shape == truth.shape and dice(mask, truth) >= 0.95
+    assert rec["grid"]["axes"] == "LAS" and rec["grid"]["size_mm"] == 25.6
+    assert 0.9 < rec["kept part"] <= 1.0
+    # the second cube lies around the brain
+    assert len(trained) == 2
+    cube = trained[1][1]
+    brain = (np.argwhere(truth).mean(axis=0) @ affine[:3, :3].T) + affine[:3, 3]
+    assert np.allclose(cube[:3, :3] @ np.full(3, 47.5) + cube[:3, 3], brain, atol=0.2)
+    assert np.allclose(cube[:3, :3], np.diag([-1, 1, 1]) * 25.6 / 96)
+
+
+def test_the_stand_in_does_not_know_another_grid(trained):
+    """Else the test above shows nothing."""
+    run = sys.modules["niseg.engine.predict"].run_predictor
+    niseg.predict(*head((0, 1, 2), (0, 0, 0), "as large")[:2], model="sordino")
+    import nibabel as nib
+
+    good, affine = trained[-1]
+    assert run("predictor", nib.Nifti1Image(good, affine)).any()
+    for wrong in (good[::-1], good[:, ::-1], good[:, :, ::-1], good.transpose(1, 0, 2), good[:90]):
+        assert not run("predictor", nib.Nifti1Image(np.ascontiguousarray(wrong), affine)).any()
+
+
+def test_a_rat_gets_a_cube_half_as_large_again(trained):
+    image, affine, truth = head((2, 0, 1), (0, 1, 0), "larger", True, scale=1.5)
+    mask, rec = niseg.predict(image, affine, model="sordino", species="Rat")
+    assert dice(mask, truth) >= 0.95
+    assert rec["grid"]["size_mm"] == 38.4 and rec["grid"]["species"] == "rat"
+    for other in ("", "mouse", "hamster"):
+        mask, rec = niseg.predict(image, affine, model="sordino", species=other)
+        assert rec["grid"]["size_mm"] == 25.6 and not mask.any()
+
+
+def test_a_model_outside_the_table_gets_the_image_as_it_is(trained):
+    image, affine, _ = head((2, 0, 1), (0, 1, 0), "smaller", True)
+    for species in ("", "rat"):
+        _, rec = niseg.predict(image, affine, model="best", species=species)
+        assert "grid" not in rec and "kept part" not in rec
+    assert len(trained) == 2
+    for given, grid in trained:
+        assert np.array_equal(given, image.astype(np.float32)) and np.array_equal(grid, affine)
+
+
+def test_only_the_sordino_model_is_in_the_table():
+    assert {k: v[:2] for k, v in niseg.TRAINED_ON.items()} == {TRAINED: ("LAS", 25.6)}
+    assert niseg.trained_grid("smallunet3d/" + TRAINED) and niseg.trained_grid("/m/%s/best.pt" % TRAINED)
+    assert niseg.trained_grid("smallunet3d/20260721T133706_cba9") is None and niseg.trained_grid("") is None
+
+
+def test_the_largest_part_is_kept_with_its_holes_filled():
+    m = np.zeros((12, 12, 12), dtype=bool)
+    m[:7, :7, :7] = True  # at the edge of the grid
+    whole = m.copy()
+    m[3, 3, 3] = False  # a hole
+    m[9:11, 9:11, 9:11] = True  # another part
+    part, kept = niseg._main_part(m)
+    assert np.array_equal(part, whole) and kept == pytest.approx(342 / 350.0)
+
+
+def test_cancel_between_the_two_predictions(trained, monkeypatch):
+    ev = threading.Event()
+    run = sys.modules["niseg.engine.predict"].run_predictor
+
+    def stopped(predictor, image):
+        ev.set()
+        return run(predictor, image)
+
+    monkeypatch.setattr(sys.modules["niseg.engine.predict"], "run_predictor", stopped)
+    with pytest.raises(Cancelled):
+        niseg.predict(*head((0, 1, 2), (0, 0, 0), "as large")[:2], model="sordino", cancel=ev)
+    assert len(trained) == 1

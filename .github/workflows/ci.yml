@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   main-final-only:
     if: github.event_name == 'pull_request' && github.base_ref == 'main'
@@ -31,23 +35,52 @@ jobs:
             exit 1
           fi
 
+  # We run only two combinations here because this private repository has limited CI minutes.
+  # The team runs the other combinations on its own computers before each push.
   test:
+    name: test (${{ matrix.python-version }}${{ matrix.smoothing == 'numpy' && ', numpy' || '' }})
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.10", "3.11", "3.12"]
+        include:
+          - python-version: "3.9"
+            smoothing: rust
+          - python-version: "3.12"
+            smoothing: numpy
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Build the Rust module into the package
+        if: ${{ matrix.smoothing == 'rust' }}
+        run: |
+          python -m pip install maturin
+          python scripts/build_accel.py
       - name: Install brkraw (from PyPI) and this package
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e . pytest
+          python -m pip install -e . pytest build
+      - name: The Rust module is there or absent, as this run wants it
+        env:
+          SMOOTHING: ${{ matrix.smoothing }}
+        run: |
+          python - <<'PY'
+          import importlib.util, os, sys
+          from brkraw_fmri import preprocess
+          code, wanted = preprocess.smoothing_code(), os.environ["SMOOTHING"]
+          there = importlib.util.find_spec("brkraw_fmri._accel") is not None
+          print(code, there)
+          sys.exit(code.split()[0] != wanted or there != (wanted == "rust"))
+          PY
       - name: Run tests
-        run: python -m pytest -q
+        shell: bash
+        run: python -m pytest -q -rs | tee pytest.log
+      - name: No test was skipped because the Rust module is absent
+        if: ${{ matrix.smoothing == 'rust' }}
+        run: |
+          if grep "SKIPPED.*brkraw_fmri\._accel" pytest.log; then exit 1; fi
 
   build:
     runs-on: ubuntu-22.04

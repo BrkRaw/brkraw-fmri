@@ -1,3 +1,61 @@
+# Release v0.2.0
+
+Release candidate for 0.2.0. Smoothing, EPI distortion correction and the file-to-file preprocessing of the
+library, which steps 2 and 3 of the fMRI window use, run in Rust. The distortion correction needs the compiled
+Rust code. `--motion-correct` on the command line is numpy. The averages of `brkraw fmri average` can differ from 0.1.0, see
+Changed.
+
+## Added
+
+- Rust code inside the package: `pip install brkraw-fmri` brings it on Windows (64-bit Intel/AMD), macOS and
+  Linux (x86_64, aarch64), and nothing has to be compiled. Smoothing, EPI distortion correction and, from file to
+  file, motion correction, smoothing, cleaning, normalization, time statistics and region signals run in Rust.
+  Without the compiled file numpy does the work, except the distortion correction, which does not run. An install
+  from the source never compiles by itself: run `python scripts/build_accel.py` first, then `pip install -e .`.
+  Smoothing in memory gives equal values in both; other steps are compared within tolerances, see
+  `docs/index.md`, Rust or numpy.
+- EPI distortion correction with a reversed blip pair: `brkraw fmri distortion` and step 2 of the fMRI window.
+  It needs the compiled Rust code.
+- Preprocessing from file to file with little memory: `steps.preprocess_files` in the Python library, used by
+  step 2 of the fMRI window; step 3 estimates motion from file to file too. With the compiled file these run in
+  Rust, without it in numpy. Without the compiled file, the model and the normalization still read the whole series.
+- The fMRI window keeps its working files as float32 in the brkraw cache, under `<brkraw cache>/fmri/`: a copy
+  of the shown scan and the motion correction of step 3 in the folder of the scan, and the series of step 2 in the
+  run folder (preprocessed and cleaned, and where asked for unsmoothed and normalized). Each file takes
+  voxels x volumes x 4 bytes per scan (the volumes left out are not in the motion correction or the series of
+  step 2). The Log of the viewer says how much a run of step 2 keeps.
+- The brain mask can be edited in the viewer: **Edit** in step 1 of the fMRI window, paint with the viewer's
+  Segment tool, then **Use** or **Cancel**. Use makes the painted voxels the mask, and the later steps are open
+  again; Cancel leaves mask, steps and results as they were.
+- Responses for human (SPM), mouse and rat in step 4 of the fMRI window, each with its source. Own responses can
+  be saved (**Save as...**), exported to a file and imported from one.
+- Registration engines for motion correction: `--engine auto|numpy|sprep|ants` on `brkraw fmri glm`, `rest`
+  and `qc` (used with `--motion-correct`). `numpy` is built in and stays the default; `sprep`
+  (sordino-prep `sprep-allineate`) and `ants` (`antsRegistration`) are optional external programs found on
+  `PATH` or through the config keys `fmri.registration.sprep` and `fmri.registration.ants`. The engine, its
+  version and the command lines are recorded in the sidecar. No new required dependency.
+- Atlas registration: `brkraw fmri atlas register|apply|qc`. Two stages (affine on masks, then SyN on images
+  plus masks) bring a template and its labels onto the subject anatomical grid and, with `--func`, onto the
+  functional grid. Outputs are ITK-compatible transforms, warped masks and labels, and `qc.json` (Dice of the
+  warped mask, missed components, volume ratio, engine and command lines). Stage B needs ANTs; without it the
+  run stops after the affine stage, is marked partial and exits with status 2.
+- `brkraw fmri average --labels FILE`: one epoch average per label.
+
+## Changed
+
+- `brkraw fmri average` places events as the fMRI window does: a volume counts at its middle, and an event between
+  two volumes is no longer rounded to one. Which events enter the average has changed too: see `docs/cli.md`,
+  Which events count. By default the window now begins two TR, and at least 2 s, before the event.
+- Malformed settings of a response, in a saved GLM or in a file of responses, are refused, and the message names
+  the setting, for example `Parameters.peak: not a number: 'abc'`.
+- matplotlib is installed with the package. The `viewer` extra needs brkraw-viewer 0.6.1 or a later 0.6 version.
+
+## Notes
+
+- SyN (stage B) is tested end to end with real ANTs 2.6.0 and for not lowering whole-mask Dice on synthetic
+  data. Its gain over the affine stage is not yet validated on real data.
+- Documentation: `docs/cli.md`, `docs/methods.md` (Atlas registration, Engines) and `docs/dev/registration.md`.
+
 # Release v0.1.0
 
 Date: 2026-12-08

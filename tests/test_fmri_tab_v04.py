@@ -126,10 +126,11 @@ def test_plots_from_averaged_data_carry_sem_and_n_events(tmp_path):
     assert ctl.show_time_plot("crosshair") is True
     assert np.allclose(ctl.app.viewer_api.plots.calls[-1]["entries"][0]["sem"],
                        ctl.averaged["sem"][4, 4, 2, :])
-    # averaged plots: a dashed line at the onset and a band onset..onset + duration (x runs from 0 here)
+    # averaged plots have peri-event time: the axis starts at -pre and the event is at 0
     marks = ctl.app.viewer_api.plots.calls[-1]["markers"]
-    assert {"start": 2.0, "end": 22.0, "label": "event"} in marks
-    assert {"start": 2.0, "end": None, "label": "event"} in marks
+    assert ctl.app.viewer_api.plots.calls[-1]["x"][0] == -2.0
+    assert {"start": 0.0, "end": 20.0, "label": "event"} in marks
+    assert {"start": 0.0, "end": None, "label": "event"} in marks
 
 
 def test_sem_is_cached_with_the_average(tmp_path):
@@ -359,7 +360,7 @@ def test_older_viewer_without_markers_plots_without_them(tmp_path):
     assert ctl.show_time_plot("crosshair") is True
     ctl.motion = np.zeros((SHAPE[3], 6))
     assert ctl.show_motion_plot() is True
-    assert [c[0] for c in calls] == ["GLM fit: voxel 4,4,2", "Motion parameters", "Framewise displacement"]
+    assert [c[0] for c in calls] == ["GLM fit: voxel 4,4,2 [Raw]", "Motion parameters", "Framewise displacement"]
 
 
 # ---- the tab

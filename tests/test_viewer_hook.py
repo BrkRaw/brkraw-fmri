@@ -1,4 +1,5 @@
 import os
+import sys
 import threading
 
 import numpy as np
@@ -303,26 +304,21 @@ def test_3d_scan_refused(tmp_path):
 
 
 def test_roi_and_label_series(tmp_path):
+    pytest.importorskip("brkraw_viewer", reason="brkraw_viewer is not installed")
+    import brkraw_viewer.core.roi  # noqa: F401  (viewer 0.6.1; an older viewer fails here)
     app = FakeApp(tmp_path)
-    api = app.viewer_api
 
     class Rois:
         def list(self):
-            return [{"id": "r1"}]
+            return [{"id": "r1", "shape": "rect", "geometry": (4, 4, 4, 4), "axis": 2, "index": 2}]
 
-        def timecourse(self, rid, wait=False, timeout=None):
-            return {"mean": [1.0, 2.0, 3.0]}
-
-        def label_timecourse(self, layer, label=None):
-            return {7: [4.0, 5.0]}
-
-    api.rois = Rois()
+    app.viewer_api.rois = Rois()
     ctl = viewer.FmriController(app)
     ctl.tr = TR
     ts, title = ctl.timeseries("roi")
-    assert list(ts) == [1, 2, 3] and "r1" in title
-    ts, title = ctl.timeseries("label", layer="Lx", label=7)
-    assert list(ts) == [4, 5]
+    assert np.allclose(ts, make_data()[4, 4, 2]) and "r1" in title
+    with pytest.raises(ValueError, match="label layer"):
+        ctl.timeseries("label", layer="Lx", label=7)  # this viewer cannot read the layer
 
 
 gui = pytest.mark.skipif(os.environ.get("BRKRAW_VIEWER_SMOKE") != "1", reason="needs BRKRAW_VIEWER_SMOKE=1")
@@ -518,7 +514,7 @@ def test_external_roi_average_is_built_here(tmp_path):
     assert ts.mean() == pytest.approx(data[3:5, 3:5, 2].mean(axis=(0, 1)).mean(), abs=1e-3)
 
 
-def test_external_roi_without_geometry_uses_crosshair(tmp_path):
+def test_external_roi_without_geometry_is_an_error(tmp_path):
     ctl = ext_ctl(tmp_path)
     p = tmp_path / "f.nii.gz"
     _write_nifti(p, make_data(), AFFINE)
@@ -529,8 +525,8 @@ def test_external_roi_without_geometry_uses_crosshair(tmp_path):
             return [{"id": "R1", "shape": "rect", "axis": 2, "index": 2}]
 
     ctl.app.viewer_api.rois = Rois()
-    ts, title = ctl.timeseries("roi")
-    assert title == "voxel 4,4,2" and "cannot be rasterised" in ctl.status
+    with pytest.raises(ValueError, match="ROI R1 cannot be made into a mask"):
+        ctl.timeseries("roi")
 
 
 def test_old_viewer_without_open_external_gives_message(tmp_path):
@@ -825,7 +821,7 @@ def test_window_average_shows_curves_in_viewer(tmp_path):
     ctl.compute_window({"source": "label", "layer": lid, "condition": "all", "pre": 1.0, "post": 1.0})
     assert ctl.show_window() is True
     (call,) = ctl.app.viewer_api.plots.calls
-    assert call["title"] == "all events window average"
+    assert call["title"] == "all events window average [Raw]"
     assert len(call["entries"]) == 2 and call["entries"][0]["colour"] == (255, 0, 0)
     assert np.allclose(call["x"], ctl.window["time"])
     assert set(call["entries"][0]) >= {"value", "name", "colour", "mean", "sem"}
@@ -1202,10 +1198,22 @@ def test_event_cycles_and_highpass_warning():
     assert viewer.highpass_warning(60.0, {}) is None
 
 
-def test_hrf_option_and_layer_cmaps():
+@pytest.mark.parametrize("with_viewer", [True, False])
+def test_hrf_option_and_layer_cmaps(tmp_path, monkeypatch, with_viewer):
     assert viewer.hrf_option("block (boxcar, no HRF)") == "none"
     assert viewer.hrf_option("double-gamma") == "double-gamma"
-    assert tuple(viewer.layer_cmaps(None))[:2] == ("gray", "hot")
+    module = "brkraw_viewer.app.controller.viewer"
+    if with_viewer:
+        pytest.importorskip(module)
+    else:
+        monkeypatch.setitem(sys.modules, module, None)  # its import fails: the window's own list
+    # what the window needs, not the order of the viewer's list (gray_r is second since viewer 0.6.0)
+    cmaps = viewer.layer_cmaps(None)
+    assert cmaps[0] == "gray"
+    assert {"hot", "red", "green", "blue"} <= set(cmaps)
+    ctl = viewer.FmriController(FakeApp(tmp_path))
+    assert ctl._map_cmap == "hot"
+    assert ctl.rest_cmap(diverging=False) == "hot"
     assert viewer.layer_cmaps(type("A", (), {"LAYER_CMAPS": ("x", "y")})()) == ("x", "y")
 
 
@@ -1492,22 +1500,20 @@ def test_label_choices_use_names_else_placeholders(tmp_path):
 
 
 def test_roi_choices_and_time_plot_of_a_chosen_roi(tmp_path):
+    pytest.importorskip("brkraw_viewer", reason="brkraw_viewer is not installed")
     ctl = _stim_ctl(tmp_path)
     ctl.run_glm({})
     ctl.wait()
 
     class Rois:
         def list(self):
-            return [{"id": "R1", "shape": "rect"}, {"id": "R2", "shape": "ellipse"}]
-
-        def timecourse(self, rid, wait=True, timeout=10.0):
-            n = SHAPE[3]
-            return {"mean": [float(rid[1:])] * n}
+            return [{"id": "R1", "shape": "rect", "geometry": (1, 1, 1, 1), "axis": 2, "index": 1},
+                    {"id": "R2", "shape": "ellipse", "geometry": (2, 2, 1, 1), "axis": 2, "index": 2}]
 
     ctl.app.viewer_api.rois = Rois()
     assert ctl.roi_choices() == [("R1 (rect)", "R1"), ("R2 (ellipse)", "R2")]
     ts, title = ctl.timeseries("roi", None, "R2")
-    assert title == "ROI R2" and ts[0] == 2.0
+    assert title == "ROI R2" and ts[0] == pytest.approx(make_data()[[1, 2, 2, 2, 3], [2, 1, 2, 3, 2], 2, 0].mean())
     assert ctl.timeseries("roi")[1] == "ROI R1"
 
 

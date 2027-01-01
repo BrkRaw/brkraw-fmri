@@ -1,6 +1,6 @@
 [project]
 name = "brkraw-fmri"
-version = "0.1.0"
+version = "0.2.0rc1"
 description = "Functional MRI add-on for brkraw: BIDS sidecar specs, paradigm events and analyses"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -20,16 +20,17 @@ dependencies = [
     "brkraw>=0.6.1,<0.7",
     "numpy",
     "nibabel",
+    "matplotlib>=3.5",
 ]
 
 [project.entry-points."brkraw.cli"]
 fmri = "brkraw_fmri.cli:register"
 
 [project.entry-points."brkraw.viewer.hook"]
-fmri = "brkraw_fmri.viewer:hook"
+fmri = "brkraw_fmri.window:hook"
 
 [project.optional-dependencies]
-viewer = ["brkraw-viewer>=0.5.0,<0.6"]
+viewer = ["brkraw-viewer>=0.6.1rc2,<0.7"]
 report = ["matplotlib>=3.5"]
 
 [dependency-groups]
@@ -49,6 +50,22 @@ artifacts = [
     "src/brkraw_fmri/rules/**",
     "src/brkraw_fmri/transforms/**",
 ]
+# The compiled Rust module that scripts/build_accel.py puts into a checkout never goes into this wheel or
+# the sdist; the platform wheels get theirs in .github/workflows/accel-wheels.yml.
+exclude = ["*.so", "*.pyd", "*.part"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "README.md", "pyproject.toml"]
+# src/accel and scripts/build_accel.py: the source of the Rust module and the way to build it.
+# The leading "/" matters: "pyproject.toml" alone also takes every other file of that name.
+include = [
+    "/src/brkraw_fmri",
+    "/src/accel/Cargo.toml",
+    "/src/accel/Cargo.lock",
+    "/src/accel/pyproject.toml",
+    "/src/accel/src",
+    "/scripts/build_accel.py",
+    "/tests",
+    "/README.md",
+    "/pyproject.toml",
+]
+exclude = ["*.so", "*.pyd", "*.part"]

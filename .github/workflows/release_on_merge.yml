@@ -1,0 +1,56 @@
+name: Release On Merge
+
+# A merged pull request with the label release tags its commit and starts release.yml.
+# Every other push does nothing. The decision is scripts/release_on_merge.py.
+on:
+  push:
+    branches: [main, 'release/**']
+
+permissions:
+  contents: write
+  actions: write
+  pull-requests: read
+
+jobs:
+  tag_release:
+    if: ${{ github.repository == 'BrkRaw/brkraw-fmri' }}
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Decide whether this push releases
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # gh api fails on an HTTP error, which fails the job.
+          gh api "repos/$REPO/commits/$SHA/pulls?per_page=100" > "$RUNNER_TEMP/pulls.json"
+          git tag --list > "$RUNNER_TEMP/tags.txt"
+          python3 scripts/release_on_merge.py --pulls "$RUNNER_TEMP/pulls.json" \
+            --tags "$RUNNER_TEMP/tags.txt" --sha "$SHA" --branch "$BRANCH" >> "$GITHUB_OUTPUT"
+      - name: Check and push the tag
+        if: ${{ steps.decide.outputs.release == 'true' }}
+        env:
+          TAG: ${{ steps.decide.outputs.tag }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_release_version.py --tag "$TAG"
+          # check_release_ref.py reads the tag: make it here, push it only when the check passes.
+          git tag "$TAG" "$SHA"
+          python3 scripts/check_release_ref.py --tag "$TAG" --main-ref origin/main
+          git push origin "refs/tags/$TAG"
+      - name: Start the release workflow
+        if: ${{ steps.decide.outputs.release == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.decide.outputs.tag }}
+        run: |
+          # --ref: run the release.yml of the tag, not of the default branch.
+          gh workflow run release.yml --ref "$TAG" -f tag="$TAG"
