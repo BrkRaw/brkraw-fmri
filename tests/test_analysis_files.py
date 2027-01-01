@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import dataclasses
+import gc
 import os
+import sys
 import threading
 import tracemalloc
 
@@ -127,7 +129,7 @@ def seen(folder, monkeypatch):
         real = getattr(module, name)
 
         def look(*args, **kwargs):
-            counts.append(sum(f.startswith(NOTE) for f in os.listdir(folder)))
+            counts.append(sum(f.startswith(NOTE) for f in _left(folder)))
             return real(*args, **kwargs)
 
         monkeypatch.setattr(module, name, look)
@@ -138,8 +140,22 @@ def seen(folder, monkeypatch):
     return counts
 
 
+def _kept():
+    """The names of the cleaned files that wait for a later cleaning, after one try to remove them.
+
+    Windows keeps a file while it is mapped (``analysis._LEFT``); elsewhere none may wait.
+    """
+    if sys.platform != "win32":
+        assert not analysis._LEFT
+        return set()
+    gc.collect()
+    analysis._remove_left()
+    return {path.name for path in analysis._LEFT}
+
+
 def _left(folder):
-    return sorted(os.listdir(folder))
+    kept = _kept()
+    return sorted(name for name in os.listdir(folder) if name not in kept)
 
 
 def _upward():

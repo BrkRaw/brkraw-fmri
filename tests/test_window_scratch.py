@@ -3,14 +3,17 @@
 Each is compared with the same through the window model with ``scratch`` not given, on small made
 series; the folder of the run holds no cleaned file after a run, an error or a cancel.
 """
+import gc
 import os
+import sys
 import threading
 import weakref
 from pathlib import Path
 
 import numpy as np
 import pytest
-from test_analysis_files import AFFINE, NAMES, NOTE, SHAPE, _close, _labels, _made, _mask, _pair
+from test_analysis_files import (AFFINE, NAMES, NOTE, SHAPE, _close, _kept, _labels, _left, _made,
+                                 _mask, _pair)
 from test_scan_like_rest_window import user  # noqa: F401
 from test_window_quality import begin, judge, step_two
 from test_window_rest import OTHER, SEED, data, point, ready, run, settle  # noqa: F401
@@ -25,10 +28,16 @@ def folder_of(model):
 
 
 def listed(folder):
-    return sorted(os.listdir(folder))
+    return _left(folder)
 
 
 def cleaned_files(folder):
+    kept = _kept()
+    return [name for name in on_disk(folder) if name not in kept]
+
+
+def on_disk(folder):
+    """Every cleaned file of ``folder``, those that wait in ``analysis._LEFT`` too."""
     return [name for name in os.listdir(folder) if name.startswith(NOTE)]
 
 
@@ -224,14 +233,21 @@ def test_a_mapped_file_of_the_window(ready, refused):  # noqa: F811
     _close(first.result, other.result)
     _close(first.seed.result, other.seed.result)
     _close(first.seed.curve, other.seed.curve)
-    assert cleaned_files(folder)
-    assert sorted(path.name for path in analysis._LEFT) == sorted(cleaned_files(folder))
+    assert on_disk(folder)
+    assert sorted(path.name for path in analysis._LEFT) == sorted(on_disk(folder))
 
     refused[0] = False
     assert model.reset("rest") == ""
     point(api, SEED)
     run(model)
-    assert not cleaned_files(folder) and not analysis._LEFT
+    del first, other
+    gc.collect()
+    analysis._remove_left()
+    held_on_purpose = set()
+    if sys.platform == "win32":  # the window holds the series of the last seed map on purpose
+        held_on_purpose = {Path(model._rest_ready[1].cleaned.filename).name}
+    assert set(on_disk(folder)) == held_on_purpose
+    assert {path.name for path in analysis._LEFT} == held_on_purpose
 
 
 def seeded(result, folder):
@@ -251,14 +267,15 @@ def test_the_error_of_the_block_arrives(tmp_path, monkeypatch, refused):
     refused[0] = True
     with pytest.raises(RuntimeError, match="made to fail"):
         seeded(mapped, tmp_path)
-    assert len(cleaned_files(tmp_path)) == 1 == len(analysis._LEFT)
+    assert len(on_disk(tmp_path)) == 1 == len(analysis._LEFT)
     monkeypatch.setattr(rest, "seed_maps", real)
     _close(expected, seeded(mapped, tmp_path))  # still refused: both files stay listed
-    assert len(cleaned_files(tmp_path)) == 2 == len(analysis._LEFT)
+    assert len(on_disk(tmp_path)) == 2 == len(analysis._LEFT)
 
     refused[0] = False
+    gc.collect()  # Windows: the traceback of the error still maps its file
     _close(expected, seeded(mapped, tmp_path))
-    assert not cleaned_files(tmp_path) and not analysis._LEFT
+    assert not on_disk(tmp_path) and not analysis._LEFT
 
 
 def test_no_mapping_of_a_seed_map_at_the_removal(tmp_path, monkeypatch):
@@ -279,5 +296,7 @@ def test_no_mapping_of_a_seed_map_at_the_removal(tmp_path, monkeypatch):
 
     monkeypatch.setattr(held.Held, "_mapped", noted)
     monkeypatch.setattr(Path, "unlink", unlink)
+    monkeypatch.setattr(analysis, "_LEFT", [])  # Windows: none that an earlier test left
+    gc.collect()
     seeded(mapped, tmp_path)
     assert mappings and alive == [0]
