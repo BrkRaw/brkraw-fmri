@@ -3,28 +3,49 @@
 This page is the release standard for brkraw-fmri. It follows the unified BrkRaw
 release process; brkraw is the reference implementation.
 
-brkraw-fmri is a private repository. Publishing is therefore **dispatch-only**:
-no workflow publishes on a plain push or a tag push, and every publishing step is
-started by hand with `workflow_dispatch`.
+brkraw-fmri is a private repository. A release starts when a pull request with
+the label `release` is merged and the conditions of step 3 below hold
+(`release_on_merge.yml`), or by hand with `workflow_dispatch`. A push without
+such a merge and a tag push release nothing.
 
 ## Release flow
 
-1. **Prepare.** Run `scripts/release_prep.py <version>` (a dry-run mode is
-   supported). It bumps the version everywhere it lives (`pyproject.toml` and
-   `__version__`, kept equal), updates `CITATION.cff` version and date, the
-   README citation and BibTeX block, the Zenodo DOI badge, the docs index
-   version and the `RELEASE_NOTES.md` section, and refreshes the contributor
-   list through `scripts/update_contributors.py`.
-2. **Release PR.** Open a pull request labelled `release` and merge it to
+1. **Prepare.** Run `scripts/release_prep.py <version>`. Use `--dry-run` to
+   preview the changes. The script sets the version in `pyproject.toml`,
+   `src/brkraw_fmri/__init__.py` and the Rust module's files under `src/accel/`
+   (`pyproject.toml`, `Cargo.toml` and `Cargo.lock`). It updates the version and
+   date in `CITATION.cff`, the release headings and date in `RELEASE_NOTES.md`
+   and the version in `docs/index.md`. Unless you pass `--skip-contributors`,
+   it runs `scripts/update_contributors.py` to refresh the contributor list.
+2. **Release PR.** Open a pull request labeled `release` and merge it to
    `main` (or to `release/X.Y.Z`, see below).
-3. **Tag and GitHub Release.** Run the Create Release workflow (`release.yml`)
-   from the Actions tab with the tag `X.Y.Z` or `X.Y.ZrcN` (no `v` prefix).
-   When the tag does not exist yet, the workflow runs
+3. **Tag and GitHub Release.** No further step is needed after the merge.
+   `release_on_merge.yml` runs on every push to `main` and `release/**` and
+   releases only when a merged pull request into that branch made the pushed
+   commit and carries the label `release`, the tag of the package version does
+   not exist, and the version fits the branch: final (`X.Y.Z`) on `main`, base
+   version `X.Y.Z` on `release/X.Y.Z` (`scripts/release_on_merge.py`). When one
+   of these does not hold, it ends without a tag and without a release, and its
+   log says why. It checks the commit with `scripts/verify_release_version.py`
+   and `scripts/check_release_ref.py`, pushes the tag on that commit and starts
+   the Create Release workflow (`release.yml`) from the tag. That creates a
+   GitHub Release, marked prerelease for `a`, `b` and `rc` versions, and starts
+   `publish.yml`.
+
+   The second way is the form: run `release.yml` from the Actions tab with the
+   tag `X.Y.Z` or `X.Y.ZrcN` (no `v` prefix). For a candidate, run it from the
+   release branch. When the tag does not exist yet, the workflow runs
    `scripts/verify_release_version.py` and creates it at the tip of
    `origin/release/X.Y.Z` if that branch exists, else at `origin/main`
-   (`scripts/check_release_ref.py --print-base-ref` names the ref). It then runs
-   `scripts/check_release_ref.py` on the tag and creates a GitHub Release,
-   marked prerelease for `a`, `b` and `rc` versions, and starts `publish.yml`.
+   (`scripts/check_release_ref.py --print-base-ref` names the ref). The check
+   of the branch runs only after the tag was pushed. So never use the form for
+   a candidate whose branch `release/X.Y.Z` does not exist: when `main` has
+   that version, the tag of the candidate is made on `main` and pushed, and
+   then the run always stops, because `scripts/check_release_ref.py` accepts a
+   prerelease tag only on its release branch. The tag stays and has to be
+   deleted by the repository owner before a merge can release that version.
+   Use the form also when the tag was pushed but `release.yml` did not start:
+   running the merge workflow again does nothing once the tag exists.
 4. **Publish.** `publish.yml` uses trusted publishing (no API tokens). It
    calls `accel-wheels.yml`, which builds the seven files of the release: the
    general wheel (`py3-none-any`, numpy only), the sdist, and five platform
@@ -33,10 +54,20 @@ started by hand with `workflow_dispatch`.
    from the general wheel and one compiled file.
    `scripts/check_release_files.py` checks the seven files, and one job uploads
    them as the one project `brkraw-fmri`.
-5. **Docs.** `docs.yml` deploys to gh-pages for a final release only, never for
-   a prerelease. `docs-check.yml` builds the docs on pull requests.
-6. **CI.** `ci.yml` runs tests on pull requests and `main`. Jobs that publish
-   or deploy carry the guard `if: github.repository == 'BrkRaw/brkraw-fmri'`.
+5. **Docs.** `docs.yml` runs when a final release is published or when you
+   start it by hand. It skips prereleases. After `release.yml` publishes a
+   final release, start `docs.yml` by hand from the Actions tab. GitHub does
+   not trigger another workflow for a release published with `GITHUB_TOKEN`.
+   The workflow deploys the pages to the `brkraw-fmri` folder on the `main`
+   branch of `BrkRaw/brkraw.github.io`. `docs-check.yml` builds the docs on
+   pull requests that change the docs, `mkdocs.yml` or the check workflow.
+6. **CI.** On pull requests and pushes to `main`, `ci.yml` runs tests on
+   Python 3.9 with the Rust module and Python 3.12 with numpy only. The team
+   runs the other combinations on its own computers before each push.
+   Only the `tag_release` job in `release_on_merge.yml` and the `build` job in
+   `docs.yml` check that `github.repository == 'BrkRaw/brkraw-fmri'`.
+   You can start `release.yml` and `publish.yml` only by hand or from another
+   workflow via `workflow_dispatch`.
 
 ## Release branches
 
@@ -58,9 +89,11 @@ Both are accepted; the steps below describe the branch model.
 
 `scripts/check_release_ref.py` accepts a tag whose commit is on
 `origin/release/X.Y.Z` (X.Y.Z is the tag's base version, so `0.5.0b2` and
-`0.5.0` both map to `release/0.5.0`) or on the main ref. Use
-`--release-ref-prefix` to change the default prefix `origin/release/`. If the
-release branch no longer exists, only the main ref is checked. `release.yml` and `publish.yml` fetch the release branches before this check
+`0.5.0` both map to `release/0.5.0`); a final tag may be on the main ref
+instead. Use `--release-ref-prefix` to change the default prefix
+`origin/release/`. If the release branch no longer exists, a final tag is
+checked against the main ref only, and a prerelease tag is refused.
+`release.yml` and `publish.yml` fetch the release branches before this check
 and run it against `origin/main`. A final version also needs an earlier
 prerelease tag `X.Y.ZaN`, `bN` or `rcN` that is listed on TestPyPI (unless
 `--skip-testpypi` is given); a prerelease tag only gets the ref check.
@@ -78,9 +111,10 @@ merged to `main` by pull request and deleted.
 - The CI job `main-final-only` runs on pull requests with base `main` and runs
   `python3 scripts/check_main_version.py`, which fails when the package version
   is a prerelease.
-- A squash merge also tags: the release-on-merge workflow looks up the pull
-  request of every pushed commit through the API, so it does not depend on a
-  "Merge pull request" message. On `main` it never tags a prerelease version.
+- Merge, squash and rebase merges are all recognized: `release_on_merge.yml`
+  looks up the pull requests of the pushed commit through the API and compares
+  their merge commit with it, so it does not depend on a "Merge pull request"
+  message. On `main` it never tags a prerelease version.
 
 ## TestPyPI and PyPI
 
@@ -89,8 +123,11 @@ merged to `main` by pull request and deleted.
 | Prerelease (a/b/rc) | `0.1.0rc1` | TestPyPI | `testpypi` |
 | Final | `0.1.0` | PyPI | `pypi` |
 
-While the repository is private, run `publish.yml` manually from the Actions tab
-and pick the matching environment.
+`release.yml` starts `publish.yml` with the matching target. If it did not, or
+the run failed before any file was uploaded, run `publish.yml` from the Actions
+tab with the tag and the matching target. A new run stops when a file of the
+version is already on the index; finish a partly done upload with "Re-run failed
+jobs" on the same run.
 
 ## Contributor list
 
@@ -117,10 +154,15 @@ This repository has these release files today:
 - `scripts/release_prep.py` and `scripts/update_contributors.py`.
 - `.github/workflows/release.yml` (Create Release) and
   `.github/workflows/publish.yml` (Publish Package), both dispatch-only.
+- `.github/workflows/release_on_merge.yml` (Release On Merge), with
+  `scripts/release_on_merge.py` and its tests in
+  `scripts/test_release_on_merge.py`.
 - `.github/workflows/accel-wheels.yml` (Release files), with
   `scripts/build_accel.py`, `scripts/check_accel.py` and
   `scripts/check_release_files.py`.
 - `.github/workflows/ci.yml`, `docs.yml` and `docs-check.yml`.
 
-There is no `release_on_merge.yml`: a release always starts by running
-`release.yml` by hand.
+A merged pull request with the label `release` releases when the conditions of
+step 3 hold. Merging the release branch back to `main` after the final tag
+releases nothing, because the tag exists. The form of `release.yml` is the
+second way.

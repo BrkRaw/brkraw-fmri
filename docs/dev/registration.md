@@ -231,17 +231,20 @@ Tests under `tests/` (all run without external tools unless marked):
 - `test_registration_ants.py`, `test_registration_sprep.py`: real tools, recover a known
   affine on a synthetic image; skipped with a clear reason when the tool is absent.
 
-## Licences
+## Licenses
 
-- brkraw-fmri is GPL-3.0.
+- The brkraw-fmri code is under the MIT license. It imports brkraw, which is under
+  GPL-3.0-or-later. The MIT license is compatible with the GPL. If you distribute
+  brkraw-fmri and brkraw as one program, the GPL applies to the whole program.
 - `sordino-prep` is MIT; ANTs is Apache-2.0. Both are called only as separate programs
   through their command lines. They are not linked, imported, vendored or copied, and not
-  a hard dependency; both licences allow this use and neither adds terms to brkraw-fmri.
+  a hard dependency; both licenses allow this use and neither adds terms to brkraw-fmri.
 - No code, constants or tables are taken from either project. The command lines and
   parameters in this page are facts about how to call the tools and from camri's
   measurements; the numpy engine is brkraw-fmri's own code.
-- Apache-2.0 and GPL-3.0 are compatible for a future vendoring or linking decision, but
-  that is out of scope; it would need a new review. Atlas templates and labels (for example
-  Allen CCF) have their own terms, which the user must follow; brkraw-fmri ships none.
-- Documentation names the tools and their licences, and asks users of results to cite
+- Copying code from another project into brkraw-fmri is out of scope. It needs a new
+  review because the other project's terms would apply to that code.
+  Atlas templates and labels (for example Allen CCF) have their own terms, which the user
+  must follow; brkraw-fmri ships none.
+- Documentation names the tools and their licenses, and asks users of results to cite
   ANTs and sordino-prep as their own citation guidance says.
