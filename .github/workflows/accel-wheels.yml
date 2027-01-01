@@ -107,3 +107,22 @@ jobs:
           path: platform/*.whl
           if-no-files-found: error
           overwrite: true
+      # After the upload, so a failing system does not hide its wheel. The tests import the installed wheel:
+      # -I keeps the checkout off the path. A test skipped for lack of the compiled module fails the step.
+      - name: Run the file tests against the installed wheel
+        if: ${{ matrix.run }}
+        shell: bash
+        timeout-minutes: 20
+        run: |
+          if [ -d fresh/Scripts ]; then bin=fresh/Scripts; else bin=fresh/bin; fi
+          "$bin/python" -m pip install pytest
+          "$bin/python" -I -c 'import pathlib, sys, brkraw_fmri
+          found = pathlib.Path(brkraw_fmri.__file__).resolve()
+          print("brkraw_fmri.__file__ =", found)
+          sys.exit(pathlib.Path("src").resolve() in found.parents)'
+          tests="tests/test_held.py tests/test_file_steps.py tests/test_file_clean.py"
+          tests="$tests tests/test_file_preprocess.py tests/test_analysis_files.py"
+          if [ -f tests/test_window_scratch.py ]; then tests="$tests tests/test_window_scratch.py"; fi
+          "$bin/python" -I -m pytest -q -rfEs $tests | tee pytest.log
+          # The skip reasons of these tests name the module in several ways, not only as brkraw_fmri._accel.
+          if grep -E "SKIPPED.*(_accel|compiled module|Rust file smoother)" pytest.log; then exit 1; fi
