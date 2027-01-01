@@ -79,7 +79,6 @@ def test_block_multiple_conditions():
     assert [(r["trial_type"], r["onset"]) for r in rows] == [
         ("a", 0.0), ("b", 15.0), ("a", 30.0), ("b", 45.0)]
     assert [r["onset"] for r in rows] == sorted(r["onset"] for r in rows)
-    assert p.condition_onsets(rows) == {"a": [0.0, 30.0], "b": [15.0, 45.0]}
 
 
 def test_block_validation():

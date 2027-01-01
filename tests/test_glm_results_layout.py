@@ -245,7 +245,7 @@ def test_popup_row_sets_time_plot_and_crosshair_and_plot_button_plots(tmp_path):
         assert tuple(app.viewer_api.view.crosshair) == (4, 4, 2)
         assert v["tp_source"].get() == "cluster" and v["tp_number"].get().startswith("C1 (+, ")
         v["plot_button"].invoke()
-        assert app.viewer_api.plots.calls[-1]["title"] == "GLM fit: cluster 1"
+        assert app.viewer_api.plots.calls[-1]["title"] == "GLM fit: cluster 1 [Raw]"
         assert tree.bind("<Double-1>")  # double-click also plots
     finally:
         root.destroy()

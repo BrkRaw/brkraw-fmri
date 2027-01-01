@@ -4,7 +4,7 @@ This page is the release standard for brkraw-fmri. It follows the unified BrkRaw
 release process; brkraw is the reference implementation.
 
 brkraw-fmri is a private repository. Publishing is therefore **dispatch-only**:
-no workflow runs on a plain push or a tag push, and every publishing step is
+no workflow publishes on a plain push or a tag push, and every publishing step is
 started by hand with `workflow_dispatch`.
 
 ## Release flow
@@ -25,7 +25,14 @@ started by hand with `workflow_dispatch`.
    (`scripts/check_release_ref.py --print-base-ref` names the ref). It then runs
    `scripts/check_release_ref.py` on the tag and creates a GitHub Release,
    marked prerelease for `a`, `b` and `rc` versions, and starts `publish.yml`.
-4. **Publish.** `publish.yml` uses trusted publishing (no API tokens).
+4. **Publish.** `publish.yml` uses trusted publishing (no API tokens). It
+   calls `accel-wheels.yml`, which builds the seven files of the release: the
+   general wheel (`py3-none-any`, numpy only), the sdist, and five platform
+   wheels with the Rust module (Linux x86_64 and aarch64, macOS Intel and Apple
+   silicon, Windows 64-bit). `scripts/build_accel.py` makes each platform wheel
+   from the general wheel and one compiled file.
+   `scripts/check_release_files.py` checks the seven files, and one job uploads
+   them as the one project `brkraw-fmri`.
 5. **Docs.** `docs.yml` deploys to gh-pages for a final release only, never for
    a prerelease. `docs-check.yml` builds the docs on pull requests.
 6. **CI.** `ci.yml` runs tests on pull requests and `main`. Jobs that publish
@@ -110,6 +117,9 @@ This repository has these release files today:
 - `scripts/release_prep.py` and `scripts/update_contributors.py`.
 - `.github/workflows/release.yml` (Create Release) and
   `.github/workflows/publish.yml` (Publish Package), both dispatch-only.
+- `.github/workflows/accel-wheels.yml` (Release files), with
+  `scripts/build_accel.py`, `scripts/check_accel.py` and
+  `scripts/check_release_files.py`.
 - `.github/workflows/ci.yml`, `docs.yml` and `docs-check.yml`.
 
 There is no `release_on_merge.yml`: a release always starts by running

@@ -7,7 +7,9 @@ import itertools
 
 import numpy as np
 
-__all__ = ["connected_components", "find_clusters", "cluster_timecourses", "extent_threshold", "cluster_p"]
+__all__ = ["connected_components", "find_clusters", "cluster_timecourses", "extent_threshold", "cluster_p",
+           "simulated_p", "cluster_regions",
+           "region_clusters", "drop_parts"]
 
 
 def _offsets(connectivity):
@@ -148,6 +150,148 @@ def find_clusters(stat3d, threshold, *, two_sided=True, min_size=1, connectivity
     return labels.reshape(stat.shape), table
 
 
+def cluster_regions(labels, stat3d, atlas, names=None):
+    """Atlas regions of every cluster; the three volumes are on the same grid.
+
+    ``labels`` are the cluster labels of :func:`find_clusters`, ``atlas`` integer region labels
+    (0 or less: outside), ``names`` a mapping region label -> name. One row per cluster: label,
+    size, peak (largest absolute statistic), peak_ijk, peak_region and peak_region_name, and
+    ``shares``, a list of {region, name, share} of its voxels, largest first. Voxels outside the
+    atlas are region 0, "no region"; the shares of a cluster add to 1.
+    """
+    labels = np.asarray(labels)
+    stat = np.asarray(stat3d, dtype=float)
+    atlas = np.asarray(atlas)
+    if labels.ndim != 3 or stat.shape != labels.shape or atlas.shape != labels.shape:
+        raise ValueError("labels, statistic and atlas must be 3D arrays on the same grid")
+    regions = np.maximum(np.rint(atlas), 0).astype(np.int64)
+    names = dict(names or {})
+
+    def name(region):
+        return "no region" if region == 0 else str(names.get(region, "region %d" % region))
+
+    rows = []
+    for lab in (int(v) for v in np.unique(labels) if v > 0):
+        where = np.nonzero(labels == lab)
+        values = stat[where]
+        at = int(np.argmax(np.abs(values)))
+        peak = tuple(int(w[at]) for w in where)
+        found, counts = np.unique(regions[where], return_counts=True)
+        shares = [{"region": int(r), "name": name(int(r)), "share": float(c) / values.size}
+                  for r, c in sorted(zip(found, counts), key=lambda x: (-x[1], x[0]))]
+        region = int(regions[peak])
+        rows.append({"label": lab, "size": int(values.size), "peak": float(values[at]),
+                     "peak_ijk": peak, "peak_region": region, "peak_region_name": name(region),
+                     "shares": shares})
+    return rows
+
+
+# -- clusters by atlas region -------------------------------------------------
+
+
+def _parts(flat_index, shape, connectivity):
+    """The connected parts, each an array of flat indices, of the voxels ``flat_index``."""
+    if not flat_index.size:
+        return []
+    where = np.unravel_index(flat_index, shape)
+    low = [int(w.min()) for w in where]
+    box = np.zeros([int(w.max()) - lo + 1 for w, lo in zip(where, low)], dtype=bool)
+    inside = tuple(w - lo for w, lo in zip(where, low))
+    box[inside] = True
+    labels = connected_components(box, connectivity)[0][inside]
+    order = np.argsort(labels, kind="stable")
+    cuts = np.flatnonzero(np.diff(labels[order])) + 1
+    return [flat_index[part] for part in np.split(order, cuts)]
+
+
+def _region_row(vox, stat, vol):
+    """Size, peak and centroid of the voxels ``vox`` (flat indices) of one cluster."""
+    values = stat.ravel()[vox]
+    at = int(np.argmax(np.abs(values)))
+    ijk = np.array(np.unravel_index(vox, stat.shape)).T
+    row = {"size": int(vox.size), "peak": float(values[at]),
+           "peak_ijk": tuple(int(v) for v in ijk[at]),
+           "centroid_ijk": tuple(float(v) for v in ijk.mean(axis=0))}
+    if vol is not None:
+        row["volume_mm3"] = row["size"] * vol
+    return row
+
+
+def region_clusters(stat3d, threshold, atlas, names=None, *, two_sided=True, min_size=1,
+                    connectivity=26, mask=None, voxel_size=None, regions=None):
+    """One cluster per atlas region and sign; returns (labels, table, voxels in no region).
+
+    The voxels that pass the threshold (as in :func:`find_clusters`) are divided by the labels of
+    ``atlas`` (the same grid; 0 or less: no region). ``regions``: the labels that are looked at,
+    None for all. Of each region only the connected parts of ``min_size`` voxels or more stay;
+    parts are never added up to reach it. A region without one makes no cluster. The rows hold,
+    beside those of :func:`find_clusters`, "region", "name" (that of the region) and
+    "largest_part", the voxels of its largest connected part. The last value counts the passing
+    voxels, of both signs, that are in no region.
+    """
+    stat = np.asarray(stat3d)
+    if stat.ndim != 3:
+        raise ValueError("stat3d must be 3D")
+    atlas = np.asarray(atlas)
+    if atlas.shape != stat.shape:
+        raise ValueError("the atlas has another grid than the map: %s voxels, the map has %s"
+                         % (" x ".join(map(str, atlas.shape)), " x ".join(map(str, stat.shape))))
+    atlas = np.maximum(np.rint(atlas), 0).astype(np.int64).ravel()
+    valid = np.ones(stat.shape, bool) if mask is None else np.asarray(mask).astype(bool)
+    passing = [(valid & (stat > threshold), 1)]
+    if two_sided:
+        passing.append((valid & (stat < -threshold), -1))
+    vol = None if voxel_size is None else float(np.prod(np.asarray(voxel_size, float)[:3]))
+    names = dict(names or {})
+    found, outside = [], 0
+    for passed, sign in passing:
+        index = np.flatnonzero(passed)
+        of = atlas[index]
+        outside += int((of == 0).sum())
+        for region in (int(v) for v in np.unique(of) if v > 0):
+            if regions is not None and region not in regions:
+                continue
+            parts = _parts(index[of == region], stat.shape, connectivity)
+            kept = [part for part in parts if part.size >= min_size]
+            if not kept:
+                continue
+            vox = np.sort(np.concatenate(kept))
+            row = dict(_region_row(vox, stat, vol), sign=sign, region=region,
+                       name=str(names.get(region, "label %d" % region)),
+                       largest_part=max(int(part.size) for part in kept))
+            found.append((row, vox))
+    found.sort(key=lambda one: (-one[0]["size"], -abs(one[0]["peak"]), one[0]["region"]))
+    labels = np.zeros(stat.size, dtype=np.int32)
+    table = []
+    for number, (row, vox) in enumerate(found, start=1):
+        labels[vox] = number
+        table.append(dict(row, label=number))
+    return labels.reshape(stat.shape), table, outside
+
+
+def drop_parts(labels, table, stat3d, min_size, connectivity=26):
+    """(labels, table) of clusters without their connected parts below ``min_size`` voxels.
+
+    The numbers of the clusters stay; a cluster without a part that is large enough goes. The
+    rows are those of ``table`` with the values of what stays, largest first.
+    """
+    stat = np.asarray(stat3d)
+    labels = np.asarray(labels)
+    out = np.zeros(labels.size, dtype=np.int32)
+    rows = []
+    for row in table:
+        parts = _parts(np.flatnonzero(labels == row["label"]), stat.shape, connectivity)
+        kept = [part for part in parts if part.size >= min_size]
+        if not kept:
+            continue
+        vox = np.sort(np.concatenate(kept))
+        out[vox] = row["label"]
+        vol = row["volume_mm3"] / row["size"] if "volume_mm3" in row else None
+        rows.append(dict(row, **_region_row(vox, stat, vol)))
+    rows.sort(key=lambda one: (-one["size"], -abs(one["peak"]), one["label"]))
+    return out.reshape(labels.shape), rows
+
+
 def cluster_timecourses(data4d, labels):
     """Mean time series per cluster label: dict[label] -> (t,) array."""
     data = np.asarray(data4d)
@@ -248,6 +392,13 @@ def extent_threshold(mask, threshold, *, fwhm_vox, two_sided=True, connectivity=
     k = int(sizes[np.argmax(exceed <= alpha)])
     return {"k": k, "alpha": float(alpha), "n_sim": n_sim, "fwhm_vox": tuple(float(v) for v in fwhm),
             "max_sizes": np.array(max_sizes)}
+
+
+def simulated_p(size, max_sizes):
+    """The p (FWE) of a cluster of ``size`` voxels from the largest sizes of the simulations:
+    (1 + how many are at least as large) / (1 + how many there are)."""
+    ms = np.asarray(max_sizes)
+    return float((1 + int((ms >= size).sum())) / (1 + ms.size))
 
 
 def cluster_p(size, max_sizes):

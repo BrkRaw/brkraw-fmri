@@ -1,181 +1,170 @@
-# Viewer tab
+# The fMRI window
 
-!!! note "Viewer version"
-    brkraw-fmri 0.1.x is the line for brkraw-viewer 0.5.x: the `viewer` extra is
-    `brkraw-viewer>=0.5.0,<0.6`. brkraw-fmri 0.2.0 is for viewer 0.6 and
-    uses the viewer's open data.
+brkraw-fmri adds an **fMRI** window to brkraw-viewer. It takes one scan from the raw data to saved
+results, in numbered steps. It needs brkraw-viewer 0.6.1 or a later 0.6 version (`pip install "brkraw-fmri[viewer]"`).
 
-With brkraw-viewer >= 0.5.0 installed (`pip install "brkraw-fmri[viewer]"`) the viewer shows an
-**fMRI** tab for the loaded scan. The tab reads the whole 4D series of the raw scan shown in the viewer
-(not only NIfTI); events outside the run are refused with a clear message. Errors appear in the status
-line; the viewer keeps running.
+Rat data: BrkRaw/brkraw-dataset, UNC_PV5.1_BOLD-EPI_TurboRARE, CC BY 4.0
+(<https://github.com/BrkRaw/brkraw-dataset>). It is a resting-state scan, so the pictures show no
+task analysis.
 
-![fMRI tab in the viewer window](img/fmri-window.png)
-*The fMRI tab in the viewer window.*
+## Open the window
 
-!!! note "Screenshots"
-    The screenshots on this page come from synthetic data, not from a real subject.
+Load a study in brkraw-viewer. Then choose **fMRI** in **Extensions**. The window stays beside the
+viewer. Images and maps are drawn in the viewer, on its own layers.
 
-## Top bar
+At the top, choose **Task** or **Resting state** and the **Scan**. **Scans (n)...** lists all series
+of the study with their mode, their state per step and what comes next. **Run all** is off: it is not
+built yet.
 
-The tab row is pinned at the top of the tab. One row holds the TR (s) field with a **Use** button, the **View** selector (Raw, Preprocessed, Averaged;
-what is shown in the viewer) and the action buttons. The volume TR is
-entered by the user and is not filled in automatically, because header TR values can be per excitation;
-**Use** copies the header value, so check it before you run an analysis. **Save all results...** writes every
-finished result (see [Save](#save)).
+A click on the title of a part opens it. Its dot and word say how far it is: white is not done, blue
+is running, green is done, and orange asks you to look or to run again. **Results ▸** opens the panel
+with curves, tables and pictures. Longer messages go to the Log of the viewer.
 
-A second row holds the analysis controls. Every control on the top bar has a tooltip; hover a label to read it.
+## Scan and position
 
-- **Mask**: the region GLM, Resting state and QC run in; saved maps are 0 outside it. `auto (intensity)` builds
-  one from the signal; a file or a label layer can be chosen.
-- **Mask value**: with a label layer as Mask, empty means every non-zero voxel and a number means only that
-  label value.
-- **Atlas (ROIs)**: a label volume for region-wise work (FC between regions, ROI time series and averages,
-  label seeds). Unlike Mask it does not restrict the analysis.
-- **Plot markers**: how paradigm events are drawn on time-series and motion plots: `bands` (event spans),
-  `lines` (onset lines) or `off`.
+![The viewer and the fMRI window with "Scan" open](img/window-scan.png)
 
-Scrolling a tab no longer leaves a gap above the content, also when the content fits and the scroll bar is
-inactive. The rows of every tab (Preprocess, Brain mask, Paradigm, Average, GLM model, Resting state, QC) sit
-on one aligned label/field grid.
+Say what the scan is.
 
-Sub-tabs, in order: **Preprocess**, **Brain mask**, **Paradigm**, **Average**, **GLM model**,
-**GLM results**, **Resting state**, **QC**.
+- **Volume TR**: seconds per volume. The text beside it says where the value is from. Check it.
+- **Leave out**: the number of first volumes that are not used.
+- **Events** (task only): **Edit...** opens a table. **Add**, **Change**, **Delete** and **Rename all**
+  edit rows. **Blocks...** makes a block design. **Open...** and **Save...** read and write an
+  `events.tsv`. Onsets are in seconds from the first stored volume.
 
-## Bottom bar
+Press **Continue**. The part then says `ready`. It cannot be taken without a volume TR, or, for a
+task, without events.
 
-A bottom bar shared by all sub-tabs holds the progress bar, the status text, **Run**, **Cancel** (stops the
-running job) and **Log**. **Log** opens the viewer's shared Log window; it needs brkraw-viewer >= 0.5.0 and
-is hidden with older viewers. The preprocessing progress bar is weighted by the cost of each step, so it
-advances evenly through the whole pipeline.
+The line **Position** names the position of the animal that all steps compute in, for example
+`Position: Head Prone (header: Head Supine)`. Take a rodent as prone unless you know that it lay
+otherwise, also when the header says Supine. The window does not decide this for you: it uses the
+header, or what you choose in the **Orientation** panel of the viewer. Choose the position there
+before step 1. If you change it later, the window asks you to reset the results made in the other
+position.
 
-Each analysis action (Average, GLM, Resting state, QC) has its own **Input data** choice, so the data an
-action reads does not depend on the View selector. The GLM on Averaged data is set up automatically.
+## Locked steps and Reset
 
-When the scan changes, the layers and results of the previous scan are removed.
+A step that has run locks itself: its fields are gray and show what was used. An alignment, and a
+result that needs a look, wait for **Confirm**. **Reset...** on a part opens it again. It first lists
+what goes away: all that was made after that step. Your choices stay.
 
-## Preprocess
+While a step runs, a progress bar and **Cancel** are at the bottom. A button that is off has a line
+or a tooltip that starts with `Requires:` and names what comes first.
 
-![Preprocess sub-tab](img/fmri-preprocess.png)
-*The Preprocess sub-tab with its step options.*
+## 1 Mask, atlas, align
 
-Works for task and resting-state data. Steps: discard volumes, motion correction (see
-[Methods](methods.md#motion)), detrend, high-pass or band-pass filtering, nuisance regression and
-smoothing, and a final **Normalise** step (none, grand-mean, % signal change or z-score). Cutoffs are shown in Hz; a warning appears when a cutoff cycle clashes with the cycle of the
-task events. The result is selectable as **Preprocessed** in the View selector and as input data of the other actions.
-Motion corrected data is kept and cached, and motion parameter and FD plots are shown.
+![Step 1 with the brain mask and the atlas drawn on the scan](img/window-step1.png)
 
-## Brain mask
+This step places a brain mask and an atlas on the scan. It is optional.
 
-![Brain mask sub-tab](img/fmri-brain-mask.png)
-*The Brain mask sub-tab with model, device and input choices.*
+- **Anatomy**: the image the mask is made on: an anatomy scan or the mean of this scan.
+- **Brain mask**: a niseg model, **File...**, a label layer of the viewer, or **No mask, no atlas**.
+  The mask's volume is shown; check it. **Edit mask** lets you paint it in the viewer with the Segment
+  tool; then press **Use** or **Cancel**. When a preferred niseg model is installed, the button reads
+  **Make** until there is a mask.
+- **Species** and **Atlas**: templates and atlases are registered in
+  [brkraw-tmpl](https://github.com/BrkRaw/brkraw-tmpl) and chosen here by name. **File...**, a label
+  layer and **No atlas** also work.
+- **Scan to anatomy** and **Atlas to anatomy**: **Automatic** or **By hand (viewer)**.
+  **Automatic** of the scan needs a mask made by a niseg model. Without it the scanner position is
+  used.
 
-Computes a brain mask with the niseg Python API. The tab works only when niseg is installed in the same
-environment as the viewer; install niseg and its models there (models are looked up in `NISEG_HOME`, or
-`~/.niseg` when it is not set). Without niseg the tab is disabled and shows an install hint. Choose the
-**model** and **device** (cpu or gpu) and the **input** in the tab, then **Run**.
+Done: mask and atlas are drawn on the scan and the dots are green. Press **Confirm**.
 
-The input is **Mean of data** or **Underlay**. Underlay is enabled when the viewer offers
-`viewer_api.get_underlay` (brkraw-viewer >= 0.5.0) and an underlay is chosen. niseg always runs on the
-underlay at its native (higher) resolution. When that grid differs from the functional grid, the resulting
-mask is down-sampled with nearest neighbour to the functional grid. A hint line shows both grids, and the
-record and QC line states `resample=none` or `resample=nearest-to-functional`.
+When it cannot run: niseg masks need niseg and a model (**Install niseg...**, **Add model...**).
+Templates need brkraw-tmpl with at least one template.
 
-The mask becomes a label layer, usable as **Mask** elsewhere, and a mask QC line reports the volume (mm3),
-the number of connected components and the fraction of the largest component.
+## 2 Preprocess
 
-## Paradigm
+![Step 2 with the preview at the crosshair](img/window-preprocess.png)
 
-![Paradigm sub-tab](img/fmri-paradigm.png)
-*The Paradigm sub-tab with the event table.*
+This step makes the series that the analysis uses.
 
-The event table (`onset`, `duration`, `trial_type`). Add or remove rows, **Generate blocks** (first onset,
-on, off, repeats, condition; the default condition name is `event`), **Load events.tsv**, **Save events.tsv**.
+The row **Distortion correction** is there only when the open scan is an EPI series from a Bruker dataset, a
+reversed blip scan of the study fits it and the compiled Rust part is installed. It is **Off** by default. To
+correct, choose the reversed scan by its number. The correction is then the first step of **Run**, and the choice
+is saved with the result. A mask and labels made on the mean of this scan move with the correction. Still, a mask
+made on the uncorrected EPI can cut the corrected image at its edge: the anatomy is the better image for the mask.
 
-## Average
+- **Motion correction** and **Slice timing**.
+- **Smooth**, in mm.
+- **Filter**: **None**, **High-pass**, **Low-pass** or **Band-pass**, limits in Hz. **Notch** takes
+  out one frequency; **Find peaks** proposes some.
+- **Take out**: **Motion** parameters, **Global signal**, or **Label signal** of chosen labels.
+- **More options**: censoring of spikes, **Motion reference**, **Motion file** and **Normalize**.
 
-![Average sub-tab](img/fmri-average.png)
-*The Average sub-tab with epoch window settings.*
+**Preview at the crosshair** shows the spectrum and the curve of one voxel, before and after. It
+makes no result. Press **Run**. Done: the part says `done`, and **Show result** and **Show motion
+corrected** open the series in the viewer.
 
-Image-level epoch average: pre + onset + post seconds around each event, shown in the viewer as % change.
-The result is selectable as **Averaged** in the View selector, and can be used as input data of the GLM.
-The average image also shows its SEM, and plots show the SEM across events and event markers.
+For a task scan, motion, filter and signals are applied in the model of step 4.
 
-## GLM model
+When it cannot run: **Confirm** step 1 first if you began it. A step 1 that you did not touch is
+passed over. **Global signal** needs a brain mask.
 
-![GLM model sub-tab](img/fmri-glm-model.png)
-*The GLM model sub-tab with HRF and contrast options.*
+## 3 Data quality
 
-Shows its model and HRF. The HRF peak, undershoot and ratio are editable; the SPM canonical HRF has its
-own label, and a block (boxcar) option is available. Other options: drift cutoff, AR(1), display
-threshold and contrasts, one per line as `name: v1 v2 ...`; default contrasts are filled in from the
-events. **Run** computes and saves all maps but adds only the chosen maps as layers. The threshold and the
-mask are applied as NaN, so masked voxels are transparent. The time plot shows the data with the fitted
-model.
+![Step 3 with the report after preprocessing](img/window-quality.png)
 
-## GLM results
+This step shows whether the data can be used. Choose **original scan** or **preprocessed** and press
+**Run**. The table shows motion, DVARS, tSNR, the volumes left and more. The panel shows the curves.
+**Plot in viewer** plots the motion parameters. The **preprocessed** check needs step 2.
 
-![GLM results sub-tab](img/fmri-glm-results.png)
-*The GLM results sub-tab with maps and clusters.*
+Done: the table and the curves are shown, and the part says `done` or `look at it`.
 
-Maps and clusters of the last GLM run, in three sub-tabs: **Display**, **Layers** and **Clusters**.
-**Apply** applies the display threshold. The **Maps** table lists the maps; **Show** adds or removes the
-map's layer in the viewer. Every map kind is NaN outside the mask and below the threshold, so those voxels
-are transparent. Clusters use one shared threshold and the GLM mask. The cluster
-table lists size, peak and p (FWE), and **go to peak** or **go to centroid** moves the crosshair. Clusters
-are named R1 / C1 (region and cluster), or by their label as `label #n`. The minimum cluster size is set
-automatically by a Monte Carlo cluster-extent test (FWE p < 0.05), or you can type a size.
+When it cannot run: a line that starts with `Requires:` names what comes first, for example
+**Confirm** of a step 1 that you began.
 
-The **Range** row sets the display range of the shown maps: **Min** and **Max**, and **Auto** (on by
-default). With Auto on, choose **Symmetric** (-max..max of the absolute values) or **From data** (1st to 99th
-percentile of the shown maps). Changing the colour map or the range updates the shown layers in place,
-without refitting. Colour maps come from the viewer; **jet** needs brkraw-viewer >= 0.5.0.
+## 4 Task analysis
 
-## Resting state
+This step fits a model of the response to your events (GLM).
 
-![Resting state sub-tab](img/fmri-resting-state.png)
-*The Resting state sub-tab with whole-brain maps and seed FC.*
+Choose the **Response**, **Compare**, **Threshold p <**, **Correction**, **Smallest cluster**, **Map**
+and how **Clusters** are made. Press **Run**. Done: the map is on the scan, the clusters are in a
+table, and a click moves the crosshair. **Keep map** holds one map while you look at another.
+**Make label layer** turns the clusters into a label layer. **More options** has two-sided tests, the
+number of simulations and the event average as images.
 
-The whole-brain maps come first (ALFF, fALFF, ReHo, FC strength), then the **Seed FC** section. An option
-restricts the calculation to the mask. **Mask**, **Atlas (ROIs)** and the seed are taken from the viewer's label
-layers. **Calculate** computes the first metric only.
+It needs events, a confirmed step 2 and the filter **None** or **High-pass**.
 
-The results table has the columns **Show**, **Map**, **Colour map**, **Min**, **Max**, **Auto** and **Sym**.
-As in GLM results, **Show** adds or removes an "RS ..." layer for the map.
+## 4 Connectivity (resting state)
 
-## QC
+![Step 4 with a seed map and the matrix of the atlas regions](img/window-connectivity.png)
 
-![QC sub-tab](img/fmri-qc.png)
-*The QC sub-tab with FD, DVARS and tSNR summaries.*
+This step shows which parts of the brain rise and fall together at rest.
 
-FD radius, **Run QC** (FD and DVARS traces, spikes, summary) and **Carpet**. The temporal SNR (tSNR) is
-reported in a summary line and a histogram, and the QC maps table lists the tSNR, mean and SD maps; each
-can be shown as a "QC tSNR", "QC mean" or "QC SD" layer.
-Motion parameters can be loaded from a file.
+Choose the **Seed** (an atlas region or the crosshair), its **Radius**, whether the **Global signal**
+is kept, and **ALFF**, **fALFF** and **ReHo**. Under **Specificity**, name a pair of regions that are
+connected and one that is not. Press **Run**. Done: **Map** picks the map on the scan, and the panel
+shows the matrix of the atlas regions.
 
-**QC report** writes a PDF or PNG report of the QC results; it needs matplotlib
-(`pip install "brkraw-fmri[report]"`).
+It needs a confirmed step 2. Regions and the matrix need an atlas.
 
-## Cache
+## Save picture
 
-Preprocessed and averaged data are cached in the brkraw cache folder as
-`<brkraw cache>/fmri/<data>_<proc>.npy` plus a `.json`, stored as int16 with slope and intercept.
-Inspect or clear it with `brkraw cache info` and `brkraw cache clear`.
+**Save picture...** under a picture in the results panel writes a PNG. Give **Width** and **Height**
+in cm and **dpi** (300 unless you change it). A height that is too low for the names shown is refused,
+and the message gives the height that it takes.
 
-## Opening a NIfTI file
+## 5 Output: save and open again
 
-The **NIfTI file...** button opens a 4D NIfTI in the Viewer tab through the viewer's external image mode.
-The TR is read from the NIfTI header. While the mode is active the loaded dataset is unloaded, results
-always become layers, saving maps and tables is disabled (loading and saving `events.tsv` still works),
-and opening a dataset leaves the mode.
+This step keeps the results of the scan on disk and brings them back later.
 
-## Save
+**Save** writes the locked results of the shown scan as BIDS derivatives, with their settings and
+reports. **Folder...** chooses where; the folder proposed is `<study>_derivatives/brkraw-fmri` beside
+the study. **Subject**, **Session**, **Task** and **Run** name the files. **More options** adds report
+pages as PNG, the matrix as PNG, label time series as CSV and event averages as 4D images.
 
-**Save all results...** (disabled for an external NIfTI image) writes every finished result (all GLM maps,
-not only the shown one; resting-state maps and FC tables `fc_matrix.csv`, `fc_timeseries.csv`,
-`fc_matrix.json`; QC maps; averages), using the viewer's own
-output rules: the Convert tab's output folder, the scan's rendered layout name, the viewer's sidecar
-switch and compression setting. The config key `fmri.output_dir` is joined to the output folder exactly
-as in the [CLI](cli.md#output-folder-rule). Files are `<layout name>[_desc-<label>]_<result>`: maps as
-NIfTI, plus `qc.json`, `motion.tsv` (when motion parameters exist) and `average.tsv`. When a file exists
-the viewer asks before overwriting it.
+**Save** needs a result of a step. A scan that is saved already in a folder is not saved there again:
+choose another folder.
+
+Done: after **Save**, a line starts with `Saved in` and names the folder and what was written; the
+part says `saved`.
+
+**Open saved** reads the save of the shown scan from that folder and puts the results back, without
+computing them again.
+Done: a line starts with `Opened`, the steps show their results again and the part says `saved`.
+**Open saved** needs a save of this scan in that folder; without one, a line starts with
+`Not opened:`.
+
+If you close the window with results that are not saved, it asks first.

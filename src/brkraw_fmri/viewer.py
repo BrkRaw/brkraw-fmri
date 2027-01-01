@@ -20,7 +20,7 @@ import queue
 import re
 import threading
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -538,6 +538,35 @@ def event_markers(events: Sequence[Row], mode: str = "bands", shift: float = 0.0
     return out
 
 
+class Working(NamedTuple):
+    """One description of the working data, taken once: every curve is computed from it."""
+
+    name: str  # Raw / Motion corrected / Preprocessed / Averaged
+    data: np.ndarray  # (x, y, z, t)
+    affine: np.ndarray
+    time: Optional[np.ndarray]  # s per frame (peri-event, from -pre, for Averaged); None without a TR
+    events: List[Row]  # in that time
+    unit: str
+    averaged: Optional[Dict[str, Any]]  # the average, when ``name`` is Averaged
+    series: Optional[np.ndarray]  # the series that average was made from (None: not held any more)
+
+
+def region_curve(data: np.ndarray, mask: np.ndarray, what: str) -> np.ndarray:
+    """Mean per frame of the voxels of ``mask``; NaN voxels are left out, an error when none is left."""
+    mask = np.asarray(mask, dtype=bool)
+    if mask.shape != tuple(np.shape(data)[:3]):
+        raise ValueError("%s: grid %s differs from the data %s" % (what, mask.shape, np.shape(data)[:3]))
+    if not mask.any():
+        raise ValueError("%s: got no voxels" % what)
+    vals = np.asarray(data[mask], dtype=float)  # (voxels, frames)
+    finite = np.isfinite(vals)
+    if not finite.any():
+        raise ValueError("%s: got no voxels with data (every voxel is NaN here)" % what)
+    count = finite.sum(axis=0)
+    total = np.where(finite, vals, 0.0).sum(axis=0)
+    return np.where(count > 0, total / np.maximum(count, 1), np.nan)
+
+
 def _accepted_kwargs(fn: Callable[..., Any]) -> Optional[set]:
     """Keyword names ``fn`` takes; None when it takes any (**kwargs)."""
     try:
@@ -547,6 +576,9 @@ def _accepted_kwargs(fn: Callable[..., Any]) -> Optional[set]:
     if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
         return None
     return set(params)
+
+
+CURVE_WINDOW = "fmri-curve"  # the viewer's plot window of this tab's curves
 
 
 class FmriController:
@@ -576,8 +608,11 @@ class FmriController:
         self.data_kind = "Raw"
         self.preprocessed: Optional[np.ndarray] = None
         self.averaged: Optional[Dict[str, Any]] = None
-        self.block_events: List[Row] = []
         self.discarded = 0
+        self.mc_discarded = 0  # volumes discarded from the Motion corrected series
+        self.glm_working: Optional[Working] = None  # the data, time and events of the last GLM
+        self._generation = 0  # bumped when another image or scan is chosen: late results are dropped
+        self._curve_plot = False  # a curve plot of this tab is open in the viewer
         self.preproc_motion: Optional[np.ndarray] = None
         self._pp_key: Optional[str] = None  # cache key of the Preprocessed data in memory
         self.motion_corrected: Optional[np.ndarray] = None  # Preprocess: the series right after motion correction
@@ -823,12 +858,29 @@ class FmriController:
 
     _own_show = False
 
+    def _another_image(self) -> None:
+        """Another image or scan is shown: results still running are dropped, the curve plot is closed."""
+        self._generation += 1
+        self._close_curve_plot()
+
+    def _close_curve_plot(self) -> None:
+        if not self._curve_plot:
+            return
+        self._curve_plot = False
+        plots = getattr(getattr(self.app, "viewer_api", None), "plots", None)
+        close = getattr(plots, "close", None)
+        if callable(close):
+            close(CURVE_WINDOW)
+
     def reset_working(self) -> None:
         """Forget Preprocessed / Averaged data and layers of the previous image (back to Raw)."""
+        self._another_image()
         self.preprocessed = None
         self.averaged = None
-        self.block_events = []
         self.discarded = 0
+        self.mc_discarded = 0
+        self.glm_working = None
+        self.average, self.average_title, self.window = {}, "", {}
         self.preproc_motion = None
         self._pp_key = None
         self.motion_corrected = None
@@ -1037,8 +1089,9 @@ class FmriController:
             data, meta = self._cache_read(path)
             self.motion_corrected = np.asarray(data)
             self._mc_key = path.stem.split("_", 1)[1]
-            self.averaged = None
-            self.block_events = []
+            self.mc_discarded = sum(int(st["n"]) for st in meta.get("record", []) if st["name"] == "discard")
+            if show:  # an input choice keeps the data already held
+                self.averaged = None
             self.sem_shown = False
             self.data_kind = MC_NAME
             if show:
@@ -1049,8 +1102,8 @@ class FmriController:
             self._pp_key = path.stem.split("_", 1)[1]
             self.pipeline_record = record
             self.discarded = sum(int(st["n"]) for st in record if st["name"] == "discard")
-            self.averaged = None
-            self.block_events = []
+            if show:
+                self.averaged = None
             self.preproc_motion = next((np.asarray(st["params"], dtype=float) for st in record
                                         if st["name"] == "motion"), None)
             self.data_kind = "Preprocessed"
@@ -1058,7 +1111,6 @@ class FmriController:
                 self.show_derived(self.preprocessed, "Preprocessed")
         else:
             self.averaged = self._read_cached_averaged(path)
-            self.block_events = []
             self.data_kind = "Averaged"
             self.sem_shown = False
             if show:
@@ -1117,6 +1169,11 @@ class FmriController:
             return []
         return epochs.single_block_events(a["pre"], a["duration"], self.block_name)
 
+    @property
+    def block_events(self) -> List[Row]:
+        """The GLM's single block while Averaged is its input, else empty (follows the choices)."""
+        return self.glm_block_events() if self.input_for("glm") == "Averaged" else []
+
     def input_text(self, action: str) -> str:
         """'GLM on: Averaged (5 events, -2..20 s)': the input an action names in its status or Model text."""
         kind = self.input_for(action)
@@ -1139,7 +1196,6 @@ class FmriController:
         kind = label.split(" (")[0]
         self.inputs[action] = kind
         if action == "glm":
-            self.block_events = self.glm_block_events() if kind == "Averaged" else []
             self.on_change("events")
         self.on_change("inputs")
         self.set_status(self.input_text(action))
@@ -1151,8 +1207,6 @@ class FmriController:
         prev, prev_sem = self.data_kind, self.sem_shown
         if kind is not None:
             self.data_kind = kind
-        if action == "glm":
-            self.block_events = self.glm_block_events() if kind == "Averaged" else []
         try:
             yield kind
         finally:
@@ -1176,10 +1230,14 @@ class FmriController:
         if kind not in self.available_data():
             raise ValueError("data: %s does not exist yet, expected one of %s"
                              % (kind, ", ".join(self.available_data())))
+        view = (self.data_kind, self.sem_shown)
         if kind.endswith("(cached)"):
             self._use_cached(kind)
+            self._close_curve_plot()
             self.on_change("data")
             return
+        if view != ("Averaged" if kind == SEM_NAME else kind, kind == SEM_NAME):
+            self._close_curve_plot()
         self.sem_shown = kind == SEM_NAME
         self.data_kind = "Averaged" if kind == SEM_NAME else kind
         if kind == "Raw":
@@ -1195,15 +1253,45 @@ class FmriController:
         self.on_change("data")
 
     def image(self) -> Tuple[np.ndarray, np.ndarray]:
-        """The working data (Raw, Preprocessed or Averaged) as (4D array, affine)."""
+        """The working data (Raw, Motion corrected, Preprocessed or Averaged) as (4D array, affine)."""
         raw, affine = self.raw_image()
-        if self.data_kind == "Preprocessed" and self.preprocessed is not None:
+        if self.data_kind == "Raw":
+            return raw, affine
+        if not self._input_present(self.data_kind):
+            raise ValueError("data: %s is not held any more, choose the data again" % self.data_kind)
+        if self.data_kind == "Preprocessed":
             return self.preprocessed, affine
-        if self.data_kind == MC_NAME and self.motion_corrected is not None:
+        if self.data_kind == MC_NAME:
             return self.motion_corrected, affine
-        if self.data_kind == "Averaged" and self.averaged is not None:
-            return self.averaged["data"], affine
-        return raw, affine
+        return self.averaged["data"], affine
+
+    def working(self, tr: Optional[float] = None) -> Working:
+        """The working data with its affine, time axis, events, unit and name, taken once."""
+        data, affine = self.image()
+        data = np.asarray(data)
+        name = self.data_kind
+        tr = self.tr if tr is None else tr
+        ok = isinstance(tr, (int, float)) and tr > 0
+        time = np.arange(data.shape[3]) * float(tr) if ok else None
+        if name != "Averaged":
+            return Working(name, data, affine, time, self.shifted_events(tr=tr), self.data_units(name), None, None)
+        a = self.averaged
+        if ok:  # peri-event time: the event is at 0
+            time = time - int(round(float(a["pre"]) / float(tr))) * float(tr)
+        elif a.get("time") is not None:
+            time = np.asarray(a["time"], dtype=float)
+        events = [dict(r, onset=0.0) for r in self.glm_block_events()]
+        unit = "% signal change" if a.get("percent") else ""
+        return Working(name, data, affine, time, events, unit, a, self._average_series(a))
+
+    def _average_series(self, a: Dict[str, Any]) -> Optional[np.ndarray]:
+        """The series the average ``a`` was made from; None when another one is held now."""
+        src = a.get("source", "Raw")
+        if src == "Raw":
+            return self.raw_image()[0]
+        series, key = ((self.motion_corrected, self._mc_key) if src == MC_NAME
+                       else (self.preprocessed, self._pp_key))
+        return series if a.get("source_key") == key else None
 
     def raw_image(self) -> Tuple[np.ndarray, np.ndarray]:
         """The shown scan as (4D array, affine): the full series when the viewer offers it."""
@@ -1353,8 +1441,16 @@ class FmriController:
         def prog(label: str, frac: float) -> None:  # worker thread: only stores
             self.progress = (str(label), float(frac))
 
+        generation = self._generation
+
         def finish(res: Any) -> None:
             self.running = None
+            if generation != self._generation:
+                self.progress = ("", 0.0)
+                self.set_status("%s: another image or scan was chosen while it ran, the result is dropped"
+                                % name)
+                self.on_change("progress")
+                return
             self.progress = (name + " done", 1.0)
             done(res)
             self.on_change("progress")
@@ -1500,6 +1596,7 @@ class FmriController:
     def _on_derived(self, **kwargs: Any) -> None:
         if self._own_show:
             return
+        self._another_image()
         self.remove_tab_layers()  # another image is shown: drop the layers made for the previous one
         self.on_change("layers")
 
@@ -1538,8 +1635,6 @@ class FmriController:
                 r["trial_type"] = new
         if old == self.block_name:
             self.block_name = new
-            if self.block_events:
-                self.block_events = [dict(r, trial_type=new) for r in self.block_events]
         self.on_change("events")
         self.set_status("condition %s renamed to %s; run the GLM again to rename its contrasts" % (old, new))
 
@@ -1589,21 +1684,20 @@ class FmriController:
 
     # ---- events in the working data's time frame
     def need_events(self) -> None:
-        if not self.events and not (self.data_kind == "Averaged" and self.block_events):
+        if not self.events and not (self.data_kind == "Averaged" and self.averaged is not None):
             self.set_status(EVENTS_MSG)
             raise ValueError(EVENTS_MSG)
 
     def shift_seconds(self, tr: Optional[float] = None) -> float:
         """Seconds the onsets move earlier when Preprocess discarded volumes (Preprocessed data)."""
-        if self.data_kind not in ("Preprocessed", MC_NAME) or not self.discarded:
-            return 0.0
+        n = {"Preprocessed": self.discarded, MC_NAME: self.mc_discarded}.get(self.data_kind, 0)
         tr = self.tr if tr is None else tr
-        return float(self.discarded) * float(tr or 0.0)
+        return float(n) * float(tr or 0.0)
 
     def shifted_events(self, events: Optional[Sequence[Row]] = None, tr: Optional[float] = None) -> List[Row]:
         """Events (seconds from the start of the acquired run) in the working data's time frame."""
-        if self.data_kind == "Averaged" and self.block_events:
-            return [dict(r) for r in self.block_events]
+        if self.data_kind == "Averaged" and self.averaged is not None:
+            return self.glm_block_events()
         shift = self.shift_seconds(tr)
         return [dict(r, onset=float(r["onset"]) - shift) for r in (self.events if events is None else events)]
 
@@ -1929,8 +2023,9 @@ class FmriController:
             self.sem_shown = False
             self.pipeline_record = record
             self.discarded = sum(int(st["n"]) for st in record if st["name"] == "discard")
+            self.mc_discarded = self.discarded if mc is not None else 0
             self.averaged = None
-            self.block_events = []
+            self._close_curve_plot()
             mot = next((np.asarray(st["params"], dtype=float) for st in record if st["name"] == "motion"), None)
             self.preproc_motion = mot
             if mot is not None:
@@ -1967,7 +2062,7 @@ class FmriController:
         pp_key = self._pp_key if from_pp else None
         source_name = "Preprocessed" if from_pp else "Raw"
         if self.data_kind == MC_NAME and self.motion_corrected is not None:  # average the motion-corrected series
-            data, shift = self.motion_corrected, float(self.discarded) * float(self.tr or 0.0)
+            data, shift = self.motion_corrected, float(self.mc_discarded) * float(self.tr or 0.0)
             from_pp, pp_key, source_name = True, self._mc_key, MC_NAME
         cond = opts.get("condition")
         rows = [r for r in self.events if not cond or cond == "all" or str(r["trial_type"]) == cond]
@@ -1996,7 +2091,7 @@ class FmriController:
                     try:
                         progress("reading cache", 0.5)
                         cres = self._read_cached_averaged(nii)
-                        return dict(cres, _note="from the cache")
+                        return dict(cres, _note="from the cache", source_key=pp_key)
                     except Exception as exc:  # noqa: BLE001 - recompute
                         logging.getLogger(__name__).warning("fmri cache read: %s", exc)
             res = epochs.image_epoch_average(data, onsets, tr, pre=pre, post=post, percent=percent,
@@ -2012,7 +2107,7 @@ class FmriController:
                     sem_arr[~um] = np.nan
                 res = dict(res, data=avg, sem=sem_arr)
             res = dict(res, pre=pre, post=post, condition=cond or "all", duration=duration, percent=percent, subtract=subtract,
-                       source=source_name, onsets=[float(o) for o in onsets])
+                       source=source_name, source_key=pp_key, onsets=[float(o) for o in onsets])
             note = note0
             if folder is not None:
                 try:
@@ -2032,7 +2127,7 @@ class FmriController:
             res = dict(res)
             note = res.pop("_note", "")
             self.averaged = res
-            self.block_events = []
+            self._close_curve_plot()
             self.data_kind = "Averaged"
             self.sem_shown = False
             self.show_derived(res["data"], "Averaged")
@@ -2049,7 +2144,7 @@ class FmriController:
             raise ValueError("average: run Average first")
         a = self.averaged
         self.inputs["glm"] = "Averaged"
-        self.block_events = epochs.single_block_events(a["pre"], a["duration"], self.block_name)
+        self._close_curve_plot()
         self.data_kind = "Averaged"
         self.on_change("events")
         self.on_change("data")
@@ -2112,8 +2207,9 @@ class FmriController:
     def _run_glm(self, opts: Dict[str, Any]) -> threading.Thread:
         """Fit the GLM on the working data. All maps are computed; only ``opts["layers"]`` become
         layers (default: the t map of the first contrast)."""
-        data, _ = self.image()
         tr = self.need_tr(opts)
+        work = self.working(tr)
+        data = work.data
         self.need_events()
         events = self.shifted_events(tr=tr)
         check_events_in_run(events, int(np.shape(data)[3]), tr)
@@ -2150,6 +2246,7 @@ class FmriController:
             self.glm_contrasts = res["contrasts"]
             self.glm_names = res["names"]
             self.glm_kind = kind
+            self.glm_working = work
             self.glm_labels = labels
             self.map_styles = {}
             out: List[Result] = []
@@ -2382,17 +2479,16 @@ class FmriController:
         self.on_change("layers")
 
     def glm_series(self, source: str, label: Any = None) -> Tuple[np.ndarray, str]:
-        """Time series of the working data at the crosshair, a ROI, a label or a cluster."""
+        """Series at the crosshair, a ROI, a label or a cluster of the data the last GLM ran on (without
+        a GLM, of the working data)."""
+        work = self.glm_working or self.working()
         if source == "cluster":
             if self.cluster_labels is None:
                 raise ValueError("cluster: got none, expected Find clusters first")
-            data, _ = self.image()
             idx = int(label) if label is not None else 1
-            sel = self.cluster_labels == idx
-            if not sel.any():
-                raise ValueError("cluster %d: got no voxels" % idx)
-            return np.asarray(data[sel].mean(axis=0), dtype=float), "cluster %d" % idx
-        return self.timeseries(source, None, label)
+            return (region_curve(work.data, np.asarray(self.cluster_labels) == idx, "cluster %d" % idx),
+                    "cluster %d" % idx)
+        return self.timeseries(source, None, label, work=work)
 
     def _plot_show(self, title: str, x: Sequence[float], entries: Sequence[dict],
                    markers: Optional[Sequence[dict]] = None, **kw: Any) -> bool:
@@ -2407,6 +2503,8 @@ class FmriController:
         if accepted is not None:
             args = {k: v for k, v in args.items() if k in accepted}
         show(title, x, entries, **args)
+        if kw.get("window") == CURVE_WINDOW:
+            self._curve_plot = True
         return True
 
     def set_marker_mode(self, mode: str) -> None:
@@ -2414,13 +2512,14 @@ class FmriController:
             raise ValueError("markers: got %r, expected one of %s" % (mode, ", ".join(MARKER_MODES)))
         self.marker_mode = mode
 
-    def averaged_region(self, source: str, label: Any = None) -> Optional[Dict[str, Any]]:
+    def averaged_region(self, source: str, label: Any = None,
+                        work: Optional[Working] = None) -> Optional[Dict[str, Any]]:
         """Mean and SEM across EVENTS of the Averaged data at the crosshair, a cluster, a ROI or a label.
 
         The crosshair uses the voxel SEM image; a region is averaged from the series the average was made
         from (Preprocessed, Motion corrected or Raw) with epochs.region_epoch_average. None when the
-        series or the region is not available (older cache, external ROI)."""
-        a = self.averaged
+        series or the region is not available (older cache, the series was replaced)."""
+        a = self.averaged if work is None else work.averaged
         if a is None:
             return None
         data = np.asarray(a["data"])
@@ -2430,19 +2529,16 @@ class FmriController:
             sem = a.get("sem")
             return {"time": np.asarray(a["time"], dtype=float), "mean": np.asarray(data[x, y, z, :], dtype=float),
                     "sem": None if sem is None else np.asarray(sem[x, y, z, :], dtype=float), "n_events": n_ev}
-        src = a.get("source", "Raw")
-        if src == "Preprocessed":
-            series = self.preprocessed
-        elif src == MC_NAME:
-            series = self.motion_corrected
-        else:
-            series = self.raw_image()[0]
+        series = self._average_series(a) if work is None else work.series
         onsets = a.get("onsets")
         tr = float(a.get("tr") or self.tr or 0.0)
         if series is None or onsets is None or tr <= 0:
             return None
         mask = self._region_mask(source, label, data.shape[:3])
-        if mask is None or not mask.any():
+        if mask is None:
+            return None
+        mask = mask & np.isfinite(data).any(axis=3)  # the voxels of the mean curve
+        if not mask.any():
             return None
         res = epochs.region_epoch_average(series, mask, onsets, tr, pre=float(a["pre"]), post=float(a["post"]),
                                           percent=bool(a.get("percent", False)),
@@ -2465,8 +2561,7 @@ class FmriController:
                 if not rois:
                     return None
                 roi = next((r for r in rois if label is not None and str(r.get("id")) == str(label)), rois[0])
-                import types
-                return self._roi_mask(roi, types.SimpleNamespace(shape=shape))
+                return self._roi_mask(roi, shape)
             if source == "label":
                 layer = self.labels_sel[1] if self.labels_sel is not None and self.labels_sel[0] == "layer" else None
                 if layer is not None and hasattr(self.layers, "get_overlay_array") \
@@ -2484,30 +2579,23 @@ class FmriController:
 
     def show_time_plot(self, source: str = "crosshair", label: Any = None,
                        per_condition: bool = False) -> bool:
-        prev = self.data_kind
-        if self.glm_kind is not None and self._input_present(self.glm_kind):
-            self.data_kind = self.glm_kind  # the plot shows the data the GLM ran on
-        try:
-            return self._show_time_plot(source, label, per_condition)
-        finally:
-            self.data_kind = prev
+        """Data and fitted model (and each condition's fit) in the viewer's plot window, x = time (s).
 
-    def _show_time_plot(self, source: str = "crosshair", label: Any = None,
-                        per_condition: bool = False) -> bool:
-        """Data and fitted model (and each condition's fit) in the viewer's plot window, x = time (s)."""
-        if self.glm_result is None:
+        Data, model, time and events are those of the last GLM, whatever is shown now."""
+        work = self.glm_working
+        if self.glm_result is None or work is None:
             raise ValueError("GLM: run it first")
         ts, title = self.glm_series(source, label)
         n = int(self.glm_result.X.shape[0])
         if ts.shape[0] != n:
             raise ValueError("series: got %d volumes, expected %d (the data of the GLM run)" % (ts.shape[0], n))
-        x = [float(v) for v in np.arange(n) * float(self.glm_tr)]
+        x = [float(v) for v in work.time]
         sem = None
         n_events = None
-        averaged = self.data_kind == "Averaged" and self.averaged is not None
+        averaged = work.averaged is not None
         if averaged:  # mean +- SEM across events (not across voxels)
             try:
-                reg = self.averaged_region(source, label)
+                reg = self.averaged_region(source, label, work)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("fmri averaged SEM: %s", exc)
                 reg = None
@@ -2532,89 +2620,65 @@ class FmriController:
         if not callable(show):
             self.set_status("viewer has no plots.show (needs brkraw-viewer 0.5.0b4+)")
             return False
-        markers = event_markers(self.glm_events_used, self.marker_mode, 0.0, with_line=averaged)
-        self._plot_show("GLM fit: %s" % title, x, entries, markers=markers)
+        # the events of the GLM count from the first frame; the axis starts at x[0]
+        markers = event_markers(self.glm_events_used, self.marker_mode, -x[0], with_line=averaged)
+        self._plot_show("GLM fit: %s [%s]" % (title, work.name), x, entries, markers=markers, window=CURVE_WINDOW)
         self.set_status("GLM time plot shown in the viewer")
         return True
 
     # ---- averages
     def timeseries(self, source: str = "crosshair", layer: Optional[str] = None,
-                   label: Any = None) -> Tuple[np.ndarray, str]:
+                   label: Any = None, work: Optional[Working] = None) -> Tuple[np.ndarray, str]:
         """Time series (t,) of the crosshair voxel, a ROI (``label`` = its id, default the first) or a
-        label (main thread)."""
-        api = self.api
+        label, computed here from the working data (main thread)."""
+        data = (work or self.working()).data
         if source == "crosshair":
-            data, _ = self.image()
             x, y, z = self._ijk()
             return np.asarray(data[x, y, z, :], dtype=float), "voxel %d,%d,%d" % (x, y, z)
-        if source == "label" and layer is None and self.labels_sel is not None and self.labels_sel[0] == "layer":
-            layer = self.labels_sel[1]
-        local = None
-        if source == "label" and layer is not None and hasattr(self.layers, "get_overlay_array") \
-                and layer in {i for i, _n in self.label_layers()}:
-            data, _ = self.image()
-            local = self.layer_array(("layer", layer, self._layer_name(layer)), "labels", np.shape(data))
-        elif source == "label" and layer is None:
-            data, _ = self.image()
-            local = self.current_labels(np.shape(data))
-        if source == "label" and local is not None:
-            data, _ = self.image()
-            ids = [int(label)] if label is not None else sorted(int(v) for v in np.unique(local) if v)
-            sel = np.isin(local, ids) if ids else np.zeros(local.shape, bool)
-            if not sel.any():
-                raise ValueError("label: got no voxels")
-            return np.asarray(data[sel].mean(axis=0), dtype=float), "label %s" % (ids[0] if ids else "")
+        if source == "label":
+            vol = self._label_volume(layer, data.shape[:3])
+            ids = [int(label)] if label is not None else sorted(int(v) for v in np.unique(vol) if v)
+            name = "label %s" % (ids[0] if ids else "")
+            return region_curve(data, np.isin(vol, ids), name), name
         if source == "roi":
-            rois = api.rois.list()
+            rois = self.api.rois.list()
             if not rois:
                 raise ValueError("roi: got none, expected a drawn ROI")
             roi = next((r for r in rois if label is not None and str(r.get("id")) == str(label)), rois[0])
-            if self.external:
-                return self._external_roi_series(roi)
-            tc = api.rois.timecourse(roi["id"], wait=True, timeout=10.0)
-            return np.asarray(tc["mean"], dtype=float), "ROI %s" % roi["id"]
-        if source == "label":
-            if layer is None:
-                raise ValueError("layer: got none, expected a label layer id")
-            curves = api.rois.label_timecourse(layer, label)
-            if not curves:
-                raise ValueError("label: got no voxels")
-            key = sorted(curves)[0]
-            return np.asarray(curves[key], dtype=float), "label %s" % key
+            name = "ROI %s" % roi.get("id", "")
+            return region_curve(data, self._roi_mask(roi, data.shape[:3]), name), name
         raise ValueError("source: got %r, expected crosshair, roi or label" % source)
 
-    def _external_roi_series(self, roi: Dict[str, Any]) -> Tuple[np.ndarray, str]:
-        """Mean over a ROI built here: the viewer computes no ROI timecourse for an external image."""
-        title = "ROI %s" % roi.get("id", "")
-        geometry = roi.get("geometry")
-        try:
-            if geometry is None:
-                raise ValueError("no geometry")
-            from brkraw_viewer.core.roi import roi_mask
+    def _label_volume(self, layer: Optional[str], shape: Sequence[int]) -> np.ndarray:
+        """Integer labels of ``layer`` (default: the chosen Labels layer or file) on the data grid."""
+        if layer is None and self.labels_sel is not None and self.labels_sel[0] == "layer":
+            return self.layer_array(self.labels_sel, "labels", shape)
+        if layer is None:
+            vol = self.current_labels(shape)
+            if vol is None:
+                raise ValueError("layer: got none, expected a label layer id")
+            if np.shape(vol) != tuple(shape):
+                raise ValueError("labels file: grid %s differs from the data %s" % (np.shape(vol), tuple(shape)))
+            return vol
+        if not hasattr(self.layers, "get_overlay_array"):
+            raise ValueError("labels: this viewer cannot read a label layer, update brkraw-viewer")
+        return self.layer_array(("layer", layer, self._layer_name(layer)), "labels", shape)
 
-            data, _ = self.image()
-            axis, index = int(roi.get("axis", 2)), int(roi.get("index", 0))
-            plane = tuple(int(n) for a, n in enumerate(data.shape[:3]) if a != axis)
-            plane_mask = np.asarray(roi_mask(str(roi["shape"]), plane, geometry), dtype=bool)
-            mask = np.zeros(data.shape[:3], dtype=bool)
-            sl = [slice(None)] * 3
-            sl[axis] = index
-            mask[tuple(sl)] = plane_mask
-            if not mask.any():
-                raise ValueError("empty mask")
-        except Exception as exc:  # noqa: BLE001 - fall back to the crosshair
-            self.set_status("ROI %s cannot be rasterised for an external image (%s); "
-                            "using the crosshair" % (roi.get("id", ""), exc))
-            data, _ = self.image()
-            x, y, z = self._ijk()
-            return np.asarray(data[x, y, z, :], dtype=float), "voxel %d,%d,%d" % (x, y, z)
-        return np.asarray(data[mask].mean(axis=0), dtype=float), title
+    def _curve_data(self, tr: float) -> Working:
+        """The working data for a peri-event average; an average is not averaged again."""
+        if self.data_kind == "Averaged":
+            msg = ("average: the data are Averaged already, an average cannot be averaged again; "
+                   "choose Raw, Motion corrected or Preprocessed")
+            self.set_status(msg)
+            raise ValueError(msg)
+        return self.working(tr)
 
     def compute_average(self, opts: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
         tr = self.need_tr(opts)
+        work = self._curve_data(tr)
         ts, title = self.timeseries(str(opts.get("source", "crosshair")), opts.get("layer"),
-                                    opts.get("label"))
-        self.average = compute_averages(ts, self.events, tr, opts)
+                                    opts.get("label"), work=work)
+        self.average = compute_averages(ts, work.events, tr, opts)
         self.average_title = title
         self.on_change("average")
         return self.average
@@ -2807,21 +2871,31 @@ class FmriController:
         return out
 
     # ---- window averages over ROIs and labels
-    def _roi_mask(self, roi: Dict[str, Any], data: np.ndarray) -> np.ndarray:
-        from brkraw_viewer.core.roi import roi_mask
+    def _roi_mask(self, roi: Dict[str, Any], shape: Sequence[int]) -> np.ndarray:
+        """The ROI as a mask of the data grid; a clear error when it cannot be made."""
+        shape = tuple(int(n) for n in shape)[:3]
+        try:
+            from brkraw_viewer.core.roi import roi_mask
 
-        geometry = roi.get("geometry")
-        if geometry is None:
-            raise ValueError("no geometry")
-        axis, index = int(roi.get("axis", 2)), int(roi.get("index", 0))
-        plane = tuple(int(n) for a, n in enumerate(data.shape[:3]) if a != axis)
-        plane_mask = np.asarray(roi_mask(str(roi["shape"]), plane, geometry), dtype=bool)
-        mask = np.zeros(data.shape[:3], dtype=bool)
-        sl = [slice(None)] * 3
-        sl[axis] = index
-        mask[tuple(sl)] = plane_mask
-        if not mask.any():
-            raise ValueError("empty mask")
+            geometry = roi.get("geometry")
+            if geometry is None:
+                raise ValueError("no geometry")
+            axis, index = int(roi.get("axis", 2)), int(roi.get("index", 0))
+            plane = tuple(n for a, n in enumerate(shape) if a != axis)
+            plane_mask = np.asarray(roi_mask(str(roi["shape"]), plane, geometry), dtype=bool)
+            if not 0 <= index < shape[axis]:
+                raise ValueError("slice %d is outside the data" % index)
+            mask = np.zeros(shape, dtype=bool)
+            sl: List[Any] = [slice(None)] * 3
+            sl[axis] = index
+            mask[tuple(sl)] = plane_mask
+            if not mask.any():
+                raise ValueError("empty mask")
+            if roi.get("n") is not None and int(roi["n"]) != int(mask.sum()):
+                raise ValueError("its geometry gives %d voxels, the viewer counts %d (drawn on an underlay?); "
+                                 "draw it on the data" % (mask.sum(), int(roi["n"])))
+        except Exception as exc:  # noqa: BLE001 - never another image or the crosshair instead
+            raise ValueError("ROI %s cannot be made into a mask: %s" % (roi.get("id", ""), exc)) from exc
         return mask
 
     def _layer_name(self, lid: str) -> str:
@@ -2835,10 +2909,10 @@ class FmriController:
         except Exception:  # noqa: BLE001 - older viewer
             return []
 
-    def source_series(self, source: str, layer: Optional[str] = None
+    def source_series(self, source: str, layer: Optional[str] = None, work: Optional[Working] = None
                       ) -> List[Tuple[str, Tuple[int, int, int], np.ndarray]]:
         """Curves to average: (name, rgb, series (t,)) for the crosshair, each ROI or each label."""
-        data, _ = self.image()
+        data = (work or self.working()).data
         self._values = []
         if source == "crosshair":
             x, y, z = self._ijk()
@@ -2853,30 +2927,20 @@ class FmriController:
                 name = "ROI %s" % roi.get("id", i + 1)
                 colour = roi.get("color")
                 rgb = _rgb(colour) if colour else _rgb(_COLOURS[i % len(_COLOURS)])
-                try:
-                    mask = self._roi_mask(roi, data)
-                    ts = np.asarray(data[mask].mean(axis=0), dtype=float)
-                except Exception as exc:  # noqa: BLE001
-                    if self.external:
-                        raise ValueError("%s: cannot be rasterised (%s)" % (name, exc))
-                    tc = self.api.rois.timecourse(roi["id"], wait=True, timeout=10.0)
-                    ts = np.asarray(tc["mean"], dtype=float)
-                out.append((name, rgb, ts))
+                out.append((name, rgb, region_curve(data, self._roi_mask(roi, data.shape[:3]), name)))
                 self._values.append(i + 1)
             return out
         if source == "label":
             if not layer:
                 raise ValueError("layer: got none, expected a label layer id")
-            arr = np.rint(np.asarray(self.layers.get_overlay_array(layer))).astype(int)
-            if arr.shape != tuple(data.shape[:3]):
-                raise ValueError("layer: grid %s differs from the series %s" % (arr.shape, data.shape[:3]))
+            arr = self._label_volume(layer, data.shape[:3])
             table = self.api.label_table(layer)
             out = []
             for value in sorted(int(v) for v in np.unique(arr) if v > 0):
                 entry = table.get(value, {})
                 name = entry.get("name") or "label %d" % value
                 rgb = tuple(int(c) for c in entry.get("rgb", _rgb(_COLOURS[value % len(_COLOURS)])))
-                out.append((name, rgb, np.asarray(data[arr == value].mean(axis=0), dtype=float)))
+                out.append((name, rgb, region_curve(data, arr == value, name)))
                 self._values.append(value)
             if not out:
                 raise ValueError("label layer: got no labelled voxels")
@@ -2888,13 +2952,14 @@ class FmriController:
         if not self.events:
             raise ValueError("events: got none, expected at least one row")
         cond = opts.get("condition")
-        events = [r for r in self.events if not cond or cond == "all" or str(r.get("trial_type")) == cond]
+        tr = self.need_tr(opts)
+        work = self._curve_data(tr)
+        events = [r for r in work.events if not cond or cond == "all" or str(r.get("trial_type")) == cond]
         if not events:
             raise ValueError("condition %r: got no events" % cond)
-        tr = self.need_tr(opts)
         entries = []
         time = None
-        series_list = self.source_series(str(opts.get("source", "crosshair")), opts.get("layer"))
+        series_list = self.source_series(str(opts.get("source", "crosshair")), opts.get("layer"), work)
         for (name, rgb, ts), value in zip(series_list, self._values):
             res = epochs.window_average(ts, events, tr, pre=float(opts.get("pre", 2.0)),
                                         post=float(opts.get("post", 10.0)))
@@ -2903,7 +2968,7 @@ class FmriController:
                             "mean": res["mean"], "sem": res["sem"], "n": res["n"]})
         durs = sorted(float(r.get("duration") or 0.0) for r in events)
         self.window = {"title": "%s window average" % (cond if cond and cond != "all" else "all events"),
-                       "time": time, "entries": entries, "duration": durs[len(durs) // 2],
+                       "time": time, "entries": entries, "duration": durs[len(durs) // 2], "image": work.name,
                        "condition": cond if cond and cond != "all" else "all"}
         self.on_change("window")
         return self.window
@@ -2923,7 +2988,8 @@ class FmriController:
         win_ev = [{"onset": 0.0, "duration": float(self.window.get("duration", 0.0)),
                    "trial_type": str(self.window.get("condition", "all"))}]
         markers = event_markers(win_ev, self.marker_mode, 0.0, with_line=True)
-        self._plot_show(self.window["title"], [float(v) for v in self.window["time"]], entries, markers=markers)
+        self._plot_show("%s [%s]" % (self.window["title"], self.window["image"]),
+                        [float(v) for v in self.window["time"]], entries, markers=markers, window=CURVE_WINDOW)
         self.set_status("window average shown in the viewer")
         return True
 
@@ -2945,7 +3011,8 @@ class FmriController:
         every map becomes an overlay layer ("RS ...") and a row of the Results table."""
         opts = dict(opts)
         tr = self.need_tr(opts)
-        data, affine = self.image()
+        work = self.working(tr)
+        data, affine = work.data, work.affine
         which = [m for m in (opts.get("metrics") or []) if m != "seed_fc"]
         seed_ts = None
         seed_name = "crosshair"
@@ -2955,7 +3022,8 @@ class FmriController:
                 x, y, z = self._ijk()
                 seed_ts = np.asarray(data[x, y, z, :], dtype=float)
             else:
-                seed_ts, title = self.timeseries(src, opts.get("seed_layer"), opts.get("seed_label_index"))
+                seed_ts, title = self.timeseries(src, opts.get("seed_layer"), opts.get("seed_label_index"),
+                                                 work=work)
                 seed_name = title.replace(" ", "")
         fc_in = None
         if opts.get("fc_matrix"):

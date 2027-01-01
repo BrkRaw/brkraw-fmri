@@ -20,7 +20,6 @@ __all__ = [
     "block_events",
     "block_design",
     "shift_onsets",
-    "condition_onsets",
 ]
 
 Row = Dict[str, Any]
@@ -177,12 +176,4 @@ def shift_onsets(rows: Iterable[Row], n_discarded: int, repetition_time: float) 
         r = dict(r)
         r["onset"] = float(r["onset"]) - dt
         out.append(r)
-    return out
-
-
-def condition_onsets(rows: Iterable[Row], column: str = "trial_type") -> Dict[str, List[float]]:
-    """Group onsets by condition label (rows without the column go under ``"n/a"``)."""
-    out: Dict[str, List[float]] = {}
-    for r in rows:
-        out.setdefault(str(r.get(column, NA)), []).append(float(r["onset"]))
     return out

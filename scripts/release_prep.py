@@ -5,6 +5,8 @@ Changes (each only when the file exists; a missing optional file is skipped):
 
 - ``src/brkraw_fmri/__init__.py``: ``__version__``
 - ``pyproject.toml``: ``version`` of the [project] table
+- ``src/accel/pyproject.toml``, ``src/accel/Cargo.toml`` and ``src/accel/Cargo.lock``:
+  the version of the Rust module (Cargo form in the last two: 0.2.0rc1 -> 0.2.0-rc.1)
 - ``CITATION.cff``: ``version:`` and ``date-released:``
 - ``docs/index.md``: a "current pre-release / current release" line
 - ``RELEASE_NOTES.md``: first heading, ``Date:`` line, ``## Unreleased`` heading
@@ -28,6 +30,9 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import verify_release_version as _verify  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 INIT_REL = "src/brkraw_fmri/__init__.py"
 PYPROJECT_REL = "pyproject.toml"
@@ -37,7 +42,7 @@ NOTES_REL = "RELEASE_NOTES.md"
 CONTRIBUTORS_REL = "docs/dev/contributors.md"
 
 VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:(a|b|rc)(\d+))?$")
-INIT_RE = re.compile(r"^__version__(?:\s*:\s*[^=]+)?\s*=\s*['\"]([^'\"]+)['\"]\s*$", re.MULTILINE)
+INIT_RE = re.compile(r"^__version__(?:\s*:\s*[^=]+)?\s*=\s*['\"]([^'\"]+)['\"][ \t]*$", re.MULTILINE)
 DOCS_LINE_RE = re.compile(
     r"This documentation describes brkraw-fmri \d+\.\d+ \(current (?:pre-release|release): [^)]+\)\."
 )
@@ -66,7 +71,7 @@ def _sub_once(pattern: str, repl: str, text: str, what: str, flags: int = 0) -> 
 
 
 def _project_table(text: str) -> Tuple[int, int]:
-    start = re.search(r"^\[project\]\s*$", text, re.MULTILINE)
+    start = re.search(r"^\[project\][ \t]*$", text, re.MULTILINE)
     if not start:
         raise ReleasePrepError(f"No [project] table in {PYPROJECT_REL}.")
     nxt = re.search(r"^\[", text[start.end():], re.MULTILINE)
@@ -86,6 +91,14 @@ def update_pyproject(text: str, version: str) -> str:
     body = _sub_once(r"^version\s*=\s*['\"][^'\"]+['\"]", f'version = "{version}"', text[a:b],
                      f"version in {PYPROJECT_REL}", flags=re.MULTILINE)
     return text[:a] + body + text[b:]
+
+
+def update_accel_file(text: str, version: str, rel: str, pattern: "re.Pattern[str]") -> str:
+    match = pattern.search(text)
+    if not match:
+        raise ReleasePrepError(f"Could not find the version in {rel}.")
+    a, b = match.span("version")
+    return text[:a] + version + text[b:]
 
 
 def brkraw_range(brkraw: str) -> str:
@@ -121,7 +134,7 @@ def update_init(text: str, version: str) -> str:
 
 
 def update_citation(text: str, version: str, date: str) -> str:
-    text = _sub_once(r"^version:\s*\"?[0-9A-Za-z.\-]+\"?\s*$", f'version: "{version}"', text,
+    text = _sub_once(r"^version:\s*\"?[0-9A-Za-z.\-]+\"?[ \t]*$", f'version: "{version}"', text,
                      f"version: in {CITATION_REL}", flags=re.MULTILINE)
     if re.search(r"^date-released:", text, re.MULTILINE):
         text = _sub_once(r"^date-released:.*$", f'date-released: "{date}"', text,
@@ -177,8 +190,15 @@ def plan_release(root: Path, version: str, date: str, brkraw: Optional[str] = No
         raise ReleasePrepError(f"{INIT_REL} ({m.group(1)}) and {PYPROJECT_REL} ({previous}) differ.")
     if previous == version:
         raise ReleasePrepError(f"The version is already {version}.")
+    second = _verify.find_second_name(pyproject)
+    if second:
+        raise ReleasePrepError(f"{PYPROJECT_REL} depends on {second}, but the Rust module is part of this package.")
     old = {INIT_REL: init, PYPROJECT_REL: pyproject}
     new = {INIT_REL: update_init(init, version), PYPROJECT_REL: update_pyproject(pyproject, version)}
+    for rel, pattern, form in _verify.ACCEL_FILES:
+        text = read(rel, True)
+        assert text is not None
+        old[rel], new[rel] = text, update_accel_file(text, form(version), rel, pattern)
     if brkraw:
         new[PYPROJECT_REL] = update_brkraw_requirement(new[PYPROJECT_REL], brkraw)
     text = read(CITATION_REL, False)
