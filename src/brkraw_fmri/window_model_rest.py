@@ -9,9 +9,11 @@ only looks, and opens or changes no step. All numbers come from :mod:`brkraw_fmr
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
+import os
 import threading
 import time
 from collections import Counter
@@ -221,19 +223,27 @@ def _slim(made: Any) -> Any:
     return replace(made, series=made.cleaned, unsmoothed=None)
 
 
+@contextlib.contextmanager
 def _cleaned(made: Any, affine: np.ndarray, mask: np.ndarray, signal_out: bool, report: Any,
-             stop: Any) -> Any:
-    """``made`` cleaned with or without the global signal, as a seed map reads it."""
-    from . import clean, steps
+             stop: Any, folder: Optional[str] = None):
+    """``made`` cleaned with or without the global signal, as a seed map reads it.
+
+    A series that is a mapped file is cleaned into a file of ``folder``, removed when the block
+    ends (``analysis._cleaning``); its mapping stays readable for the next seed map.
+    """
+    from . import analysis
 
     made = _with_model(made, affine, mask, signal_out)
     settings = made.record["settings"]
     if signal_out == settings["global_signal"]:
-        return _slim(made)
-    done = clean.clean(made.series, made.model, mask=mask, progress=report, cancel=stop)
+        yield _slim(made)
+        return
     record = dict(made.record, settings=dict(settings, global_signal=signal_out))
-    data = steps.normalize(done.data, settings.get("normalize", "none"), mask, made.censor)
-    return _slim(replace(made, cleaned=data, record=record))
+    with analysis._cleaning(made.series, made.model, mask, settings.get("normalize", "none"),
+                            folder, report, stop) as (data, _record):
+        slim = [_slim(replace(made, cleaned=data, record=record))]
+        del data  # the caller alone says how long the file stays mapped
+        yield slim.pop()
 
 
 def _seed_curve(series: Any, kept: "RestMaps", where: Any) -> np.ndarray:
@@ -707,9 +717,11 @@ class StepRest:
             return
         atlas = names = laid = s2a = series = None
         ticks: Dict[str, Any] = {}
+        folder = ""  # of the files of step 2
 
         def prepare() -> Tuple[Any, Dict[str, Any]]:
-            nonlocal atlas, names, laid, s2a
+            nonlocal atlas, names, laid, s2a, folder
+            folder = os.path.dirname(self.session.step("preprocess")["files"][0])
             fields = self._rest_ticked()
             ticks.update(fields)
             names = self._rest_regions()
@@ -742,7 +754,8 @@ class StepRest:
             regions = any(ticks[n] for n in _NEED_REGIONS)
             result = analysis.run_rest(made, affine, used, settings,
                                        labels if regions else None, table if regions else None,
-                                       progress=report, cancel=stop, keep_going=True)
+                                       progress=report, cancel=stop, keep_going=True,
+                                       scratch=folder)
             result.record["voxels_used"] = how
             if labels is not None:
                 result = _only_ticked(result, ticks)
@@ -858,6 +871,7 @@ class StepRest:
 
         loaded, file = self._loaded, self.session.step("preprocess")["files"][0]
         fisher = kept.result.settings.fisher
+        folder = os.path.dirname(file)
         found = self._rest_ready
         ready = found[1] if found is not None and found[0] is kept else None
         out, kind, where, radius = place
@@ -867,19 +881,22 @@ class StepRest:
         def work(stop: threading.Event, report: Any) -> Optional[Tuple[SeedMap, Any]]:
             from . import Cancelled
 
-            series = ready
             try:
-                if series is None:
+                if ready is None:
                     made, _affine = _read(lambda path: read_rest(path, unsmoothed=False), file)
                     if stop.is_set():
                         return None
-                    series = _cleaned(made, kept.affine, kept.mask, out, report, stop)
-                result = analysis.seed_map(series, kept.affine, kept.mask, where, kept.labels,
-                                           kept.table, global_signal=out, fisher=fisher,
-                                           progress=report, cancel=stop)
+                    cleaning = _cleaned(made, kept.affine, kept.mask, out, report, stop, folder)
+                else:
+                    cleaning = contextlib.nullcontext(ready)
+                with cleaning as series:
+                    result = analysis.seed_map(series, kept.affine, kept.mask, where, kept.labels,
+                                               kept.table, global_signal=out, fisher=fisher,
+                                               progress=report, cancel=stop, scratch=folder)
+                    curve = _seed_curve(series, kept, where)
             except Cancelled:  # the crosshair moved on: no failure, nothing for the log
                 return None
-            return SeedMap(place, result, _seed_curve(series, kept, where)), series
+            return SeedMap(place, result, curve), series
 
         def done(result: Any, error: Optional[BaseException]) -> None:
             stopped = self._rest_job is not None and self._rest_job[1].is_set()

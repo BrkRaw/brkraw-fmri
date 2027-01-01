@@ -767,19 +767,42 @@ def _upward(progress: Any) -> Any:
     return tick
 
 
+_LEFT: List[Path] = []  # cleaned files that were still mapped when their block ended (Windows)
+
+
+def _remove_left(*more: Path) -> None:
+    """Removes ``more`` and the files that earlier cleanings left. One that is still mapped
+    (PermissionError, Windows) is not removed: it stays listed for the next call."""
+    for path in [*_LEFT, *more]:
+        try:
+            path.unlink(missing_ok=True)
+        except PermissionError:
+            logger.debug("still mapped, removed later: %s", path)
+            if path not in _LEFT:
+                _LEFT.append(path)
+        else:
+            with contextlib.suppress(ValueError):
+                _LEFT.remove(path)
+
+
 @contextlib.contextmanager
 def _cleaning(series: np.ndarray, model: _clean.Model, mask: np.ndarray, normalize: str,
               scratch: Any, progress, cancel):
     """``(series cleaned by ``model`` and normalized, record of the cleaning)``.
 
     With a ``scratch`` folder and a series that is a mapped file the cleaned series is a file of
-    its own in that folder, mapped here and removed when the block ends, however it ends.
-    Otherwise both are made in memory.
+    its own in that folder, mapped here and removed when the block ends, however it ends; a file
+    that cannot be removed while it is mapped is removed by a later cleaning
+    (:func:`_remove_left`). Otherwise both are made in memory.
     """
+    _remove_left()
     source = None if scratch is None else _mapped_file(series)
     if source is None:
         done = _clean.clean(series, model, mask=mask, progress=progress, cancel=cancel)
-        yield (_steps.normalize(done.data, normalize, mask, ~model.left_out), done.record)
+        try:
+            yield (_steps.normalize(done.data, normalize, mask, ~model.left_out), done.record)
+        finally:
+            _remove_left()
         return
     path = Path(scratch) / ("brkraw-fmri-clean-%s.nii" % uuid.uuid4().hex)
     try:
@@ -787,7 +810,7 @@ def _cleaning(series: np.ndarray, model: _clean.Model, mask: np.ndarray, normali
                                  progress=_upward(progress), cancel=cancel)
         yield done.data._mapped(), done.record
     finally:
-        path.unlink(missing_ok=True)
+        _remove_left(path)
 
 
 def _label_series(base: _Base) -> Dict[str, np.ndarray]:
@@ -2150,8 +2173,9 @@ def _variant(base: _Base, gsr: bool, scratch: Any, progress, cancel):
         return
     model = _model_of(base, gsr, cancel=cancel)
     with _cleaning(base.result.series, model, base.mask, base.s.normalize, scratch, progress,
-                   cancel) as (series, record):
-        yield series, _dof_used(base, model), record
+                   cancel) as found:
+        found = list(found)  # popped, so that no name here keeps the file mapped
+        yield found.pop(0), _dof_used(base, model), found.pop()
 
 
 def _series_of(base: _Base, gsr: bool, progress, cancel):

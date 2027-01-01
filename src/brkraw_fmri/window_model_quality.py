@@ -385,20 +385,28 @@ def _on_grid(data: np.ndarray, affine: np.ndarray, shape: Tuple[int, ...],
                      for i in range(data.shape[3])], axis=3)
 
 
-def _global_signal(made: Any, used: np.ndarray, stop: Any) -> common.Item:
-    """GCOR of a task scan, of the series that ``run_quality`` takes at rest."""
-    from . import clean, preprocess
+def _global_signal(made: Any, used: np.ndarray, stop: Any,
+                   folder: Optional[str] = None) -> common.Item:
+    """GCOR of a task scan, of the series that ``run_quality`` takes at rest. A series that is a
+    mapped file is cleaned into a file of ``folder``, removed after use."""
+    from . import analysis, clean, preprocess
 
     settings, columns = made.record["settings"], None
     if settings["regress_motion"]:
         columns = preprocess.motion_confounds(made.motion, settings["regress_motion"])
+    cleaned = False
     try:
         model = clean.build_model(made.series.shape[3], settings["tr"], drift=1, motion=columns,
                                   leave_out=~made.censor)
-        done = clean.clean(made.series, model, mask=used, cancel=stop)
+        with analysis._cleaning(made.series, model, used, "none", folder, None, stop) as (data, _):
+            cleaned = True
+            item = common.global_signal(data, used, made.censor, cancel=stop)[0]
+            del data  # before its file goes
     except ValueError as exc:  # too few volumes left
+        if cleaned:  # not of the cleaning
+            raise
         return common.Item("gcor", "GCOR", reason="not computed: %s" % exc)
-    return common.global_signal(done.data, used, made.censor, cancel=stop)[0]
+    return item
 
 
 def _marks(dvars: common.Item, made: Any) -> Tuple[Tuple[int, ...], str]:
@@ -495,16 +503,18 @@ def _report(mode: str, stage: str, raw: Any, affine: np.ndarray, file: str, mast
             settings.response["name"] if response is None else response["Name"]))
     if rare:
         notes.append("; ".join("%s: %s" % one for one in rare) + ".")
+    folder = None if made is None else os.path.dirname(file)  # of the files of step 2
     # the brain as the one region: its median tSNR
     found = analysis.run_quality(mode, raw, made, affine, used, labels=used.astype(np.int16),
                                  table={1: "brain"}, progress=progress, cancel=stop,
-                                 species=species, brain_mask="master" in how, **given)
+                                 species=species, brain_mask="master" in how, scratch=folder,
+                                 **given)
     every = {item.key: item for block in found.blocks for item in block.items}
     if motion_why:
         every["motion_fd"].reason = motion_why
     if "gcor" not in every:
-        every["gcor"] = _global_signal(made, used, stop) if made is not None else common.Item(
-            "gcor", "GCOR", reason=_LATER)
+        every["gcor"] = (_global_signal(made, used, stop, folder) if made is not None
+                         else common.Item("gcor", "GCOR", reason=_LATER))
     if resting and stage == AFTER:  # not for a task: the stimulus drives the correlations
         every["specificity"] = _specificity_item(None)
     marked, note = _marks(every["dvars"], made)
