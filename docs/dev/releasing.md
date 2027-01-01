@@ -10,12 +10,13 @@ such a merge and a tag push release nothing.
 
 ## Release flow
 
-1. **Prepare.** Run `scripts/release_prep.py <version>` (a dry-run mode is
-   supported). It bumps the version everywhere it lives (`pyproject.toml` and
-   `__version__`, kept equal), updates `CITATION.cff` version and date, the
-   README citation and BibTeX block, the Zenodo DOI badge, the docs index
-   version and the `RELEASE_NOTES.md` section, and refreshes the contributor
-   list through `scripts/update_contributors.py`.
+1. **Prepare.** Run `scripts/release_prep.py <version>`. Use `--dry-run` to
+   preview the changes. The script sets the version in `pyproject.toml`,
+   `src/brkraw_fmri/__init__.py` and the Rust module's files under `src/accel/`
+   (`pyproject.toml`, `Cargo.toml` and `Cargo.lock`). It updates the version and
+   date in `CITATION.cff`, the release headings and date in `RELEASE_NOTES.md`
+   and the version in `docs/index.md`. Unless you pass `--skip-contributors`,
+   it runs `scripts/update_contributors.py` to refresh the contributor list.
 2. **Release PR.** Open a pull request labeled `release` and merge it to
    `main` (or to `release/X.Y.Z`, see below).
 3. **Tag and GitHub Release.** No further step is needed after the merge.
@@ -53,10 +54,20 @@ such a merge and a tag push release nothing.
    from the general wheel and one compiled file.
    `scripts/check_release_files.py` checks the seven files, and one job uploads
    them as the one project `brkraw-fmri`.
-5. **Docs.** `docs.yml` deploys to gh-pages for a final release only, never for
-   a prerelease. `docs-check.yml` builds the docs on pull requests.
-6. **CI.** `ci.yml` runs tests on pull requests and `main`. Jobs that publish
-   or deploy carry the guard `if: github.repository == 'BrkRaw/brkraw-fmri'`.
+5. **Docs.** `docs.yml` runs when a final release is published or when you
+   start it by hand. It skips prereleases. After `release.yml` publishes a
+   final release, start `docs.yml` by hand from the Actions tab. GitHub does
+   not trigger another workflow for a release published with `GITHUB_TOKEN`.
+   The workflow deploys the pages to the `brkraw-fmri` folder on the `main`
+   branch of `BrkRaw/brkraw.github.io`. `docs-check.yml` builds the docs on
+   pull requests that change the docs, `mkdocs.yml` or the check workflow.
+6. **CI.** On pull requests and pushes to `main`, `ci.yml` runs tests on
+   Python 3.9 with the Rust module and Python 3.12 with numpy only. The team
+   runs the other combinations on its own computers before each push.
+   Only the `tag_release` job in `release_on_merge.yml` and the `build` job in
+   `docs.yml` check that `github.repository == 'BrkRaw/brkraw-fmri'`.
+   You can start `release.yml` and `publish.yml` only by hand or from another
+   workflow via `workflow_dispatch`.
 
 ## Release branches
 

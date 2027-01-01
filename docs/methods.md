@@ -53,7 +53,7 @@ the input for later steps and the parameters are written to `<base>_motion.tsv`.
 `motion.tsv` format are the same for every engine.
 
 - `numpy`: built in, always available, rigid only; the default.
-- `sprep`: `sprep-allineate` of sordino-prep, rigid and affine (MIT licence, external program).
+- `sprep`: `sprep-allineate` of sordino-prep, rigid and affine (MIT license, external program).
 - `ants`: `antsRegistration` of ANTs, rigid, affine and SyN (Apache-2.0, external program).
 - `auto`: the first available for the transform class. Rigid: `sprep`, `ants`, `numpy`.
   Affine: `sprep`, `ants`. SyN: `ants`.
@@ -61,8 +61,8 @@ the input for later steps and the parameters are written to `<base>_motion.tsv`.
 External engines are found on `PATH` or by the config keys `fmri.registration.sprep` and
 `fmri.registration.ants`, and must report a version. They register each volume to a reference
 volume: pass 1 to the temporal mean, pass 2 to the mean of the pass-1 realigned series; the
-realigned series is then resampled by the same code for every engine. brkraw-fmri is GPL-3.0; the
-tools are run as separate programs and no code is copied from them.
+realigned series is then resampled by the same code for every engine. brkraw-fmri is under the
+MIT license; the tools are run as separate programs and no code is copied from them.
 
 The engine, its version, how it was selected and the exact command lines are recorded in the
 sidecar (`Registration`). An engine that is requested but missing, or cannot do the transform class,
