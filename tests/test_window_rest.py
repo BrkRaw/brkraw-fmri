@@ -231,13 +231,35 @@ def test_region_names_are_not_the_same_twice():
     assert names(labels, None) == names(labels.astype(float), None) == {2: "label 2", 4: "label 4"}
 
 
+def write_series(path, data):
+    """The int16 form of earlier versions, as they wrote it: a scale of its own for every voxel."""
+    stored = np.empty(data.shape, dtype=np.int16)
+    scale = np.empty(data.shape[:3] + (2,))  # step and middle
+    for x in range(data.shape[0]):
+        block = np.asarray(data[x], dtype=float)
+        finite = np.isfinite(block)
+        some = finite.any(axis=-1)
+        low = np.where(some, np.where(finite, block, np.inf).min(axis=-1), 0.0)
+        high = np.where(some, np.where(finite, block, -np.inf).max(axis=-1), 0.0)
+        step = (high - low) / (2 * 32767)
+        step[~(step > 0)] = 1.0
+        middle = low + (high - low) / 2.0
+        counts = np.rint((np.where(finite, block, 0.0) - middle[..., None]) / step[..., None])
+        stored[x] = np.where(finite, np.clip(counts, -32767, 32767), -32768)
+        scale[x] = np.stack([step, middle], axis=-1)
+    files = [path + ".npy", path + "_scale.npy"]
+    for file, values in zip(files, (stored, scale)):
+        np.save(file, values)
+    return files
+
+
 def test_a_stored_series_keeps_every_voxel(tmp_path):
     """C10: a weak voxel beside bright ones, a constant one, one with gaps and one without values."""
     course = np.sin(np.arange(50.0))
     data = np.stack([1000.0 + 300.0 * course, 1e-4 + 1e-6 * course, np.full(50, 0.1), course,
                      np.full(50, np.nan)]).astype(np.float32).reshape(5, 1, 1, 50)
     data[3, 0, 0, 7] = np.nan
-    files = window_model_rest._write_series(str(tmp_path / "x"), data)
+    files = write_series(str(tmp_path / "x"), data)
     back = window_model_rest._read_series(str(tmp_path / "x"))
     assert len(files) == 2 and back.dtype == np.float32
     assert np.array_equal(np.isfinite(back), np.isfinite(data))
@@ -1527,13 +1549,13 @@ if tk is not None:
             real = getattr(module, name)
 
             def call(*args, **kwargs):
-                if name != "preprocess" or "keep_unsmoothed" in kwargs:  # not the estimate
+                if name != "preprocess_files" or "keep_unsmoothed" in kwargs:  # not the estimate
                     used[name] = args[at]
                 return real(*args, **kwargs)
 
             monkeypatch.setattr(module, name, call)
 
-        for module, name, at in ((steps, "preprocess", 2), (analysis, "run_rest", 3),
+        for module, name, at in ((steps, "preprocess_files", 2), (analysis, "run_rest", 3),
                                  (analysis, "run_task", 3), (analysis, "seed_map", 3)):
             spy(module, name, at)
         root, view, api = steps_window()
@@ -1562,7 +1584,7 @@ if tk is not None:
         model.wait(120)
         finish(root, view)
         assert model.can_show(), model.message2
-        assert used["preprocess"].as_dict() == hand.as_dict()
+        assert used["preprocess_files"].as_dict() == hand.as_dict()
         made.go(model, "glm" if mode == "task" else "rest")
         if model.open_part != "four":
             open_part(root, view, "four")

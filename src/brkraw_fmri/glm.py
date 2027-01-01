@@ -24,6 +24,8 @@ __all__ = [
 
 MAP_KINDS = ("beta", "se", "t", "F", "z", "p", "-log10p")
 MODEL_MAPS = ("model:r2", "model:residual_sd")
+# What one slab of a 4D fit holds at one time, in bytes; one slice that needs more is a slab alone.
+_SLAB_BYTES = 128 * 1024 * 1024
 
 
 def _hrf_raw(tr: float, oversampling: int, time_length: float, onset: float,
@@ -356,7 +358,7 @@ def design_matrix(frame_times: Sequence[float], events: Any, *, hrf_model: Any =
 class GLMResult:
     """Fitted GLM: beta (p, n), residuals (t, n), sigma2 (n,), dof, XtX_inv, ar1_rho."""
     beta: np.ndarray
-    residuals: np.ndarray
+    residuals: Optional[np.ndarray]  # None: not kept, see ``fwhm``
     sigma2: np.ndarray
     dof: float
     XtX_inv: np.ndarray  # (p, p), or (n, p, p) when AR(1) whitening was used
@@ -367,12 +369,7 @@ class GLMResult:
     ssr: Optional[np.ndarray] = None  # residual sum of squares per voxel (raw space)
     mean: Optional[np.ndarray] = None  # mean of the fitted series per voxel (raw space)
     keep: Optional[np.ndarray] = None  # volumes of the fit; None: all. ``X`` keeps every row.
-
-
-def _ols(Y: np.ndarray, X: np.ndarray):
-    xtx_inv = np.linalg.pinv(X.T @ X)
-    beta = xtx_inv @ X.T @ Y
-    return beta, Y - X @ beta, xtx_inv
+    fwhm: Optional[np.ndarray] = None  # smoothness of residuals that are not kept, per axis
 
 
 def _whiten(A: np.ndarray, rho: float, starts: Optional[np.ndarray] = None) -> np.ndarray:
@@ -422,77 +419,183 @@ def fit_glm(Y: np.ndarray, X: np.ndarray, *, ar1: bool = False, names: Optional[
     return r
 
 
-def _fit(Y, X, ar1, progress, cancel, keep=None, names=None) -> GLMResult:
-    from . import _tick
+@dataclass
+class _Setup:
+    """What a fit takes from the design and ``keep`` alone, the same for every series."""
+    X: np.ndarray  # the rows of the kept volumes
+    full_X: np.ndarray
+    used: Optional[np.ndarray]
+    total: int  # volumes
+    dof: float
+    xtx_inv: np.ndarray
+    second: Optional[np.ndarray]  # AR(1) with ``keep``: kept rows whose neighbor before is kept
+    starts: Optional[np.ndarray]  # AR(1) with ``keep``: kept rows where whitening begins anew
 
-    Y = np.asarray(Y, dtype=float)
-    if Y.ndim == 1:
-        Y = Y[:, None]
+
+def _setup(total: int, X: np.ndarray, ar1: bool, keep: Any, names: Optional[Sequence[str]]) -> _Setup:
+    """Every check of a fit of ``total`` volumes, and what does not depend on the series."""
     X = np.asarray(X, dtype=float)
-    if Y.ndim != 2:
-        raise _bad("Y", "the shape %r" % (Y.shape,), "(volumes,) or (volumes, series)")
-    if X.ndim != 2 or X.shape[0] != Y.shape[0]:
+    if X.ndim != 2 or X.shape[0] != total:
         raise _bad("X", "the shape %r" % (X.shape,), "one row for each of the %d volumes of Y"
-                   % Y.shape[0])
+                   % total)
     if names is not None and len(names) != X.shape[1]:
         raise _bad("names", "%d name(s)" % len(names), "one name for each of the %d columns of X"
                    % X.shape[1])
-    used = used_volumes(keep, Y.shape[0], "fit_glm")
-    full_X, total = X, Y.shape[0]
+    used = used_volumes(keep, total, "fit_glm")
+    full_X = X
     if used is not None:
-        Y, X = Y[used], X[used]
+        X = X[used]
         _check_determined(full_X, X, names)
-    t, n = Y.shape
+    t = X.shape[0]
     rank = int(np.linalg.matrix_rank(X))
     dof = float(t - rank)
     if used is not None and dof < 1:
         raise ValueError("fit_glm needs at least %d kept volumes for a design of rank %d; keep "
                          "leaves %d of %d" % (rank + 1, rank, t, total))
-
-    def every(values):
-        if used is None:
-            return values
-        out = np.full((total,) + values.shape[1:], np.nan)
-        out[used] = values
-        return out
-
-    beta, res, xtx_inv = _ols(Y, X)
-    sst = ((Y - Y.mean(axis=0)) ** 2).sum(axis=0)
-    if not ar1:
-        sigma2 = (res ** 2).sum(axis=0) / dof
-        return GLMResult(beta, every(res), sigma2, dof, xtx_inv, None, full_X, None, sst,
-                         (res ** 2).sum(axis=0), Y.mean(axis=0), used)
-    starts = None
-    if used is None:
-        num = (res[1:] * res[:-1]).sum(axis=0)
-    else:
+    second = starts = None
+    if ar1 and used is not None:
         adjacent = np.concatenate([[False], np.diff(np.flatnonzero(used)) == 1])
         second = np.flatnonzero(adjacent)
         if not second.size:
             raise ValueError("AR(1) needs two neighboring kept volumes; keep leaves %d of %d and "
                              "no two of them are neighbors" % (t, total))
         starts = ~adjacent
-        num = (res[second] * res[second - 1]).sum(axis=0) * ((t - 1) / second.size)
+    return _Setup(X, full_X, used, total, dof, np.linalg.pinv(X.T @ X), second, starts)
+
+
+def _binned_rho(res: np.ndarray, setup: _Setup) -> np.ndarray:
+    """The AR(1) rho of each series of OLS residuals (kept volumes, series), rounded to 0.01."""
+    if setup.second is None:
+        num = (res[1:] * res[:-1]).sum(axis=0)
+    else:
+        second = setup.second
+        num = (res[second] * res[second - 1]).sum(axis=0) * ((res.shape[0] - 1) / second.size)
     den = (res ** 2).sum(axis=0)
     rho = np.clip(np.where(den > 0, num / np.where(den > 0, den, 1.0), 0.0), -0.99, 0.99)
-    binned = np.round(rho * 100.0) / 100.0
+    return np.round(rho * 100.0) / 100.0
+
+
+def _fit_series(Y: np.ndarray, setup: _Setup, ar1: bool, tick: Any,
+                shared: Optional[np.ndarray] = None):
+    """The fit of Y (kept volumes, series): (beta, residuals, sigma2, XtX_inv per series or None,
+    rho or None, sst, ssr, mean). ``shared`` (AR(1), one per series, of a part of a fit): the bin
+    of that series holds others in the whole fit; alone here it is solved as two, so its rounding
+    is that of the whole fit."""
+    X, dof = setup.X, setup.dof
+    t, n = Y.shape
+    beta = setup.xtx_inv @ X.T @ Y
+    res = Y - X @ beta
+    sst = ((Y - Y.mean(axis=0)) ** 2).sum(axis=0)
+    if not ar1:
+        sigma2 = (res ** 2).sum(axis=0) / dof
+        return beta, res, sigma2, None, None, sst, (res ** 2).sum(axis=0), Y.mean(axis=0)
+    binned = _binned_rho(res, setup)
     beta = np.zeros((X.shape[1], n))
     res = np.zeros((t, n))
     xinv = np.zeros((n, X.shape[1], X.shape[1]))
     bins = np.unique(binned)
     for i_bin, r in enumerate(bins):
-        _tick(progress, cancel, "glm", 0.1 + 0.9 * i_bin / max(len(bins), 1))
+        tick(0.1 + 0.9 * i_bin / max(len(bins), 1))
         sel = np.where(binned == r)[0]
-        Xw = _whiten(X, float(r), starts)
-        Yw = _whiten(Y[:, sel], float(r), starts)
-        b, e, xi = _ols(Yw, Xw)
+        if shared is not None and sel.size == 1 and shared[sel[0]]:
+            sel = np.repeat(sel, 2)
+        Xw = _whiten(X, float(r), setup.starts)
+        Yw = _whiten(Y[:, sel], float(r), setup.starts)
+        xi = np.linalg.pinv(Xw.T @ Xw)
+        b = xi @ Xw.T @ Yw
         beta[:, sel] = b
-        res[:, sel] = e
+        res[:, sel] = Yw - Xw @ b
         xinv[sel] = xi
     sigma2 = (res ** 2).sum(axis=0) / dof
     ssr = ((Y - X @ beta) ** 2).sum(axis=0)
-    return GLMResult(beta, every(res), sigma2, dof, xinv, binned, full_X, None, sst, ssr,
-                     Y.mean(axis=0), used)
+    return beta, res, sigma2, xinv, binned, sst, ssr, Y.mean(axis=0)
+
+
+def _fit(Y, X, ar1, progress, cancel, keep=None, names=None) -> GLMResult:
+    from . import _tick
+
+    Y = np.asarray(Y, dtype=float)
+    if Y.ndim == 1:
+        Y = Y[:, None]
+    if Y.ndim != 2:
+        raise _bad("Y", "the shape %r" % (Y.shape,), "(volumes,) or (volumes, series)")
+    setup = _setup(Y.shape[0], X, ar1, keep, names)
+    if setup.used is not None:
+        Y = Y[setup.used]
+    beta, res, sigma2, xinv, rho, sst, ssr, mean = _fit_series(
+        Y, setup, ar1, lambda f: _tick(progress, cancel, "glm", f))
+    if setup.used is not None:
+        every = np.full((setup.total, res.shape[1]), np.nan)
+        every[setup.used] = res
+        res = every
+    return GLMResult(beta, res, sigma2, setup.dof, xinv if ar1 else setup.xtx_inv, rho,
+                     setup.full_X, None, sst, ssr, mean, setup.used)
+
+
+def _slabs(bytes_of_slice: np.ndarray, fixed: int) -> list:
+    """(first, end) of runs of slices that hold at most ``_SLAB_BYTES`` together with ``fixed``;
+    a slice that alone holds more is a run of its own."""
+    out, first, held = [], 0, fixed
+    for z, size in enumerate(bytes_of_slice.tolist()):
+        if z > first and held + size > _SLAB_BYTES:
+            out.append((first, z))
+            first, held = z, fixed
+        held += size
+    if bytes_of_slice.size:
+        out.append((first, bytes_of_slice.size))
+    return out
+
+
+class _Smoothness:
+    """The estimate of :func:`residual_fwhm`, given the slices of the third axis in their order."""
+
+    def __init__(self) -> None:
+        self.total = [0.0, 0.0, 0.0]
+        self.pairs = [0, 0, 0]
+        self.before = None  # (unit residuals on the grid of the slice before, where they are)
+
+    def _add(self, axis: int, a: np.ndarray, b: np.ndarray, pair: np.ndarray) -> None:
+        if pair.any():
+            d = ((a - b) ** 2).sum(axis=-1)[pair]
+            self.total[axis] += d.sum()
+            self.pairs[axis] += d.size
+
+    def add(self, res: np.ndarray, mask: np.ndarray) -> None:
+        """``res`` (kept volumes, voxels) of the voxels of ``mask`` (x, y), in its C order."""
+        # volume after volume, whatever the layout and the number of voxels: what is left of a
+        # constant voxel is rounding, and another order of the sum would give another direction
+        mean = np.zeros(res.shape[1])
+        for row in res:
+            mean += row
+        res = res - mean / res.shape[0]
+        norm = np.sqrt((res ** 2).sum(axis=0))
+        ok = norm > 0
+        u = np.zeros_like(res)
+        u[:, ok] = res[:, ok] / norm[ok]
+        grid = np.zeros(mask.shape + (res.shape[0],))
+        grid[mask] = u.T
+        valid = np.zeros(mask.shape, dtype=bool)
+        valid[mask] = ok
+        self._add(0, grid[:-1], grid[1:], valid[:-1] & valid[1:])
+        self._add(1, grid[:, :-1], grid[:, 1:], valid[:, :-1] & valid[:, 1:])
+        if self.before is not None:
+            self._add(2, self.before[0], grid, self.before[1] & valid)
+        self.before = grid, valid
+
+    def fwhm(self) -> np.ndarray:
+        out = np.zeros(3)
+        for ax in range(3):
+            if not self.pairs[ax]:
+                out[ax] = np.nan
+                continue
+            r = 1.0 - self.total[ax] / self.pairs[ax] / 2.0
+            if r <= 0:
+                out[ax] = 0.0
+            elif r >= 1:
+                out[ax] = np.inf
+            else:
+                out[ax] = np.sqrt(-1.0 / (4.0 * np.log(r))) * np.sqrt(8.0 * np.log(2.0))
+        return out
 
 
 def _quad(result: GLMResult, c: np.ndarray) -> np.ndarray:
@@ -533,18 +636,94 @@ def f_contrast(result: GLMResult, C: np.ndarray) -> dict:
 
 def fit_glm_4d(data: np.ndarray, mask: np.ndarray, X: np.ndarray, *, ar1: bool = False,
                names: Optional[Sequence[str]] = None, progress: Any = None,
-               cancel: Any = None, keep: Any = None) -> GLMResult:
+               cancel: Any = None, keep: Any = None, residuals: bool = True) -> GLMResult:
     """Fit the GLM to the masked voxels of 4D data (x, y, z, t); columns follow C-order of mask.
 
-    ``keep`` is that of :func:`fit_glm`."""
+    ``data`` may be a mapped file; it is read and fitted by slabs of the third axis. ``keep`` is
+    that of :func:`fit_glm`. ``residuals=False``: the result holds no residuals and ``fwhm`` holds
+    their smoothness (see :func:`residual_fwhm`). AR(1) reads the series twice: the bins of rho
+    first."""
+    from . import _tick
+
     mask = np.asarray(mask, dtype=bool)
     if np.ndim(data) != 4:
         raise _bad("data", "the shape %r" % (np.shape(data),), "a 4D array (x, y, z, volumes)")
     if mask.shape != np.shape(data)[:3]:
         raise _bad("mask", "the shape %r" % (mask.shape,), "that of a volume of the data, %r"
                    % (np.shape(data)[:3],))
-    Y = np.asarray(data, dtype=float)[mask].T  # (t, n)
-    return fit_glm(Y, X, ar1=ar1, names=names, progress=progress, cancel=cancel, keep=keep)
+    data = np.asarray(data)
+    _tick(progress, cancel, "glm", 0.0)
+    setup = _setup(data.shape[3], X, ar1, keep, names)
+    rows = np.arange(setup.total) if setup.used is None else np.flatnonzero(setup.used)
+    t, p, n = rows.size, setup.X.shape[1], int(np.count_nonzero(mask))
+    index = np.zeros(mask.shape, dtype=np.intp)
+    index[mask] = np.arange(n)
+    beta = np.zeros((p, n))
+    sigma2, sst, ssr, mean = (np.zeros(n) for _ in range(4))
+    xinv = np.zeros((n, p, p)) if ar1 else setup.xtx_inv
+    rho = np.zeros(n) if ar1 else None
+    res = smooth = None
+    if residuals:
+        res = np.full((setup.total, n), np.nan)
+    else:
+        smooth = _Smoothness()
+    # per voxel: six series at a time and the AR(1) matrices; per slab: the grids of the smoothness
+    slabs = _slabs(8 * (6 * t + p * (p + 3)) * mask.sum(axis=(0, 1)),
+                   0 if residuals else 5 * 8 * t * mask.shape[0] * mask.shape[1])
+
+    def read(z0, z1):
+        """(mask of the slab, its result columns, its series (kept volumes, voxels))"""
+        inside = mask[:, :, z0:z1]
+        columns = index[:, :, z0:z1][inside]
+        values = np.empty((columns.size, t))
+        if columns.size:
+            for row, volume in enumerate(rows):
+                values[:, row] = data[:, :, z0:z1, volume][inside]
+        # one series alone is solved as two: its rounding is that of a fit with other series
+        if n > 1 and columns.size == 1:
+            values = np.repeat(values, 2, axis=0)
+        return inside, columns, values.T
+
+    shared = None
+    first = 0.0
+    if ar1:  # the bins are those of the whole fit: rho of every voxel first
+        for k, (z0, z1) in enumerate(slabs):
+            _tick(progress, cancel, "glm", 0.1 * k / len(slabs))
+            _, columns, Y = read(z0, z1)
+            rho[columns] = _binned_rho(Y - setup.X @ (setup.xtx_inv @ setup.X.T @ Y),
+                                       setup)[:columns.size]
+            del Y
+        _, which, counts = np.unique(rho, return_inverse=True, return_counts=True)
+        shared = counts[which.reshape(-1)] > 1
+        first = 0.1
+    for k, (z0, z1) in enumerate(slabs):
+        def tick(f, k=k):
+            _tick(progress, cancel, "glm", first + (1.0 - first) * (k + f) / len(slabs))
+
+        tick(0.0)
+        inside, columns, Y = read(z0, z1)
+        own = slice(0, columns.size)
+        here = None
+        if ar1:
+            here = np.resize(shared[columns], Y.shape[1])
+        b, e, s2, xi, r, total_ss, residual_ss, average = _fit_series(Y, setup, ar1, tick, here)
+        beta[:, columns] = b[:, own]
+        sigma2[columns], sst[columns] = s2[own], total_ss[own]
+        ssr[columns], mean[columns] = residual_ss[own], average[own]
+        if ar1:
+            xinv[columns], rho[columns] = xi[own], r[own]
+        if residuals:
+            res[np.ix_(rows, columns)] = e[:, own]
+        else:
+            slice_of = np.nonzero(inside)[2]
+            for z in range(z1 - z0):
+                smooth.add(e[:, own][:, slice_of == z], inside[:, :, z])
+        del Y, b, e
+    result = GLMResult(beta, res, sigma2, setup.dof, xinv, rho, setup.full_X,
+                       None if names is None else list(names), sst, ssr, mean, setup.used,
+                       None if residuals else smooth.fwhm())
+    _tick(progress, cancel, "glm", 1.0)
+    return result
 
 
 def _mask_of(result: GLMResult, mask: Any) -> np.ndarray:
@@ -765,41 +944,26 @@ def residual_fwhm(result: GLMResult, mask: np.ndarray, shape=None) -> np.ndarray
     Residuals are scaled to unit norm per voxel; for neighbouring voxel pairs inside the mask
     the mean of sum_t (u_a - u_b)^2 equals 2 (1 - r), and for Gaussian-smoothed noise
     r = exp(-1 / (4 s^2)), so s^2 = -1 / (4 ln r) and FWHM = s sqrt(8 ln 2).
+
+    A result without residuals (``fit_glm_4d(..., residuals=False)``) gives the ``fwhm`` that the
+    fit worked out; ``mask`` is then the one of the fit.
     """
     mask = np.asarray(mask, dtype=bool)
     if shape is not None and tuple(shape)[:3] != mask.shape:
         raise ValueError("shape does not match mask")
-    res = np.asarray(result.residuals, dtype=float)  # (t, n)
-    if res.shape[1] != int(mask.sum()):
+    if result.residuals is None and result.fwhm is None:
+        raise ValueError("the result holds neither residuals nor their smoothness (fwhm)")
+    res = None if result.residuals is None else np.asarray(result.residuals)  # (t, n)
+    series = result.beta.shape[1] if res is None else res.shape[1]
+    if series != int(mask.sum()):
         raise ValueError("residual columns do not match the mask")
-    if result.keep is not None:
-        res = res[result.keep]
-    res = res - res.mean(axis=0, keepdims=True)
-    norm = np.sqrt((res ** 2).sum(axis=0))
-    ok = norm > 0
-    u = np.zeros_like(res)
-    u[:, ok] = res[:, ok] / norm[ok]
-    vol = np.zeros(mask.shape + (res.shape[0],))
-    vol[mask] = u.T
-    valid = np.zeros(mask.shape, dtype=bool)
-    valid[mask] = ok
-    out = np.zeros(3)
-    for ax in range(3):
-        a = [slice(None)] * 3
-        b = [slice(None)] * 3
-        a[ax] = slice(0, -1)
-        b[ax] = slice(1, None)
-        a, b = tuple(a), tuple(b)
-        pair = valid[a] & valid[b]
-        if not pair.any():
-            out[ax] = np.nan
-            continue
-        d = ((vol[a] - vol[b]) ** 2).sum(axis=-1)[pair].mean()
-        r = 1.0 - d / 2.0
-        if r <= 0:
-            out[ax] = 0.0
-        elif r >= 1:
-            out[ax] = np.inf
-        else:
-            out[ax] = np.sqrt(-1.0 / (4.0 * np.log(r))) * np.sqrt(8.0 * np.log(2.0))
-    return out
+    if res is None:
+        return np.array(result.fwhm, dtype=float)
+    rows = np.arange(res.shape[0]) if result.keep is None else np.flatnonzero(result.keep)
+    index = np.zeros(mask.shape, dtype=np.intp)
+    index[mask] = np.arange(series)
+    smooth = _Smoothness()
+    for z in range(mask.shape[2]):
+        inside = mask[:, :, z]
+        smooth.add(np.asarray(res[np.ix_(rows, index[:, :, z][inside])], dtype=float), inside)
+    return smooth.fwhm()

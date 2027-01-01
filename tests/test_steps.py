@@ -1045,7 +1045,8 @@ FUNCTIONS = {
                     "template_mask": ("mask", {"below": -np.ones((6, 6, 4))}), "template_affine": ("affine",),
                     "start": ("affine", OPTIONAL)},
     "realign_held_file": {"source": ("source",), "out": ("out",), "voxel": ("voxel",),
-                          "reference": ("choice", {"below": -1, "above": 40})},
+                          "reference": ("choice", {"below": -1, "above": 40}),
+                          "floating": ("bool",)},
 }
 # preprocess_files takes the arguments of preprocess with a file in place of the data, and a folder.
 FUNCTIONS["preprocess_files"] = dict(
@@ -1154,7 +1155,7 @@ ALLOWED = {
     "reversed_series": "3D or 4D array", "phase_axis": "0, 1 or 2",
     "source": "a Held or the path of an uncompressed", "folder": "an existing folder",
     "out": r"a \.nii file in an existing folder", "voxel": "3 sizes in mm above 0",
-    "reference": "'mean', 'first' or a volume index",
+    "reference": "'mean', 'first' or a volume index", "floating": BOOL_TEXT,
 }
 
 

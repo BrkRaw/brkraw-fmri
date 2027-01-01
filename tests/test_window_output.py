@@ -164,7 +164,8 @@ def started_again(bench, monkeypatch, species="mouse", space="subject_ras"):  # 
     def computes(*args, **kwargs):
         raise AssertionError("it computes")
 
-    for where, name in ((steps, "preprocess"), (steps, "align_atlas"), (analysis, "run_task"),
+    for where, name in ((steps, "preprocess"), (steps, "preprocess_files"),
+                        (steps, "align_atlas"), (analysis, "run_task"),
                         (analysis, "run_rest"), (analysis, "seed_map"), (niseg, "predict"),
                         (resample, "mask_affine")):
         monkeypatch.setattr(where, name, computes)
@@ -563,7 +564,7 @@ def test_label_signals_are_saved_and_opened(bench, monkeypatch, space):  # noqa:
     fields, choice = model.fields(), model.label_choice()
     assert saved(model).startswith("Saved"), model.output_line()
 
-    real = bench.real
+    real = steps.preprocess_files  # the spy of the bench, which notes each call
     model = started_again(bench, monkeypatch, space=space)
     assert opened(model).startswith("Opened from"), model.output_line()
     assert not model.signal_layers()
@@ -572,19 +573,13 @@ def test_label_signals_are_saved_and_opened(bench, monkeypatch, space):  # noqa:
     assert again["labels"] == kept["labels"] and again["source"] == "my atlas"
     assert again["id"] == kept["id"] and np.allclose(again["affine"], kept["affine"])
     assert np.array_equal(again["data"], kept["data"])
-
-    def spy(*args, **more):
-        out = real(*args, **more)
-        bench.calls.append((args, more, out))
-        return out
-
-    monkeypatch.setattr(steps, "preprocess", spy)
+    monkeypatch.setattr(steps, "preprocess_files", real)
     did(model, model.reset, "preprocess")
     did(model, model.run_preprocess)
-    second = bench.calls[-1][2].record["label_signal"]
+    second = bench.calls[-1][4].record["label_signal"]
     for one, other in zip(first["labels"], second["labels"]):
         assert (one["name"], one["used"], one["voxels"]) == (other["name"], other["used"], other["voxels"])
-        np.testing.assert_allclose(one["signal"], other["signal"], rtol=1e-6)
+        np.testing.assert_allclose(one["signal"], other["signal"], rtol=1e-4)
 
 
 def test_labels_of_the_atlas_go_stale_after_open_saved(bench, monkeypatch):  # noqa: F811
@@ -743,7 +738,7 @@ def test_what_does_not_fit_is_named_and_not_shown(bench, monkeypatch):  # noqa: 
         assert log in logged and bool(log) == bool(logged), logged
         assert model.glm_result() is None and not bench.api.layers.items
         assert model._loaded.steps.open_step(model.key) == "scan"
-        assert not list(Path(window_model._cache_root()).rglob("*.npy"))
+        assert not list(Path(window_model._cache_root()).rglob("*.nii"))
 
     def left_out(name, glm=False):
         line, logged = told(bench, model)
@@ -800,7 +795,7 @@ def test_the_steps_before_the_damaged_one_are_opened(bench, monkeypatch, tmp_pat
     """O1, O4: with all steps; what is opened is what was saved, the rest is open with its settings
     and can be run."""
     computing = {name: getattr(where, name) for where, name in (
-        (steps, "preprocess"), (analysis, "run_task"))}
+        (steps, "preprocess_files"), (analysis, "run_task"))}
     motion = tmp_path / "motion.txt"
 
     def step_one(bench):  # noqa: F811
@@ -845,7 +840,7 @@ def test_the_steps_before_the_damaged_one_are_opened(bench, monkeypatch, tmp_pat
     assert line.startswith("Not opened: nothing saved of scan 5"), line
     assert model.glm_fields() == fresh and not bench.api.layers.items
     assert model._loaded.steps.open_step(model.key) == "scan"
-    assert not list(Path(window_model._cache_root()).rglob("*.npy"))
+    assert not list(Path(window_model._cache_root()).rglob("*.nii"))
 
     def again():
         did(model, model.reset, "mask")
@@ -860,7 +855,7 @@ def test_the_steps_before_the_damaged_one_are_opened(bench, monkeypatch, tmp_pat
         assert model.motion_file() == ("" if others else str(motion))
         assert (model.fields(), model.glm_fields()) == (before["step 2"][0], before["step 4"][0])
         assert {v["name"] for v in bench.api.layers.items.values()} <= {"Brain mask", "Atlas"}
-        assert not list(Path(window_model._cache_root()).rglob("*.npy"))
+        assert not list(Path(window_model._cache_root()).rglob("*.nii"))
 
     without_two(side)
     again()
@@ -875,7 +870,7 @@ def test_the_steps_before_the_damaged_one_are_opened(bench, monkeypatch, tmp_pat
     same(dict(seen(bench), parts=before["parts"]), before)  # the report is not put back
     again()
     without_two()
-    monkeypatch.setattr(steps, "preprocess", computing["preprocess"])
+    monkeypatch.setattr(steps, "preprocess_files", computing["preprocess_files"])
     monkeypatch.setattr(analysis, "run_task", computing["run_task"])
     did(model, model.run_preprocess)
     go(model, "glm")
@@ -1220,7 +1215,7 @@ def test_a_save_that_cannot_be_read_stops_no_older_one(bench, monkeypatch, tmp_p
         assert "of %s was not opened: not a file of this step" % newer in logged, logged
         assert model.can_show() and (model.glm_result() is not None) == glm
         # nothing is left in the cache of a save that was tried and is not shown
-        kept = [str(path) for path in Path(window_model._cache_root()).rglob("*.npy")]
+        kept = [str(path) for path in Path(window_model._cache_root()).rglob("*.nii")]
         used_now = model._loaded.results[model.key]["folder"]
         assert kept and all(path.startswith(used_now + os.sep) for path in kept), kept
         did(model, model.reset, "scan")
@@ -1232,7 +1227,7 @@ def test_a_save_that_cannot_be_read_stops_no_older_one(bench, monkeypatch, tmp_p
     line, logged = told(bench, model)
     assert line.startswith("Not opened: nothing saved of scan 5") and series.name in logged
     assert not model.can_show() and model._loaded.steps.open_step(model.key) == "scan"
-    assert not list(Path(window_model._cache_root()).rglob("*.npy"))
+    assert not list(Path(window_model._cache_root()).rglob("*.nii"))
 
 
 def test_the_newest_save_of_another_mask_opens_nothing(bench, tmp_path):  # noqa: F811
@@ -3607,7 +3602,7 @@ if tk is not None:
         def computes(*args, **kwargs):
             raise AssertionError("it computes")
 
-        for where, name in ((steps, "preprocess"), (analysis, "run_task")):
+        for where, name in ((steps, "preprocess_files"), (analysis, "run_task")):
             monkeypatch.setattr(where, name, computes)
         open_part(root, view, "output")
         model, need = view.model, view.output_need
@@ -4252,3 +4247,34 @@ def test_the_pages_name_fd_and_the_median_is_over_the_bars():
     (text,) = [t for t in figure.texts if t.get_text().startswith("median ")]
     low = text.get_window_extent(canvas.get_renderer()).y0
     assert low > max(bar.get_window_extent().y1 for bar in axes.patches)
+
+
+@pytest.mark.parametrize("mode", ["task", "rest"])
+def test_a_saved_series_opens_in_the_float32_form(bench, monkeypatch, mode):  # noqa: F811
+    """T9: save, close, open: the same result, in the new form."""
+    from brkraw_fmri.window_model_rest import kept_result
+
+    def read(model):
+        files = model.session.step("preprocess")["files"]
+        assert all(Path(name).is_file() for name in files)
+        kept = kept_result(files[0])
+        assert kept.meta["form"] == "float32"
+        return {role: np.array(kept.series(role)) for role in kept.names}
+
+    if mode == "rest":
+        bench.api.look_at(8)
+    locked(bench, mode, with_mask, motion=False)  # only a locked step is saved
+    first = read(bench.model)
+    folder = Path(bench.model.output_folder())
+    assert saved(bench.model).startswith("Saved"), bench.model.output_line()
+    model = started_again(bench, monkeypatch)
+    if mode == "rest":
+        bench.api.look_at(8)
+        model.wait()
+    assert model.set_output_folder(str(folder)) == ""
+    assert opened(model).startswith("Opened"), model.output_line()
+    again = read(model)
+    # the cleaned series of a task is not saved
+    assert set(again) == set(first) - ({"cleaned"} if mode == "task" else set())
+    for role, data in again.items():
+        np.testing.assert_allclose(data, first[role], rtol=1e-6, atol=1e-5, err_msg=role)

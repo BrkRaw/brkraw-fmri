@@ -41,7 +41,7 @@ def row(data_rows):
 
 def test_imports_only_numpy_stdlib_and_itself():
     folder = Path(quality.__file__).parent
-    allowed = {"__future__", "dataclasses", "math", "statistics", "typing", "numpy"}
+    allowed = {"__future__", "dataclasses", "math", "statistics", "sys", "typing", "numpy"}
     for path in sorted(folder.glob("*.py")):
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.Import):

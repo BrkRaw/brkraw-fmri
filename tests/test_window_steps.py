@@ -20,7 +20,8 @@ from test_window_lock import run as run_slot
 from test_window_model import FakeAPI, FakeApp, FakeLoader, visu
 
 from brkraw_fmri import analysis, motion, niseg, steps, templates, window_lock, window_model
-from brkraw_fmri import window_model_analysis, window_model_rest
+from brkraw_fmri import window_model_analysis, window_model_output, window_model_quality, window_model_rest
+from brkraw_fmri.held import Held
 from brkraw_fmri.window_model import FmriModel
 from brkraw_fmri.window_model_analysis import Say, Short, joined, reason, said, short, whole
 
@@ -870,7 +871,7 @@ def test_motion_file(opened, tmp_path):
     assert "3 rows" in model.message2 and model.motion_file() == str(good)
 
 
-def test_run_writes_int16_shows_and_closes(opened):
+def test_run_writes_float32_shows_and_closes(opened):
     model, api, _ = opened
     with_mask(model)
     go(model, "preprocess")
@@ -878,7 +879,9 @@ def test_run_writes_int16_shows_and_closes(opened):
     done(model, model.run_preprocess)
     assert model.session.state("preprocess") in ("done", "look at it"), model.message2
     files = model.session.step("preprocess")["files"]
-    assert np.load(files[0]).dtype == np.int16 and "cache" in files[0]
+    meta = json.loads(Path(files[0]).with_suffix(".json").read_text())
+    assert meta["form"] == "float32" and Held.open(files[0]).dtype == np.float32
+    assert "cache" in files[0]
     assert api.series_threads == [threading.main_thread()]
     assert model.can_show()
     model.show_result()
@@ -900,13 +903,13 @@ def test_a_run_is_taken_unless_it_is_canceled(opened, monkeypatch, how):
     model, api, _ = opened
     go(model, "preprocess")
     release = threading.Event()
-    real = steps.preprocess
+    real = steps.preprocess_files
 
     def slow(*args, **kwargs):
         release.wait(10)
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(steps, "preprocess", slow)
+    monkeypatch.setattr(steps, "preprocess_files", slow)
     first = model.session
     model.run_preprocess()
     assert first.state("preprocess") == "running"
@@ -1175,7 +1178,7 @@ def test_cancel_ends_a_worker_that_asks(opened, monkeypatch):
             time.sleep(0.01)
         raise Cancelled("preprocess")
 
-    monkeypatch.setattr(steps, "preprocess", asks)
+    monkeypatch.setattr(steps, "preprocess_files", asks)
     model.run_preprocess()
     assert running.wait(5)
     worker = model._threads[-1]
@@ -1799,7 +1802,7 @@ def test_degrees_of_freedom_use_the_known_motion_and_the_result(opened, tmp_path
     path = tmp_path / "motion.txt"
     np.savetxt(str(path), params)
     model.set_motion_file(str(path))
-    real, made = steps.preprocess, []
+    real, made = steps.preprocess_files, []
 
     def spy(data, *args, **kwargs):
         found = real(data, *args, **kwargs)
@@ -1807,7 +1810,7 @@ def test_degrees_of_freedom_use_the_known_motion_and_the_result(opened, tmp_path
             made.append(found)
         return found
 
-    monkeypatch.setattr(steps, "preprocess", spy)
+    monkeypatch.setattr(steps, "preprocess_files", spy)
     before, _ = model.estimate()
     assert model.left_note == ""
     done(model, model.run_preprocess)
@@ -2060,6 +2063,8 @@ OF_THE_WINDOW = {
     "the file of the own responses, which is of the user and of no study": "_own_seen _own_bad",
     "the first species of a new study": "_last_species",
     "the studies": "_loaded _studies _before",
+    "the files in the cache, of which only one scan file, that of the shown scan, exists":
+        "_cache _scan_file _scan_turn _scan_lock",
     "a copied layer, taken for the scan it was copied for only": "_label_look",
     "made anew when it is shown, kept for speed or a tooltip": """_preview_cache left_note
         _rest_ready _rest_names _rest_proposed""",
@@ -2235,7 +2240,7 @@ def test_all_warnings_of_the_result_stand_below_the_estimate(opened, monkeypatch
     with_mask(model)
     go(model, "preprocess")
     assert model.set_field("filter_kind", "none") == ""
-    real = steps.preprocess
+    real = steps.preprocess_files
 
     def warned(data, *args, **kwargs):
         found = real(data, *args, **kwargs)
@@ -2243,7 +2248,7 @@ def test_all_warnings_of_the_result_stand_below_the_estimate(opened, monkeypatch
             found.warnings = ("Task cycle warning.", "Notch warning.")
         return found
 
-    monkeypatch.setattr(steps, "preprocess", warned)
+    monkeypatch.setattr(steps, "preprocess_files", warned)
     done(model, model.run_preprocess)
     assert model.estimate()[1] == ("Task cycle warning.", "Notch warning.")
     assert model.message2 == ""
@@ -2312,8 +2317,6 @@ def run_folders(tmp_path):
 
 @pytest.mark.parametrize("how", ["cancel", "fail"])
 def test_a_run_that_is_not_taken_keeps_the_accepted_files(opened, monkeypatch, tmp_path, how):
-    from brkraw_fmri.viewer import FmriController
-
     model, api, _ = opened
     with_mask(model)
     go(model, "preprocess")
@@ -2323,16 +2326,17 @@ def test_a_run_that_is_not_taken_keeps_the_accepted_files(opened, monkeypatch, t
     before = run_folders(tmp_path)
     assert set(accepted) <= set(before)
     written, release = threading.Event(), threading.Event()
-    real = FmriController._cache_write
+    real = window_model_rest.write_kept
 
     def write(*args, **kwargs):  # holds the run after its files are written
-        real(*args, **kwargs)
+        files = real(*args, **kwargs)
         written.set()
         release.wait(10)
         if how == "fail":
             raise OSError("disk")
+        return files
 
-    monkeypatch.setattr(FmriController, "_cache_write", staticmethod(write))
+    monkeypatch.setattr(window_model_rest, "write_kept", write)
     model.run_preprocess()
     assert written.wait(10)
     assert len(run_folders(tmp_path)) == 2 * len(before)
@@ -2363,22 +2367,21 @@ def test_the_same_settings_run_again_replace_the_files(opened, tmp_path):
 def test_a_run_that_ends_while_the_anatomy_is_shown_is_taken(opened, monkeypatch):
     from pathlib import Path
 
-    from brkraw_fmri.viewer import FmriController
-
     model, api, _ = opened
     aligned(model)
     go(model, "preprocess")
     session, key = model.session, model.key
     assert len(api.layers.items) == 2  # mask and atlas on the series
     written, release = threading.Event(), threading.Event()
-    real = FmriController._cache_write
+    real = window_model_rest.write_kept
 
     def write(*args, **kwargs):  # holds the run until the viewer has gone to the anatomy
-        real(*args, **kwargs)
+        files = real(*args, **kwargs)
         written.set()
         release.wait(10)
+        return files
 
-    monkeypatch.setattr(FmriController, "_cache_write", staticmethod(write))
+    monkeypatch.setattr(window_model_rest, "write_kept", write)
     model.run_preprocess()
     assert written.wait(10)
     api.look_at(5)  # the anatomy is no series: the series stays selected
@@ -2393,8 +2396,6 @@ def test_a_run_that_ends_while_the_anatomy_is_shown_is_taken(opened, monkeypatch
 
 def test_a_nifti_anatomy_opened_during_a_run_keeps_study_preview_and_run(
         opened, monkeypatch, tmp_path):
-    from brkraw_fmri.viewer import FmriController
-
     model, api, _ = opened
     aligned(model)
     go(model, "preprocess")
@@ -2403,14 +2404,15 @@ def test_a_nifti_anatomy_opened_during_a_run_keeps_study_preview_and_run(
     settle_preview(model)
     session, key, scans = model.session, model.key, model.scans()
     written, release = threading.Event(), threading.Event()
-    real = FmriController._cache_write
+    real = window_model_rest.write_kept
 
     def write(*args, **kwargs):
-        real(*args, **kwargs)
+        files = real(*args, **kwargs)
         written.set()
         release.wait(10)
+        return files
 
-    monkeypatch.setattr(FmriController, "_cache_write", staticmethod(write))
+    monkeypatch.setattr(window_model_rest, "write_kept", write)
     model.run_preprocess()
     assert written.wait(10)
     write_nifti(tmp_path / "anat.nii.gz", body())
@@ -2668,7 +2670,7 @@ class Setting:
             Thread=Thread, Event=threading.Event, current_thread=threading.current_thread))
         monkeypatch.setattr(steps, "align_atlas", align_atlas)
         monkeypatch.setattr(resample, "mask_affine", mask_affine)
-        real = steps.preprocess
+        real = steps.preprocess_files
 
         def held(data, *args, **kwargs):
             if np.shape(data)[:3] == SHAPE:
@@ -2676,7 +2678,7 @@ class Setting:
                 assert self.release.wait(20)
             return real(data, *args, **kwargs)
 
-        monkeypatch.setattr(steps, "preprocess", held)
+        monkeypatch.setattr(steps, "preprocess_files", held)
         self.run_task, self.run_rest = analysis.run_task, analysis.run_rest  # for the call by hand
 
         def held_four(real):
@@ -3914,7 +3916,6 @@ def fresh_of(setting, stand):
 
 def seen_of(model, api, stand):
     """What is shown and kept, by name."""
-    from brkraw_fmri.viewer import FmriController
 
     layers = sorted((v["name"], v["data"].tobytes(), sorted(v["names"].items()),
                      sorted(v["colors"].items())) for v in api.layers.items.values()
@@ -3959,7 +3960,8 @@ def seen_of(model, api, stand):
             model.preview_line)
     if model.can_show():
         files = model.session.step("preprocess")["files"]
-        data, meta = FmriController._cache_read(Path(files[0]))
+        kept = window_model_rest.kept_result(files[0])
+        data, meta = kept.shown(), kept.meta
         data, affine = window_model._canonical(np.asarray(data), np.asarray(meta["affine"]))
         out["result"] = np.round(affine, 6).tolist(), np.round(data, 1).tobytes()
     return out
@@ -4433,13 +4435,8 @@ def as_stored(kept):
 
 def record_of(model):
     """(series, meta) of the result of step 2 in the cache."""
-    from pathlib import Path
-
-    from brkraw_fmri.viewer import FmriController
-
-    folder = Path(model._loaded.results[model.key]["folder"])
-    return FmriController._cache_read(
-        FmriController._cache_paths(folder, "series", "preprocessed")[0])
+    kept = window_model_rest.kept_result(model.session.step("preprocess")["files"][0])
+    return kept.shown(), kept.meta
 
 
 @pytest.mark.parametrize("space", ["subject_ras", "scanner", "raw"])
@@ -4474,8 +4471,8 @@ def test_label_signal_of_a_drawn_segment(opened, space):
     (line,) = [t for t in api.logged if "label signal" in t]
     assert "CSF 12 of 80" in line and "vein 15 of 15" in line and "segment" in line
     raw = series().astype(float)
-    np.testing.assert_allclose(csf["signal"], raw[8:10, 10:13, 3:5].mean(axis=(0, 1, 2)), rtol=1e-6)
-    np.testing.assert_allclose(vein["signal"], raw[drawn() == VEIN].mean(axis=0), rtol=1e-6)
+    np.testing.assert_allclose(csf["signal"], raw[8:10, 10:13, 3:5].mean(axis=(0, 1, 2)), rtol=1e-4)
+    np.testing.assert_allclose(vein["signal"], raw[drawn() == VEIN].mean(axis=0), rtol=1e-4)
     at = np.zeros(int(np.prod(data.shape[:3])), dtype=bool)
     at[csf["at"]] = True
     assert np.array_equal(window_model._regrid(at.reshape(data.shape[:3]), np.asarray(meta["affine"]),
@@ -4639,7 +4636,7 @@ def test_label_signal_of_the_atlas_of_step_one(opened, tmp_path, space):
     raw = series().astype(float)
     for row, voxels in zip(found["labels"], (raw[8:10, 10:13, 3:5].reshape(-1, raw.shape[3]),
                                              raw[drawn() == VEIN])):
-        np.testing.assert_allclose(row["signal"], voxels.mean(axis=0), rtol=1e-6)
+        np.testing.assert_allclose(row["signal"], voxels.mean(axis=0), rtol=1e-4)
 
 
 def test_the_choice_of_the_atlas_is_found_again(opened, tmp_path):
@@ -8431,15 +8428,17 @@ def test_choose_and_run_a_reversed_scan(opened, monkeypatch, tmp_path):
         calls.append((reco, threading.current_thread()))
         return series()[..., 0]
 
-    def correct(data, partner, axis, **kwargs):
+    def correct_file(source, out, partner, axis, *, skip=0, **kwargs):
+        from brkraw_fmri import held
+
         assert axis == 1 and kwargs["cancel"] is not None
-        assert data.shape == SHAPE + (VOLUMES,)
+        assert source.shape == SHAPE + (VOLUMES,)
         np.testing.assert_array_equal(partner(), api.turned(series()[..., 0] * 0.25 - 3.0)[0])
-        return SimpleNamespace(corrected=data.astype(np.float32), field=np.zeros(SHAPE),
-                               field_range=(-1.25, 0.3))
+        held._write_float(out, np.asarray(source)[..., skip:], source.affine, source.tr)
+        return np.zeros(SHAPE, dtype=np.float32), (-1.25, 0.3)
 
     study.avail[15].get_dataobj = read
-    monkeypatch.setattr(distortion, "correct", correct)
+    monkeypatch.setattr(distortion, "correct_file", correct_file)
     assert model.fields()["reversed_scan"] is None
     assert "reversed_scan" not in model.settings_mapping()
     assert model.set_field("reversed_scan", "15") == ""
@@ -8534,13 +8533,13 @@ def test_cancel_of_a_pair_does_not_publish_a_result(opened, monkeypatch):
     model._loaded.reversed_scans[model.key] = ((15, "EPI rest"),)
     entered = threading.Event()
 
-    def correct(data, partner, axis, *, cancel, progress):
+    def correct_file(source, out, partner, axis, *, skip, cancel, progress):
         progress("field", 0.25)
         entered.set()
         assert cancel.wait(10)
         raise Cancelled("correction")
 
-    monkeypatch.setattr(distortion, "correct", correct)
+    monkeypatch.setattr(distortion, "correct_file", correct_file)
     assert model.set_field("reversed_scan", "15") == ""
     model.run_preprocess()
     assert entered.wait(10), model.message2
@@ -8551,3 +8550,358 @@ def test_cancel_of_a_pair_does_not_publish_a_result(opened, monkeypatch):
     study.avail[15].get_affine = lambda *args, **kwargs: np.eye(4)
     done(model, model.run_preprocess)
     assert not model.can_show() and "grid" in model.message2.lower(), model.message2
+
+
+# -- step 2 and 3 from file to file ---------------------------------------------
+
+class OnlyVolumes:
+    """A series of the viewer that gives its volumes and refuses to be made as a whole."""
+
+    def __init__(self, data):
+        self._data, self.shape, self.ndim, self.dtype = data, data.shape, data.ndim, data.dtype
+        self.allowed, self.hook, self.asked = False, None, 0
+
+    def __getitem__(self, at):
+        assert isinstance(at, tuple) and len(at) == 2 and at[0] is Ellipsis, at
+        self.asked += 1
+        if self.hook is not None:
+            self.hook()
+        return np.array(self._data[at])
+
+    def __array__(self, dtype=None, copy=None):
+        assert self.allowed, "the whole series was made"
+        return np.array(self._data, dtype=dtype)
+
+
+def only_volumes(api, monkeypatch):
+    """The viewer hands out its series volume by volume only."""
+    data, affine = api.turned(api.data)
+    lazy = OnlyVolumes(data)
+    monkeypatch.setattr(api, "get_series", lambda: (lazy, affine))
+    return lazy
+
+
+def ready_two(model, mode):
+    go(model, "scan")
+    model.set_mode(mode)
+    if mode == "task":  # the scan is not locked without events
+        assert set_events_of(model, "1") == ""
+    go(model, "preprocess")
+
+
+def nifti_files(tmp_path):
+    """Every series file in the cache, and every file that was being written."""
+    return sorted(str(p) for p in (tmp_path / "cache").rglob("*")
+                  if p.is_file() and (p.suffix == ".nii" or p.name.startswith("tmp")))
+
+
+def scan_files(tmp_path):
+    return [p for p in nifti_files(tmp_path) if Path(p).name.startswith("scan-")]
+
+
+def allow_after_the_estimate(monkeypatch, lazy):
+    real = steps.realign_held_file
+
+    def estimate(*args, **kwargs):
+        made = real(*args, **kwargs)
+        lazy.allowed = True  # the report may read the array
+        return made
+
+    monkeypatch.setattr(steps, "realign_held_file", estimate)
+
+
+@pytest.mark.parametrize("mode", ["task", "rest"])
+def test_step_two_reads_a_series_by_its_volumes(opened, monkeypatch, tmp_path, mode):
+    """T1: nothing makes the whole series of the viewer."""
+    model, api, _ = opened
+    ready_two(model, mode)
+    lazy = only_volumes(api, monkeypatch)
+    done(model, model.run_preprocess)
+    assert model.can_show(), model.message2
+    assert lazy.asked >= 2 * VOLUMES and len(scan_files(tmp_path)) == 1
+
+
+def test_the_estimate_of_step_three_reads_a_series_by_its_volumes(opened, monkeypatch):
+    """T1 for step 3."""
+    model, api, _ = opened
+    ready_two(model, "rest")
+    lazy = only_volumes(api, monkeypatch)
+    allow_after_the_estimate(monkeypatch, lazy)
+    model.run_qc()
+    model.wait(60)
+    assert model.qc_report() is not None, (model.message3, model.status)
+    assert lazy.asked >= 2 * VOLUMES and model._loaded.moved is not None
+
+
+@pytest.mark.parametrize("changed", [0, VOLUMES // 2, VOLUMES - 1])
+def test_the_file_of_the_scan_is_used_again_or_written_anew(opened, tmp_path, changed):
+    """T2."""
+    model, api, _ = opened
+    go(model, "preprocess")
+    done(model, model.run_preprocess)
+    (first,) = scan_files(tmp_path)
+    written = Path(first).stat().st_mtime_ns
+    done(model, model.run_preprocess)
+    assert scan_files(tmp_path) == [first] and Path(first).stat().st_mtime_ns == written
+    api.data = api.data.copy()
+    api.data[12, 12, 4, changed] += 40.0
+    done(model, model.run_preprocess)
+    (second,) = scan_files(tmp_path)
+    assert second != first
+    api.look_at(15)
+    assert scan_files(tmp_path) == []
+    go(model, "preprocess")
+    done(model, model.run_preprocess)
+    (third,) = scan_files(tmp_path)
+    assert third not in (first, second)
+
+
+def test_step_two_takes_the_motion_of_step_three_and_keeps_its_file(opened, monkeypatch):
+    """T5."""
+    model, _api, _ = opened
+    ready_two(model, "rest")
+    calls, real_file = [], motion.realign_file
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return real_file(*args, **kwargs)
+
+    monkeypatch.setattr(motion, "realign_file", counted)
+    model.run_qc()
+    model.wait(60)
+    prior = model._loaded.moved["realigned"]
+    given, real = [], steps.preprocess_files
+
+    def spy(*args, **kwargs):
+        given.append(kwargs["prior"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(steps, "preprocess_files", spy)
+    done(model, model.run_preprocess)
+    assert model.can_show(), model.message2
+    assert given == [prior] and len(calls) == 1
+    assert Path(prior.series.path).is_file()
+
+
+@pytest.mark.parametrize("step", ["two", "three"])
+@pytest.mark.parametrize("how", ["cancel", "error"])
+def test_nothing_is_left_of_a_step_that_did_not_write_the_scan(opened, monkeypatch, tmp_path,
+                                                               step, how):
+    """T6."""
+    model, api, _ = opened
+    ready_two(model, "rest")
+    lazy = only_volumes(api, monkeypatch)
+    running, release = threading.Event(), threading.Event()
+
+    def hook():
+        if lazy.asked != VOLUMES + 3:  # in the second pass: the file is being written
+            return
+        running.set()
+        if how == "error":
+            lazy.allowed = True
+            raise OSError("disk")
+        assert release.wait(10)
+
+    lazy.hook = hook
+    model.run_preprocess() if step == "two" else model.run_qc()
+    assert running.wait(20)
+    if how == "cancel":
+        model.cancel()
+    release.set()
+    model.wait(60)
+    for thread in model._threads:
+        thread.join(10)
+    assert nifti_files(tmp_path) == []
+
+
+def test_close_leaves_no_file_of_the_scan_or_of_a_result(opened, tmp_path):
+    """T7."""
+    model, _api, _ = opened
+    ready_two(model, "rest")
+    model.run_qc()
+    model.wait(60)
+    done(model, model.run_preprocess)
+    assert scan_files(tmp_path) and len(nifti_files(tmp_path)) > 2
+    model.close()
+    assert nifti_files(tmp_path) == []
+
+
+def test_a_removal_that_fails_is_made_up_for(opened, monkeypatch, tmp_path):
+    """T7."""
+    model, api, _ = opened
+    go(model, "preprocess")
+    done(model, model.run_preprocess)
+    (scan,) = scan_files(tmp_path)
+    real, failed = os.unlink, []
+
+    def once(path, *args, **kwargs):
+        if str(path) == scan and not failed:
+            failed.append(path)
+            raise PermissionError(path)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", once)
+    api.look_at(15)
+    model.wait()
+    assert failed
+    model._cache.remove(str(tmp_path / "nothing"))  # the next removal
+    assert not Path(scan).exists()
+
+
+def test_another_scan_during_a_run_removes_the_file_after_it(opened, monkeypatch, tmp_path):
+    """T7."""
+    model, api, _ = opened
+    go(model, "preprocess")
+    running, release = threading.Event(), threading.Event()
+    real = steps.preprocess_files
+
+    def slow(*args, **kwargs):
+        running.set()
+        assert release.wait(10)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(steps, "preprocess_files", slow)
+    first = model.session
+    model.run_preprocess()
+    assert running.wait(20)
+    (scan,) = scan_files(tmp_path)
+    api.look_at(15)
+    assert Path(scan).is_file()
+    release.set()
+    model.wait(60)
+    assert first.state("preprocess") != "not done" and not Path(scan).exists()
+
+
+def test_the_log_tells_what_step_two_keeps(opened, monkeypatch):
+    """T8."""
+    model, api, _ = opened
+    go(model, "preprocess")
+    done(model, model.run_preprocess)
+    files = model.session.step("preprocess")["files"]
+    assert sum("files of step 2 kept in the cache" in text for text in api.logged) == 1
+    real = os.path.getsize
+    with monkeypatch.context() as patch:
+        patch.setattr(os.path, "getsize", lambda path: real(path) * 10 ** 5)
+        size = sum(os.path.getsize(path) for path in files)
+        total = size + os.path.getsize(model._scan_file.path)
+        model._log_kept(model._loaded, model.key, files)
+    assert api.logged[-1] == (
+        "fMRI, %s: %d files of step 2 kept in the cache, %.1f GB (%.1f GB with the scan)"
+        % (model._loaded.labels[model.key], len(files), size / 1e9, total / 1e9))
+
+
+@pytest.mark.parametrize("mode", ["task", "rest"])
+def test_the_kept_files_are_read_without_a_copy(opened, monkeypatch, mode):
+    """T3."""
+    model, api, _ = opened
+    ready_two(model, mode)
+    assert model.set_field("normalize", "percent") == ""
+    done(model, model.run_preprocess)
+    assert model.can_show(), model.message2
+    files = model.session.step("preprocess")["files"]
+    shown = Path(files[0])
+    meta = json.loads(shown.with_suffix(".json").read_text())
+    assert meta["form"] == "float32" and str(shown.with_suffix(".json")) in files
+    assert shown.name == meta["files"]["cleaned" if mode == "rest" else "series"]
+    assert {str(shown.with_name(name)) for name in meta["files"].values()} < set(files)
+    assert all(Path(name).is_file() for name in files)
+    assert ("more" in meta) == (mode == "rest")
+
+    def mapped(array, role):
+        whole = np.asarray(Held.open(shown.with_name(meta["files"][role])))
+        assert isinstance(array, np.memmap) and not array.flags.writeable, role
+        assert np.array_equal(array, whole, equal_nan=True), role
+
+    kept = window_model_rest.kept_result(files[0])
+    assert set(kept.names) == set(meta["files"])
+    for role in kept.names:
+        mapped(kept.series(role), role)
+    mapped(kept.shown(), "cleaned" if mode == "rest" else "series")
+    mapped(window_model_rest.shown_series(files[0]), "cleaned" if mode == "rest" else "normalized")
+    if mode == "task":
+        mapped(window_model_analysis.read_preprocessed(files[0])[0].series, "series")
+    else:
+        made, _affine = window_model_rest.read_rest(files[0])
+        mapped(made.series, "series")
+        mapped(made.cleaned, "cleaned")
+        mapped(made.unsmoothed, "unsmoothed" if "unsmoothed" in meta["files"] else "series")
+    seen, real = [], api.show_derived
+
+    def show(data, affine, **more):
+        seen.append(data)
+        real(data, affine, **more)
+
+    monkeypatch.setattr(api, "show_derived", show)
+    model.show_result()
+    mapped(seen[-1], "cleaned" if mode == "rest" else "normalized")
+
+
+@pytest.mark.parametrize("mode", ["task", "rest"])
+def test_a_result_of_the_earlier_form_is_still_read(tmp_path, mode):
+    """T4."""
+    from test_window_rest import write_series
+
+    from brkraw_fmri.viewer import FmriController
+
+    data = series()
+    made = steps.preprocess(data, AFFINE, steps.PreprocessSettings(mode, 2.0, normalize="percent"),
+                            keep_unsmoothed=mode == "rest")
+    meta = {"record": made.record}
+    shown = made.series if mode == "task" else made.cleaned
+    if mode == "rest":
+        meta["more"] = ["cleaned", "series", "unsmoothed"]
+        for name in meta["more"]:
+            write_series(str(tmp_path / ("rest_" + name)), getattr(made, name))
+    else:
+        write_series(str(tmp_path / "task_normalized"), made.normalized)
+    FmriController._cache_write(tmp_path, "series", "preprocessed", shown, AFFINE, 2.0, meta)
+    file = str(FmriController._cache_paths(tmp_path, "series", "preprocessed")[0])
+    limit = 1e-3 * float(np.abs(data).max())
+    if mode == "task":
+        found, affine = window_model_analysis.read_preprocessed(file)
+        np.testing.assert_allclose(found.series, made.series, atol=limit)
+        normalized = made.normalized
+    else:
+        found, affine = window_model_rest.read_rest(file)
+        for name in ("series", "cleaned", "unsmoothed"):
+            np.testing.assert_allclose(getattr(found, name), getattr(made, name), atol=limit)
+        normalized = made.cleaned
+    assert np.allclose(affine, AFFINE)
+    np.testing.assert_allclose(window_model_rest.shown_series(file), normalized, atol=limit)
+    assert window_model_rest.kept_result(file).shown().shape == shown.shape
+    assert window_model_output._series_files("sub-a", {"file": file, "facts": {}})
+    known = window_model_quality._step_two_motion(
+        file, made.record["shape"], AFFINE, 0, made.record["settings"]["motion_reference"])
+    np.testing.assert_allclose(known, made.motion)
+    path = Path(file).with_suffix(".json")
+    path.write_text(json.dumps(dict(json.loads(path.read_text()), form="other")))
+    with pytest.raises(ValueError, match="this version cannot read"):
+        window_model_rest.kept_result(file)
+
+
+def test_the_window_shows_a_result_of_the_earlier_form(opened, monkeypatch, tmp_path):
+    """T4: the result and the motion corrected series."""
+    from brkraw_fmri.viewer import FmriController
+
+    model, api, _ = opened
+    go(model, "preprocess")
+    done(model, model.run_preprocess)
+    kept = window_model_rest.kept_result(model.session.step("preprocess")["files"][0])
+    folder = tmp_path / "earlier"
+    FmriController._cache_write(
+        folder, "series", "preprocessed", np.asarray(kept.shown()), np.asarray(kept.meta["affine"]),
+        kept.meta["tr"], {"record": kept.meta["record"]})
+    old = str(FmriController._cache_paths(folder, "series", "preprocessed")[0])
+    real = model.session.step
+
+    def step(name):
+        found = real(name)
+        return dict(found, files=[old]) if name == "preprocess" else found
+
+    monkeypatch.setattr(model.session, "step", step)
+    model.show_result()
+    assert api.derived_name == "Preprocessed" and model.message2 == ""
+    model.close_result()
+    model.show_motion()
+    model.wait(60)
+    assert api.derived_name == window_model._MOVED, model.message2

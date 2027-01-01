@@ -16,6 +16,7 @@ from test_window_model import FakeApp
 from test_window_steps import go
 
 from brkraw_fmri import Cancelled, analysis, motion, quality_pdf, steps, window_model_quality
+from brkraw_fmri.held import Held
 from brkraw_fmri.window_model_quality import AFTER, BEFORE
 
 try:
@@ -147,14 +148,20 @@ def test_before_and_after(user, mode):  # noqa: F811
         if stage == BEFORE:
             assert np.allclose(report.curves["motion"], hand["motion_fd"].value["fd"], atol=1e-4)
             continue
-        assert np.allclose(report.curves["motion"], hand["motion_fd"].value["fd"], atol=1e-6)
+        # estimated from the file of the scan: the limit of the displacement is 0.002 voxel
+        assert np.allclose(report.curves["motion"], hand["motion_fd"].value["fd"],
+                           atol=2e-3 * float(np.min(viewer.made.voxel)))
         assert viewer.made.truth.jump - LEFT_OUT in report.curves["motion_marked"]
         assert found["gcor"].value == pytest.approx(hand["gcor"].value, rel=0.02)
         assert found["motion_share_left"].value == hand["motion_share_left"].value
         if mode == "task":
             for key, name in (("motion_with_stimulus", "largest_abs_r"),
                               ("stimulus_timing", "kept")):
-                assert found[key].value[name] == pytest.approx(hand[key].value[name], abs=1e-6), key
+                # with motion estimated, A7 of rust-prep3a-reqs.md: a number of the record that
+                # follows from it within 2e-3 absolute; the events alone give "kept" exactly
+                limit = 2e-3 if key == "motion_with_stimulus" else 1e-6
+                assert found[key].value[name] == pytest.approx(hand[key].value[name],
+                                                               abs=limit), key
             assert found["volumes_lost"].value == hand["volumes_lost"].value
 
 
@@ -579,14 +586,14 @@ ONLY = "Motion is shown only; this report uses the images without correction."
 
 
 def counted(monkeypatch):
-    """One entry for every call of ``motion.realign``."""
-    calls, real = [], motion.realign
+    """One entry for every call of ``motion.realign_file``."""
+    calls, real = [], motion.realign_file
 
     def realign(*args, **kwargs):
         calls.append(1)
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(motion, "realign", realign)
+    monkeypatch.setattr(motion, "realign_file", realign)
     return calls
 
 
@@ -642,7 +649,7 @@ def test_the_motion_is_shown_and_no_image_is_corrected(user, monkeypatch):  # no
         def fails(*args, **kwargs):
             raise ValueError("no motion here")
 
-        patch.setattr(motion, "realign", fails)
+        patch.setattr(motion, "realign_file", fails)
         plain = original(model)
     rows = {title: text for title, text, _level in plain.rows()}
     assert rows["FD"] == "not computed: the motion could not be estimated (no motion here)"
@@ -709,7 +716,7 @@ def test_cancel_while_the_motion_is_estimated(user, monkeypatch):  # noqa: F811
             time.sleep(0.01)
         raise Cancelled("realign")
 
-    monkeypatch.setattr(motion, "realign", asks)
+    monkeypatch.setattr(motion, "realign_file", asks)
     model.run_qc()
     assert running.wait(20) and "Estimating motion" in model.busy
     model.cancel()
@@ -720,15 +727,17 @@ def test_cancel_while_the_motion_is_estimated(user, monkeypatch):  # noqa: F811
 
 
 def result_of_step_two(model):
-    """(arrays by file name, record) of the result of step 2."""
-    files = [Path(f) for f in model.session.step("preprocess")["files"]]
-    arrays = {f.name: np.load(str(f)) for f in files if f.suffix == ".npy"}
-    return arrays, json.loads(files[0].with_suffix(".json").read_text())["record"]
+    """(arrays by role, record) of the result of step 2: the role is what its JSON says a file is."""
+    shown = Path(model.session.step("preprocess")["files"][0])
+    about = json.loads(shown.with_suffix(".json").read_text())
+    arrays = {role: np.asarray(Held.open(shown.with_name(name)))
+              for role, name in about["files"].items()}
+    return arrays, about["record"]
 
 
 @pytest.mark.parametrize("smooth", [True, False])
 def test_step_two_takes_the_kept_series(user, monkeypatch, smooth):  # noqa: F811
-    model, _viewer = begin(user, "rest")
+    model, viewer = begin(user, "rest")
     calls = counted(monkeypatch)
     assert model.motion_done() == ""
     original(model)
@@ -746,8 +755,10 @@ def test_step_two_takes_the_kept_series(user, monkeypatch, smooth):  # noqa: F81
     again, from_start = result_of_step_two(model)
     assert "motion_made_in" not in from_start and record == from_start
     assert arrays and set(arrays) == set(again)
+    # the kept motion comes from an estimate in the number form of the cache (B8)
+    limit = 2e-4 * float(np.mean(viewer.made.data()[viewer.made.mask]))
     for name, value in arrays.items():
-        assert np.array_equal(value, again[name], equal_nan=True), name
+        assert np.allclose(value, again[name], rtol=0, atol=limit, equal_nan=True), name
     assert np.array_equal(taken, model._loaded.results[model.key]["motion"])
 
 

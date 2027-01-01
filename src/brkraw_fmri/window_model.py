@@ -19,7 +19,9 @@ import tempfile
 import textwrap
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field, replace
+from threading import Lock, RLock
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -44,7 +46,7 @@ from .window_model_analysis import (
 )
 from .window_model_output import StepOutput, study_subject
 from .window_model_quality import StepQuality
-from .window_model_rest import StepRest, shown_series, write_more, write_normalized
+from .window_model_rest import StepRest, kept_result, shown_series
 
 logger = logging.getLogger(__name__)
 
@@ -649,9 +651,68 @@ def _cache_root() -> str:
         return os.path.join(tempfile.gettempdir(), "brkraw-fmri")
 
 
-def _drop_run(folder: str) -> None:
-    """Remove the files of a run that is not, or no longer, the result of a step."""
-    shutil.rmtree(folder, ignore_errors=True)
+class _CacheFiles:
+    """What of the window's cache has to go. Nothing goes while a thread of the window works, which
+    may read it; what cannot be removed (a mapped file that is open, on Windows) is noted and tried
+    again at the next removal and when the window is closed."""
+
+    def __init__(self) -> None:
+        self._lock = RLock()
+        self._left: Dict[str, None] = {}  # in the order they were given
+        self._busy = 0
+
+    def enter(self) -> None:
+        with self._lock:
+            self._busy += 1
+
+    def leave(self) -> None:
+        with self._lock:
+            self._busy -= 1
+        self.flush()
+
+    def remove(self, path: Any) -> None:
+        """Remove the file or folder ``path``, now or when no thread works."""
+        with self._lock:
+            self._left[os.fspath(path)] = None
+        self.flush()
+
+    def flush(self) -> None:
+        with self._lock:
+            if self._busy:
+                return
+            for path in list(self._left):
+                try:
+                    if os.path.isdir(path):
+                        shutil.rmtree(path)
+                    else:
+                        os.unlink(path)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    logger.warning("%s could not be removed yet", path, exc_info=True)
+                    continue
+                del self._left[path]
+
+
+@dataclass(eq=False)
+class _ScanFile:
+    """The one file of the shown scan in the cache, which steps 2 and 3 read."""
+
+    ident: Tuple[Any, str]  # study and scan
+    shape: Tuple[int, ...]
+    affine: np.ndarray
+    path: str
+
+
+def _holds_volumes(path: str, series: Any) -> bool:
+    """Whether the first, middle and last volume of the float32 file ``path`` are those of
+    ``series``."""
+    from .held import Held
+
+    held = Held.open(path)
+    n = held.shape[3]
+    return all(np.array_equal(np.asarray(series[..., t], dtype=np.float32), held.volume(t),
+                              equal_nan=True) for t in sorted({0, n // 2, n - 1}))
 
 
 def _canonical(data: np.ndarray, affine: np.ndarray,
@@ -1321,7 +1382,7 @@ class _PositionPart:
                      loaded.means, loaded.quality, loaded.qc_chosen,
                      loaded.qc_saved, loaded.motion_found):
             kept.clear()
-        loaded.moved = None
+        self._drop_scan_files(loaded)
         for key, vals in loaded.vals.items():
             if vals.pop("labels", None) is not None:
                 vals.setdefault("pre", {})["label_signal"] = False
@@ -1758,7 +1819,7 @@ class _StepOne:
                         self.shown_result() or self.shown_motion()):
                     self.api.close_derived()
                 session.drop("preprocess")
-                _drop_run(folder)
+                self._cache.remove(folder)
             for slot, step in SESSION_STEP.items():
                 if key in getattr(loaded, slot) and not steps.holds(key, slot):
                     del getattr(loaded, slot)[key]
@@ -1910,7 +1971,7 @@ class _StepOne:
             self.on_change()
             return why
         if step == "scan":
-            loaded.moved = None
+            self._drop_scan_files(loaded)
         self._clear_lines()
         self._follow_lock(loaded)
         self.open_part = _PART_OF["mask" if step in ("mask", "atlas", "align") else step]
@@ -4495,12 +4556,14 @@ class _StepTwo:
         species = self.species
         move_mask = bool(mapping.get("reversed_scan")) and self._same_image()
         number = loaded.numbers.get(key)
+        given, ident, turn = [series], (loaded.key, key), self._scan_turn
+        del series  # the thread lets go of it once the scan lies in its file
 
         def work(stop: threading.Event, report: Any) -> Any:
-            from . import Cancelled, steps
-            from .viewer import FmriController
+            from . import Cancelled, steps, window_model_rest
 
-            data = np.asarray(series)
+            scan = self._scan_held(ident, turn, given.pop(), affine, tr, report, stop)
+            shape = scan.shape[:3]
             pair = {}
             if mapping.get("reversed_scan"):
                 report("Reading the reversed scan", 0.0)
@@ -4509,47 +4572,48 @@ class _StepTwo:
                 if loaded.key[0] != "bruker" or number is None:
                     raise ValueError("Choose a Bruker EPI scan for distortion correction.")
                 pair = _reversed_input(loaded.key[1], number, mapping["reversed_scan"],
-                                       position, data.shape[:3], affine)
+                                       position, shape, affine)
                 pair["move_mask"] = move_mask
             mask = None
             if master is not None:
-                mask = steps.place_mask(master.mask, master.affine, data.shape[:3], affine,
+                mask = steps.place_mask(master.mask, master.affine, shape, affine,
                                         scan_to_anatomy=s2a, cancel=stop).mask
-            result = steps.preprocess(data, affine, steps.PreprocessSettings.from_mapping(mapping),
-                                      mask=mask, motion_params=params, progress=report,
-                                      cancel=stop, cycle=cycle, keep_unsmoothed=not task_mode,
-                                      prior=prior, species=species, **pair,
-                                      **({"labels": _regrid(labels["data"], labels["affine"],
-                                                            data.shape[:3], affine)}
-                                         if labels else {}))
-            if stop.is_set():
-                raise Cancelled("preprocess")
-            from pathlib import Path
-
-            out = result.series if task_mode else result.cleaned
-            meta: Dict[str, Any] = dict(about, record=result.record)
-            more: List[str] = []
             try:
+                os.makedirs(folder, exist_ok=True)
+                result = steps.preprocess_files(
+                    scan, affine, steps.PreprocessSettings.from_mapping(mapping), folder,
+                    mask=mask, motion_params=params, progress=report, cancel=stop, cycle=cycle,
+                    keep_unsmoothed=not task_mode, prior=prior, species=species, **pair,
+                    **({"labels": _regrid(labels["data"], labels["affine"], shape, affine)}
+                       if labels else {}))
+                if stop.is_set():
+                    raise Cancelled("preprocess")
+                meta: Dict[str, Any] = dict(about, record=result.record)
+                made = {"series": result.series.filename, "cleaned": result.cleaned.filename}
                 if not task_mode:  # the resting-state step reads more than the shown series
-                    meta["more"], more = write_more(folder, result)
-                if result.normalized is not None:  # the task model reads the shown file
-                    more += write_normalized(folder, result.normalized)
-                FmriController._cache_write(Path(folder), "series", "preprocessed", out, affine,
-                                            tr, meta)
+                    meta["more"] = ["cleaned", "series"]
+                    if result.unsmoothed is not None and result.unsmoothed is not result.series:
+                        made["unsmoothed"] = result.unsmoothed.filename
+                        meta["more"].append("unsmoothed")
+                if result.normalized is not None:
+                    made["normalized"] = result.normalized.filename
+                # by the folder of the run, not by the resolved path of a mapped array
+                made = {role: os.path.join(folder, os.path.basename(name))
+                        for role, name in made.items()}
+                files = window_model_rest.write_kept(made, affine, tr, meta)
                 if stop.is_set():  # canceled while it wrote
                     raise Cancelled("preprocess")
             except BaseException:
-                _drop_run(folder)
+                self._cache.remove(folder)
                 raise
-            files = FmriController._cache_paths(Path(folder), "series", "preprocessed")
-            return result, [str(f) for f in files] + more
+            return result, files
 
         def done(result: Any, error: Optional[BaseException]) -> None:
             # nothing it was made from can have changed, whichever scan is shown now
             if error is not None:
                 session.fail(token, whole(reason(error)))
                 loaded.steps.cancel(run)
-                _drop_run(folder)
+                self._cache.remove(folder)
                 self._say2(loaded, key, said("Preprocessing failed: %s", error))
                 return
             made, files = result
@@ -4558,7 +4622,7 @@ class _StepTwo:
             why = outcome.reason or loaded.steps.finish(
                 run, {"files": files, "dof": int(made.dof_left)}, look=bool(made.warnings))
             if why:
-                _drop_run(folder)
+                self._cache.remove(folder)
                 self._tell(loaded, said("The result was not taken: %s", why))
                 return
             earlier = loaded.results.get(key)
@@ -4568,14 +4632,15 @@ class _StepTwo:
                 "columns": made.record.get("label_signal", {}).get("model_columns", ())}, position)
             self._log_labels(loaded, key, made.record)
             if earlier is not None:
-                _drop_run(earlier["folder"])
+                self._cache.remove(earlier["folder"])
+            self._log_kept(loaded, key, files)
             self._follow_lock(loaded)
             self.changed()
 
         def canceled() -> None:
             session.cancel(token)
             loaded.steps.cancel(run)
-            _drop_run(folder)  # a run that still writes removes its files itself
+            self._cache.remove(folder)  # once the thread that writes it has ended
 
         if not self.task("Preprocessing...", work, done, canceled):
             canceled()
@@ -4617,15 +4682,11 @@ class _StepTwo:
     def show_result(self) -> None:
         if not self.can_show() or not self._shown_is(self.key):
             return
-        from .viewer import FmriController
-
         try:
             files = self.session.step("preprocess")["files"]
-            from pathlib import Path
-
-            data, meta = FmriController._cache_read(Path(files[0]))
-            normalized = shown_series(files[0])
-            data = data if normalized is None else normalized
+            kept = kept_result(files[0])
+            meta, normalized = kept.meta, shown_series(files[0])
+            data = kept.shown() if normalized is None else normalized
             turn = self._orient(self.key)[0]
             self._in_force(self._loaded.results[self.key], self.api.show_derived, data,
                            turn @ np.asarray(meta["affine"]), name="Preprocessed",
@@ -4674,16 +4735,14 @@ class _StepTwo:
             return
 
         def work(stop: threading.Event, report: Any) -> Any:
-            from pathlib import Path
-
             from . import steps
             from .window_model_quality import _on_grid
 
             # on the grid of the run, whose parameters they are
-            meta = json.loads(Path(file).with_suffix(".json").read_text())
+            kept = kept_result(file)
+            meta = kept.meta
             place = np.asarray(meta["affine"], dtype=float)
-            data = _on_grid(np.asarray(series), affine,
-                            np.load(file, mmap_mode="r").shape[:3], place)
+            data = _on_grid(np.asarray(series), affine, tuple(meta["shape"][:3]), place)
             settings = steps.PreprocessSettings.from_mapping(meta["record"]["settings"])
             if settings.reversed_scan:
                 pair = _reversed_input(loaded.key[1], number, settings.reversed_scan,
@@ -5219,6 +5278,10 @@ class FmriModel(_PositionPart, _StepOne, _StepTwo, StepQuality, FourShared, Step
         self._studies: Dict[Tuple[str, str], _Loaded] = {}  # all that were opened, with their work
         self._jobs: List[_Job] = []
         self._threads: List[threading.Thread] = []
+        self._cache = _CacheFiles()
+        self._scan_file: Optional[_ScanFile] = None  # of the shown scan
+        self._scan_turn = 0  # counts the times it stopped being that of the shown scan
+        self._scan_lock = Lock()
         self._queue: "queue.Queue[Tuple[_Job, Any, Optional[BaseException]]]" = queue.Queue()
         self._tokens: List[int] = []
         self._closed = False
@@ -5299,6 +5362,85 @@ class FmriModel(_PositionPart, _StepOne, _StepTwo, StepQuality, FourShared, Step
             if job.on_cancel is not None:
                 job.on_cancel()
         self._jobs = []
+        self._drop_scan_files()
+        for loaded in [self._before, *self._studies.values()]:
+            self._forget_moved(loaded)
+            for result in loaded.results.values():
+                self._cache.remove(result["folder"])
+        self._cache.flush()  # what could not be removed before
+
+    # -- the files of the shown scan -------------------------------------------
+
+    def _forget_moved(self, loaded: "_Loaded") -> None:
+        """Drop the motion correction that step 3 made, and its file."""
+        kept, loaded.moved = loaded.moved, None
+        path = None if kept is None else getattr(kept["realigned"].series, "path", None)
+        if path is not None:
+            self._cache.remove(path)
+
+    def _drop_scan_files(self, loaded: Optional["_Loaded"] = None) -> None:
+        """The file of the scan and the motion correction of ``loaded`` are no longer those of the
+        shown scan."""
+        with self._scan_lock:
+            self._scan_turn += 1
+            kept, self._scan_file = self._scan_file, None
+        if kept is not None:
+            self._cache.remove(kept.path)
+        if loaded is not None:
+            self._forget_moved(loaded)
+
+    def _scan_held(self, ident: Tuple[Any, str], turn: int, series: Any, affine: np.ndarray,
+                   tr: float, progress: Any, stop: threading.Event) -> Any:
+        """The series of the scan as a ``held.Held`` of the cache; called in the thread of a step.
+
+        The file is used again when scan, shape, affine and three volumes are the same, else it is
+        written volume by volume. ``turn``: ``_scan_turn`` when the step began. It is float32:
+        one int16 step for all voxels would change the results of weak voxels.
+        """
+        from .held import Held
+
+        shape = tuple(int(n) for n in series.shape)
+        affine = np.array(affine, dtype=float)
+        with self._scan_lock:
+            kept = self._scan_file
+        if (kept is not None and kept.ident == ident and kept.shape == shape
+                and np.allclose(kept.affine, affine, atol=1e-5) and os.path.isfile(kept.path)
+                and _holds_volumes(kept.path, series)):
+            return Held.open(kept.path)
+        folder = os.path.join(_cache_root(), ident[1])
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "scan-%s.nii" % uuid.uuid4().hex)
+        made = Held.write(path, series, affine, tr, progress=progress, cancel=stop,
+                          floating=True)
+        with self._scan_lock:
+            current = turn == self._scan_turn
+            if current:
+                kept, self._scan_file = self._scan_file, _ScanFile(ident, shape, affine, path)
+        if not current:
+            self._cache.remove(path)  # after the step that reads it
+        elif kept is not None:
+            self._cache.remove(kept.path)
+        return made
+
+    def _log_kept(self, loaded: "_Loaded", key: str, files: Sequence[str]) -> None:
+        """One line in the Log: how much a run of step 2 keeps in the cache."""
+        size = sum(os.path.getsize(f) for f in files if os.path.isfile(f))
+        others = []
+        kept = self._scan_file
+        if kept is not None and kept.ident == (loaded.key, key):
+            others.append(kept.path)
+        if loaded.moved is not None and loaded.moved["signature"][0] == key:
+            others.append(getattr(loaded.moved["realigned"].series, "path", None))
+        others = [path for path in others if path is not None and os.path.isfile(path)]
+        text = "fMRI, %s: %d files of step 2 kept in the cache, %.1f GB" % (
+            loaded.labels[key], len(files), size / 1e9)
+        if others:
+            text += " (%.1f GB with the scan)" % (
+                (size + sum(os.path.getsize(path) for path in others)) / 1e9)
+        try:
+            self.api.log(text)
+        except Exception:  # noqa: BLE001 - a viewer without a Log
+            logger.info("%s", text)
 
     def _on_crosshair(self, **_payload: Any) -> None:
         def moved() -> None:
@@ -5395,7 +5537,7 @@ class FmriModel(_PositionPart, _StepOne, _StepTwo, StepQuality, FourShared, Step
             if former is not None:
                 loaded.species, loaded.open_part = former.species, former.open_part
         if self._loaded is not None and self._loaded is not loaded:
-            self._loaded.moved = None  # another scan is shown
+            self._drop_scan_files(self._loaded)  # another scan is shown
         loaded.preview_made = None  # the crosshair or the space can be another one now
         if loaded.viewer_read is not None:  # the viewer opened the study anew
             loaded.viewer_read = (None, None)
@@ -5498,8 +5640,10 @@ class FmriModel(_PositionPart, _StepOne, _StepTwo, StepQuality, FourShared, Step
         previous = loaded.study.current
         session = loaded.study.select(key)
         if loaded.moved is not None and loaded.moved["signature"][0] != key:
-            loaded.moved = None
+            self._forget_moved(loaded)
         if previous is not session:
+            if previous is not None:
+                self._drop_scan_files(loaded)  # another scan is shown
             self._end_hand()
             self.message1 = self._draw_error = self.message2 = self.message4 = ""
             self.message3 = ""
@@ -5527,13 +5671,19 @@ class FmriModel(_PositionPart, _StepOne, _StepTwo, StepQuality, FourShared, Step
         """Run ``work(stop)`` in a thread; :meth:`pump` calls ``done(result, error)``."""
         job = _Job(text, loaded, threading.Event(), done)
         self._jobs.append(job)
+        cache = self._cache
+        cache.enter()  # what the thread reads stays until it has ended
 
         def target() -> None:
+            out = None
             try:
-                self._queue.put((job, work(job.stop), None))
+                out = job, work(job.stop), None
             except Exception as exc:  # noqa: BLE001 - shown in the status line
                 logger.warning("%s %s", text, exc, exc_info=True)
-                self._queue.put((job, None, exc))
+                out = job, None, exc
+            finally:
+                cache.leave()
+            self._queue.put(out)
 
         thread = threading.Thread(target=target, daemon=True)
         self._threads = [t for t in self._threads if t.is_alive()] + [thread]

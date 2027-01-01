@@ -1,13 +1,29 @@
 # Release v0.2.0
 
-Release candidate for 0.2.0. The default motion correction is still the built-in numpy code. The averages of
-`brkraw fmri average` can differ from 0.1.0, see Changed.
+Release candidate for 0.2.0. Smoothing, EPI distortion correction and the file-to-file preprocessing of the
+library, which steps 2 and 3 of the fMRI window use, run in Rust. The distortion correction needs the compiled
+Rust code. `--motion-correct` on the command line is numpy. The averages of `brkraw fmri average` can differ from 0.1.0, see
+Changed.
 
 ## Added
 
-- Smoothing in Rust, inside the package: `pip install brkraw-fmri` brings it on Windows (64-bit Intel/AMD), macOS
-  and Linux (x86_64, aarch64). Anywhere else, and in an install from the source without Rust, numpy smooths,
-  with the same values. How to build it and how to see which one runs: `docs/index.md`, Rust or numpy.
+- Rust code inside the package: `pip install brkraw-fmri` brings it on Windows (64-bit Intel/AMD), macOS and
+  Linux (x86_64, aarch64), and nothing has to be compiled. Smoothing, EPI distortion correction and, from file to
+  file, motion correction, smoothing, cleaning, normalization, time statistics and region signals run in Rust.
+  Without the compiled file numpy does the work, except the distortion correction, which does not run. An install
+  from the source never compiles by itself: run `python scripts/build_accel.py` first, then `pip install -e .`.
+  Smoothing in memory gives equal values in both; other steps are compared within tolerances, see
+  `docs/index.md`, Rust or numpy.
+- EPI distortion correction with a reversed blip pair: `brkraw fmri distortion` and step 2 of the fMRI window.
+  It needs the compiled Rust code.
+- Preprocessing from file to file with little memory: `steps.preprocess_files` in the Python library, used by
+  step 2 of the fMRI window; step 3 estimates motion from file to file too. With the compiled file these run in
+  Rust, without it in numpy. Without the compiled file, the model and the normalization still read the whole series.
+- The fMRI window keeps its working files as float32 in the brkraw cache, under `<brkraw cache>/fmri/`: a copy
+  of the shown scan and the motion correction of step 3 in the folder of the scan, and the series of step 2 in the
+  run folder (preprocessed and cleaned, and where asked for unsmoothed and normalized). Each file takes
+  voxels x volumes x 4 bytes per scan (the volumes left out are not in the motion correction or the series of
+  step 2). The Log of the viewer says how much a run of step 2 keeps.
 - The brain mask can be edited in the viewer: **Edit** in step 1 of the fMRI window, paint with the viewer's
   Segment tool, then **Use** or **Cancel**. Use makes the painted voxels the mask, and the later steps are open
   again; Cancel leaves mask, steps and results as they were.

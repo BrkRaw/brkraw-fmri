@@ -304,7 +304,8 @@ def test_3d_scan_refused(tmp_path):
 
 
 def test_roi_and_label_series(tmp_path):
-    import brkraw_viewer.core.roi  # noqa: F401  (viewer 0.6.1; no skip)
+    pytest.importorskip("brkraw_viewer", reason="brkraw_viewer is not installed")
+    import brkraw_viewer.core.roi  # noqa: F401  (viewer 0.6.1; an older viewer fails here)
     app = FakeApp(tmp_path)
 
     class Rois:
@@ -1499,6 +1500,7 @@ def test_label_choices_use_names_else_placeholders(tmp_path):
 
 
 def test_roi_choices_and_time_plot_of_a_chosen_roi(tmp_path):
+    pytest.importorskip("brkraw_viewer", reason="brkraw_viewer is not installed")
     ctl = _stim_ctl(tmp_path)
     ctl.run_glm({})
     ctl.wait()

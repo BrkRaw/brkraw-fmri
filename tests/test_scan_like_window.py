@@ -8,7 +8,6 @@ What reaches steps.preprocess is compared with a call made by hand from the know
 import itertools
 import os
 from dataclasses import replace
-from pathlib import Path
 from types import SimpleNamespace
 
 import nibabel as nib
@@ -239,6 +238,7 @@ class Bench:
 
         self.world, self.calls = World(folder, small), []
         world, real = self.world, steps.preprocess
+        real_files = steps.preprocess_files
         monkeypatch.setattr(brkraw, "load", world.load)
         monkeypatch.setattr(window_model, "_cache_root", lambda: str(folder / "cache"))
         monkeypatch.setattr(niseg, "available", lambda: (True, ""))
@@ -250,13 +250,13 @@ class Bench:
             for s in world.written])
         monkeypatch.setattr(templates, "chosen", world.chosen)
 
-        def spy(data, affine, settings, **more):
-            out = real(data, affine, settings, **more)
-            self.calls.append((np.asarray(data), np.array(affine), settings, more, out))
+        def spy(source, affine, settings, folder, **more):
+            out = real_files(source, affine, settings, folder, **more)
+            self.calls.append((np.asarray(source), np.array(affine), settings, more, out))
             return out
 
         self.real = real
-        monkeypatch.setattr(steps, "preprocess", spy)
+        monkeypatch.setattr(steps, "preprocess_files", spy)
         self.api = MadeAPI(world, "mouse", 5 if small else 8)
         self.model = FmriModel(FakeApp(self.api))
         self.model.attach()
@@ -323,7 +323,9 @@ class Bench:
         given, place, settings, more, result = self.calls[-1]
         data, affine = turned(given, place, "subject_ras")
         assert np.allclose(affine, made.affine, atol=1e-9)
-        assert np.allclose(data, made.data(), rtol=0, atol=1e-2 * made.slope)
+        # the file of the scan has the number form of the cache (B8)
+        limit = 2e-4 * float(np.mean(made.data()[made.mask]))
+        assert np.allclose(data, made.data(), rtol=0, atol=limit)
         shown = settings.as_dict()
         if wanted.slice_times is not None:  # in the voxel order of the made scan
             axis = shown["slice_axis"]
@@ -343,10 +345,11 @@ class Bench:
             assert more["motion_params"] is None
         else:
             assert np.allclose(more["motion_params"], params, atol=1e-12)
-        from brkraw_fmri.viewer import FmriController
+        from brkraw_fmri.window_model_rest import kept_result
 
         files = self.model.session.step("preprocess")["files"]
-        kept, meta = FmriController._cache_read(Path(files[0]))
+        found = kept_result(files[0])
+        kept, meta = found.shown(), found.meta
         kept, affine = turned(np.asarray(kept), np.array(meta["affine"]), "subject_ras")
         by_hand = self.real(made.data(), made.affine, wanted, mask=mask, motion_params=params,
                             cycle=cycle)

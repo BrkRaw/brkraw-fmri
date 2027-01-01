@@ -602,7 +602,8 @@ def test_task_equals_the_modules_by_hand(task_data, task):
     size = clusters.extent_threshold(mask, threshold, fwhm_vox=task.fwhm, alpha=0.01,
                                      n_sim=200, seed=0)["k"]
     assert size == task.min_cluster
-    np.testing.assert_array_equal(task.fwhm, np.minimum(glm.residual_fwhm(fit, mask), SHAPE))
+    np.testing.assert_allclose(task.fwhm, np.minimum(glm.residual_fwhm(fit, mask), SHAPE),
+                               rtol=1e-12, atol=0)
     grid, _ = clusters.find_clusters(maps["z"], threshold, min_size=size, mask=mask,
                                      voxel_size=space.voxel_size(AFFINE))
     np.testing.assert_array_equal(task.clusters["a"]["labels"], grid)
@@ -673,7 +674,7 @@ def test_task_equals_the_modules_by_hand(task_data, task):
     same(task.clusters, all_clusters, "clusters")
     same(task.quality, quality, "quality")
     assert task.threshold == threshold and task.tr == TR and task.reference == MIDDLE
-    same(task.fwhm, fwhm, "fwhm")
+    np.testing.assert_allclose(task.fwhm, fwhm, rtol=1e-12, atol=0)
     same(task.series, result.series, "series")
     same(task.keep, keep, "keep")
     same(task.mask, mask, "mask")
@@ -695,15 +696,20 @@ def test_task_equals_the_modules_by_hand(task_data, task):
         hand_head("task model", result), names=names, conditions=["a", "b"],
         events_count=counts, warnings=warned, modules=model_modules,
         settings=settings.as_dict(), events=rows, events_dropped=[]))
+    # the smoothness of the fit by slabs: within rounding, then taken as the record holds it
+    held = task.record["modules"]["glm"]["fwhm_vox"]
+    simulated = task.record["modules"]["clusters"]["simulation"]["fwhm_vox"]
+    np.testing.assert_allclose(held, fwhm, rtol=1e-12, atol=0)
+    np.testing.assert_allclose(simulated, simulation["fwhm_vox"], rtol=1e-12, atol=0)
     same_record(task.record, dict(
         hand_head("task", result), names=names, events_count=counts, warnings=warned,
         average_reason=None, settings=settings.as_dict(), events=rows, events_dropped=[],
         quality={name: item.record() for name, item in quality.items()},
         modules={"task_model": model_modules,
-                 "glm": {"ar1": False, "dof": fit.dof, "fwhm_vox": fwhm},
+                 "glm": {"ar1": False, "dof": fit.dof, "fwhm_vox": held},
                  "clusters": {"threshold_z": threshold, "min_cluster": size,
-                              "simulation": {k: simulation[k]
-                                             for k in ("k", "alpha", "n_sim", "fwhm_vox")},
+                              "simulation": {**{k: simulation[k] for k in ("k", "alpha", "n_sim")},
+                                             "fwhm_vox": simulated},
                               "correction": "cluster",
                               "tables": {n: c["table"] for n, c in all_clusters.items()}},
                  "peri_event": average.record()}))
@@ -3573,6 +3579,8 @@ def leaves(value, path, out):
     is of no known kind is an error, so that nothing is passed over."""
     if value is None or isinstance(value, (str, bool, int, float, np.generic, np.ndarray)):
         out[path] = value
+    elif isinstance(value, analysis._Residuals):  # what they give, not what they are made from
+        out[path] = np.asarray(value)
     elif isinstance(value, dict):
         out[path + ".length"] = len(value)
         for key, one in value.items():

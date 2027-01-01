@@ -1,5 +1,6 @@
 """Synthetic tests for brkraw_fmri.glm and stats."""
 import math
+import tracemalloc
 
 import numpy as np
 import pytest
@@ -366,3 +367,315 @@ def test_a_mask_of_another_size_than_the_fit_is_refused(series):
             with pytest.raises(ValueError, match=r"^mask: got %d voxel\(s\), allowed: .* %d fitted "
                                                  "series$" % (voxels, series)):
                 call(first(voxels))
+
+
+# -- the fit of a 4D series by slabs -----------------------------------------------------------
+
+def _earlier_whiten(A, rho, starts=None):
+    out = np.empty_like(A)
+    out[0] = math.sqrt(1.0 - rho * rho) * A[0]
+    out[1:] = A[1:] - rho * A[:-1]
+    if starts is not None:
+        out[starts] = math.sqrt(1.0 - rho * rho) * A[starts]
+    return out
+
+
+def _earlier_ols(Y, X):
+    xtx_inv = np.linalg.pinv(X.T @ X)
+    beta = xtx_inv @ X.T @ Y
+    return beta, Y - X @ beta, xtx_inv
+
+
+def _earlier_fit(data, mask, X, ar1=False, keep=None):
+    """The fit as it was before the slabs (the checks left out): the whole series at once."""
+    Y = np.asarray(data, dtype=float)[mask].T
+    X = np.asarray(X, dtype=float)
+    used = None if keep is None or keep.all() else keep
+    full_X, total = X, Y.shape[0]
+    if used is not None:
+        Y, X = Y[used], X[used]
+    t, n = Y.shape
+    dof = float(t - int(np.linalg.matrix_rank(X)))
+
+    def every(values):
+        if used is None:
+            return values
+        out = np.full((total,) + values.shape[1:], np.nan)
+        out[used] = values
+        return out
+
+    beta, res, xtx_inv = _earlier_ols(Y, X)
+    sst = ((Y - Y.mean(axis=0)) ** 2).sum(axis=0)
+    if not ar1:
+        sigma2 = (res ** 2).sum(axis=0) / dof
+        return glm.GLMResult(beta, every(res), sigma2, dof, xtx_inv, None, full_X, None, sst,
+                             (res ** 2).sum(axis=0), Y.mean(axis=0), used)
+    starts = None
+    if used is None:
+        num = (res[1:] * res[:-1]).sum(axis=0)
+    else:
+        adjacent = np.concatenate([[False], np.diff(np.flatnonzero(used)) == 1])
+        second = np.flatnonzero(adjacent)
+        starts = ~adjacent
+        num = (res[second] * res[second - 1]).sum(axis=0) * ((t - 1) / second.size)
+    den = (res ** 2).sum(axis=0)
+    rho = np.clip(np.where(den > 0, num / np.where(den > 0, den, 1.0), 0.0), -0.99, 0.99)
+    binned = np.round(rho * 100.0) / 100.0
+    beta = np.zeros((X.shape[1], n))
+    res = np.zeros((t, n))
+    xinv = np.zeros((n, X.shape[1], X.shape[1]))
+    for r in np.unique(binned):
+        sel = np.where(binned == r)[0]
+        b, e, xi = _earlier_ols(_earlier_whiten(Y[:, sel], float(r), starts),
+                                _earlier_whiten(X, float(r), starts))
+        beta[:, sel] = b
+        res[:, sel] = e
+        xinv[sel] = xi
+    sigma2 = (res ** 2).sum(axis=0) / dof
+    ssr = ((Y - X @ beta) ** 2).sum(axis=0)
+    return glm.GLMResult(beta, every(res), sigma2, dof, xinv, binned, full_X, None, sst, ssr,
+                         Y.mean(axis=0), used)
+
+
+def _earlier_fwhm(result, mask):
+    res = np.asarray(result.residuals, dtype=float)
+    if result.keep is not None:
+        res = res[result.keep]
+    res = res - res.mean(axis=0, keepdims=True)
+    norm = np.sqrt((res ** 2).sum(axis=0))
+    ok = norm > 0
+    u = np.zeros_like(res)
+    u[:, ok] = res[:, ok] / norm[ok]
+    vol = np.zeros(mask.shape + (res.shape[0],))
+    vol[mask] = u.T
+    valid = np.zeros(mask.shape, dtype=bool)
+    valid[mask] = ok
+    out = np.zeros(3)
+    for ax in range(3):
+        a = [slice(None)] * 3
+        b = [slice(None)] * 3
+        a[ax] = slice(0, -1)
+        b[ax] = slice(1, None)
+        a, b = tuple(a), tuple(b)
+        pair = valid[a] & valid[b]
+        if not pair.any():
+            out[ax] = np.nan
+            continue
+        r = 1.0 - ((vol[a] - vol[b]) ** 2).sum(axis=-1)[pair].mean() / 2.0
+        if r <= 0:
+            out[ax] = 0.0
+        elif r >= 1:
+            out[ax] = np.inf
+        else:
+            out[ax] = np.sqrt(-1.0 / (4.0 * np.log(r))) * np.sqrt(8.0 * np.log(2.0))
+    return out
+
+
+def _close(new, old):
+    new, old = np.asarray(new, dtype=float), np.asarray(old, dtype=float)
+    assert new.shape == old.shape
+    for kind in (np.isnan, np.isposinf, np.isneginf):
+        np.testing.assert_array_equal(kind(new), kind(old))
+    finite = np.isfinite(old)
+    if finite.any():
+        a, b = new[finite], old[finite]
+        allowed = np.maximum(1e-9 * np.abs(b), 1e-12 * np.abs(b).max())
+        assert np.all(np.abs(a - b) <= allowed), np.max(np.abs(a - b))
+
+
+def _blocks_series(one_slice=False):
+    """A smooth series (x, y, z, t), a mask of irregular form and a design."""
+    rng = np.random.default_rng(1061)
+    shape = (9, 8, 1 if one_slice else 7)
+    n = 60
+    data = rng.normal(0, 1, shape + (n,))
+    for axis in range(3):
+        data = data + 0.7 * np.roll(data, 1, axis)
+    X, _ = glm.design_matrix(np.arange(n) * 2.0, [(10, 20, "a"), (60, 20, "a")], drift_cutoff=0.02)
+    data = data * 3.0 + 100.0 + 2.0 * X[:, 0]
+    mask = rng.random(shape) < 0.75
+    mask[2, 2, 0] = mask[3, 2, 0] = mask[3, 3, 0] = True
+    if not one_slice:
+        mask[:, :, 3] = False  # an empty slice
+        mask[:, :, 6] = False
+        mask[:, :, 5][4, 4] = False
+        mask[4, 4, 6] = True  # a voxel without neighbors, alone in its slice
+    data[2, 2, 0] = 7.0  # constant: what is left of it is rounding
+    data[3, 2, 0] = 0.0  # constant: nothing is left of it
+    data[3, 3, 0, 5] = np.nan
+    return data, mask, X
+
+
+def _given(data, kind, tmp_path):
+    if kind == "float64":
+        return data
+    if kind == "int16":
+        return np.nan_to_num(np.round(data * 50.0)).astype(np.int16)
+    path = tmp_path / "series.dat"
+    np.memmap(path, np.float32, "w+", shape=data.shape, order="F")[:] = data
+    return np.memmap(path, np.float32, "r", shape=data.shape, order="F")
+
+
+@pytest.mark.parametrize("one_slice", [False, True])
+@pytest.mark.parametrize("size", [1, 60000, None])  # one slice a slab, several slabs, as it is
+@pytest.mark.parametrize("kind", ["float32", "float64", "int16"])
+@pytest.mark.parametrize("gap", [False, True])
+@pytest.mark.parametrize("ar1", [False, True])
+def test_the_fit_by_slabs_is_the_earlier_fit(ar1, gap, kind, size, one_slice, tmp_path, monkeypatch):
+    if size is not None:
+        monkeypatch.setattr(glm, "_SLAB_BYTES", size)
+    data, mask, X = _blocks_series(one_slice)
+    data = _given(data, kind, tmp_path)
+    keep = None
+    if gap:
+        keep = np.ones(data.shape[3], dtype=bool)
+        keep[[0, 20, 21, 22, 41]] = False
+    # What is left of a constant voxel is rounding: its AR(1) rho, its AR(1) matrix and its
+    # direction have no defined value and differ with the processor. The smoothness is
+    # therefore compared on the mask without these voxels.
+    series = np.asarray(data, dtype=float)
+    constant = np.ptp(series if keep is None else series[..., keep], axis=3) == 0
+    flat, clean = constant[mask], mask & ~constant
+    assert flat.sum() == 2
+    old = _earlier_fit(data, mask, X, ar1, keep)
+    smooth = _earlier_fwhm(_earlier_fit(data, clean, X, ar1, keep), clean)
+    c = np.eye(X.shape[1])[0]
+    for residuals in (True, False):
+        new = glm.fit_glm_4d(data, mask, X, ar1=ar1, keep=keep, residuals=residuals)
+        for name in ("beta", "sigma2", "X", "sst", "ssr", "mean"):
+            _close(getattr(new, name), getattr(old, name))
+        assert new.dof == old.dof and new.names is None
+        if ar1:
+            np.testing.assert_array_equal(new.ar1_rho[~flat], old.ar1_rho[~flat])
+            _close(new.XtX_inv[~flat], old.XtX_inv[~flat])
+            assert np.all(np.abs(new.ar1_rho[flat]) <= 0.99)
+            assert np.isfinite(new.XtX_inv[flat]).all()
+        else:
+            assert new.ar1_rho is None
+            _close(new.XtX_inv, old.XtX_inv)
+        if gap:
+            np.testing.assert_array_equal(new.keep, old.keep)
+        else:
+            assert new.keep is None
+        new_t, old_t = glm.t_contrast(new, c)["t"], glm.t_contrast(old, c)["t"]
+        if ar1:  # t of a constant voxel comes from its AR(1) matrix
+            new_t, old_t = new_t[~flat], old_t[~flat]
+        np.testing.assert_array_equal(new_t == 0, old_t == 0)
+        np.testing.assert_array_equal(np.isnan(new_t), np.isnan(old_t))
+        if residuals:
+            assert new.fwhm is None
+            _close(new.residuals, old.residuals)
+        else:
+            assert new.residuals is None
+        new = glm.fit_glm_4d(data, clean, X, ar1=ar1, keep=keep, residuals=residuals)
+        if not residuals:
+            _close(new.fwhm, smooth)
+        _close(glm.residual_fwhm(new, clean, data.shape), smooth)
+
+
+def test_the_smoothness_without_residuals_is_a_copy_and_checked():
+    data, mask, X = _blocks_series()
+    fit = glm.fit_glm_4d(data, mask, X, residuals=False)
+    got = glm.residual_fwhm(fit, mask)
+    got[:] = -1.0
+    assert np.all(fit.fwhm > -1.0)
+    with pytest.raises(ValueError, match="shape does not match mask"):
+        glm.residual_fwhm(fit, mask, (2, 2, 2))
+    with pytest.raises(ValueError, match="residual columns do not match the mask"):
+        glm.residual_fwhm(fit, np.ones_like(mask))
+    fit.fwhm = None
+    with pytest.raises(ValueError, match="neither residuals nor"):
+        glm.residual_fwhm(fit, mask)
+
+
+def test_an_empty_mask():
+    data, mask, X = _blocks_series()
+    for residuals in (True, False):
+        fit = glm.fit_glm_4d(data, np.zeros_like(mask), X, ar1=True, residuals=residuals)
+        assert fit.beta.shape == (X.shape[1], 0) and fit.XtX_inv.shape == (0,) + (X.shape[1],) * 2
+        assert np.isnan(glm.residual_fwhm(fit, np.zeros_like(mask))).all()
+
+
+@pytest.mark.parametrize("ar1, changed, said", [
+    (False, {"X": slice(1, None)}, "^X: got .*allowed: .*60 volumes"),
+    (False, {"names": ["a"]}, "^names: got .*allowed: "),
+    (False, {"keep": np.ones(59, dtype=bool)}, "keep"),
+    (False, {"spike": True}, "no longer determine the regressor"),
+    (False, {"few": 2}, "needs at least .* kept volumes"),
+    (True, {"every_other": True}, "needs two neighboring kept volumes"),
+])
+def test_the_design_is_refused_before_the_first_slab(ar1, changed, said, monkeypatch):
+    data, mask, X = _blocks_series()
+    names = changed.get("names")
+    keep = changed.get("keep")
+    if "X" in changed:
+        X = X[changed["X"]]
+    if "spike" in changed:
+        X = np.column_stack([X, np.arange(60) == 7])
+        keep = np.arange(60) != 7
+    if "few" in changed:
+        X = np.ones((60, 2)) * np.column_stack([np.arange(60), np.ones(60)])
+        keep = np.arange(60) < changed["few"]
+    if "every_other" in changed:
+        keep = np.arange(60) % 2 == 0
+
+    def no_fit(*args, **kwargs):
+        raise AssertionError("a slab was fitted")
+
+    monkeypatch.setattr(glm, "_fit_series", no_fit)
+    with pytest.raises(ValueError, match=said):
+        glm.fit_glm_4d(data, mask, X, ar1=ar1, names=names, keep=keep)
+
+
+@pytest.mark.parametrize("ar1", [False, True])
+def test_progress_never_goes_back_and_cancel_works_between_slabs(ar1, monkeypatch):
+    from brkraw_fmri import Cancelled
+
+    monkeypatch.setattr(glm, "_SLAB_BYTES", 1)
+    data, mask, X = _blocks_series()
+    calls = []
+    glm.fit_glm_4d(data, mask, X, ar1=ar1, progress=lambda s, f: calls.append(f))
+    assert calls[0] == 0.0 and calls[-1] == 1.0 and np.all(np.diff(calls) >= 0)
+    assert len(set(calls)) >= data.shape[2]
+
+    class Stop:
+        stop = False
+
+        def __call__(self):
+            return self.stop
+
+        def is_set(self):
+            return self.stop
+
+    cancel, seen = Stop(), []
+
+    def progress(stage, fraction):
+        seen.append(fraction)
+        cancel.stop = fraction >= 0.3
+
+    with pytest.raises(Cancelled):
+        glm.fit_glm_4d(data, mask, X, ar1=ar1, progress=progress, cancel=cancel)
+    assert max(seen) < 0.6
+
+
+def test_the_memory_of_a_mapped_fit_is_that_of_slabs(tmp_path, monkeypatch):
+    monkeypatch.setattr(glm, "_SLAB_BYTES", 1)
+    shape = (20, 20, 80, 100)
+    rng = np.random.default_rng(7)
+    path = tmp_path / "large.dat"
+    data = np.memmap(path, np.float32, "w+", shape=shape, order="F")
+    for t in range(shape[3]):
+        data[..., t] = rng.normal(100, 1, shape[:3])
+    data.flush()
+    data = np.memmap(path, np.float32, "r", shape=shape, order="F")
+    mask = rng.random(shape[:3]) < 0.5
+    X, _ = glm.design_matrix(np.arange(shape[3]) * 2.0, [(10, 20, "a")])
+    assert math.prod(shape) * 8 >= 20e6
+    tracemalloc.start()
+    try:
+        fit = glm.fit_glm_4d(data, mask, X, residuals=False)
+        glm.residual_fwhm(fit, mask)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < math.prod(shape) * 8 / 4, peak

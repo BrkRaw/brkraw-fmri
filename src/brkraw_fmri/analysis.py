@@ -25,9 +25,13 @@ import hashlib
 import inspect
 import logging
 import math
+import mmap
+import os
 import re
+import uuid
 import warnings as _warnings
 from dataclasses import dataclass, field, fields, replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
@@ -38,6 +42,7 @@ from . import clean as _clean
 from . import clusters as _clusters
 from . import epochs as _epochs
 from . import glm as _glm
+from . import held as _held
 from . import hrf as _hrf
 from . import metrics as _metrics
 from . import output as _output
@@ -692,27 +697,97 @@ def _table_regions(base: _Base) -> Dict[str, int]:
             if label > 0 and ((base.labels == label) & base.mask).any()}
 
 
-def _voxels(series: np.ndarray, sel: np.ndarray, keep: np.ndarray, what: str) -> np.ndarray:
+def _voxels(series: np.ndarray, sel: np.ndarray, keep: np.ndarray, what: str,
+            cancel: Any = None) -> np.ndarray:
     """Mean series of the voxels of ``sel`` that are finite in the kept volumes; the left-out
-    volumes hold the mean of the kept ones, so their values never matter."""
-    values = np.array(series[sel], dtype=float)
-    ok = np.isfinite(values[:, keep]).all(axis=1)
+    volumes hold the mean of the kept ones, so their values never matter. Read volume by volume."""
+    ok = _finite_voxels(series, sel, keep, cancel)[sel]
     if not ok.any():
         raise _bad(what, "no voxel with a finite series", "voxels with a finite series")
-    out = np.ascontiguousarray(values[ok][:, keep]).mean(axis=0)
+    count = int(ok.sum())
+    out = np.empty(int(keep.sum()))
+    for i, t in enumerate(np.flatnonzero(keep)):
+        _tick(None, cancel, "mean series", 0.0)
+        # summed voxel after voxel, as the mean over the rows of (voxels, volumes) is
+        out[i] = np.cumsum(np.asarray(series[..., t][sel], dtype=float)[ok])[-1] / count
     full = np.full(keep.size, out.mean())
     full[keep] = out
     return full
 
 
-def _finite_voxels(series: np.ndarray, sel: np.ndarray, keep: np.ndarray) -> np.ndarray:
-    out = np.zeros(sel.shape, dtype=bool)
-    out[sel] = np.isfinite(np.asarray(series[sel], dtype=float)[:, keep]).all(axis=1)
+def _finite_voxels(series: np.ndarray, sel: np.ndarray, keep: np.ndarray,
+                   cancel: Any = None) -> np.ndarray:
+    """The voxels of ``sel`` that are finite in every kept volume. Read volume by volume."""
+    out = np.array(sel, dtype=bool)
+    for t in np.flatnonzero(keep):
+        _tick(None, cancel, "finite voxels", 0.0)
+        out &= np.isfinite(series[..., t])
     return out
 
 
-def _global(base: _Base) -> np.ndarray:
-    return _voxels(base.result.series, base.mask, base.keep, "mask")
+def _global(base: _Base, cancel: Any = None) -> np.ndarray:
+    return _voxels(base.result.series, base.mask, base.keep, "mask", cancel)
+
+
+# --------------------------------------------------------------------------- series in files
+
+def _scratch(scratch: Any) -> None:
+    if scratch is not None and not (isinstance(scratch, (str, os.PathLike))
+                                    and os.path.isdir(scratch)):
+        raise _bad("scratch", scratch, "None or an existing folder")
+
+
+def _mapped_file(values: Any) -> Optional[_held.Held]:
+    """The file of a series that is a whole read-only mapped float32 array of a .nii file, as
+    :func:`brkraw_fmri.steps.preprocess_files` gives it; None for everything else."""
+    # a view of a mapped array keeps the file name and the offset of the whole: its base differs
+    if not (isinstance(values, np.memmap) and isinstance(values.base, mmap.mmap)
+            and values.ndim == 4 and values.dtype == np.float32 and values.flags.f_contiguous
+            and not values.flags.writeable and values.filename is not None):
+        return None
+    try:
+        image = _held.Held.open(values.filename)
+    except Exception:  # noqa: BLE001 - not a file that can be read as a series: use the array
+        return None
+    same = (image.shape == values.shape and image.dtype == values.dtype
+            and image._proxy.offset == values.offset and image.slope == 1 and image.inter == 0)
+    return image if same else None
+
+
+def _upward(progress: Any) -> Any:
+    """``progress`` whose fraction never goes down, over all passes of one cleaning."""
+    if progress is None:
+        return None
+    top = [0.0]
+
+    def tick(label, fraction):
+        top[0] = max(top[0], fraction)
+        progress(label, top[0])
+
+    return tick
+
+
+@contextlib.contextmanager
+def _cleaning(series: np.ndarray, model: _clean.Model, mask: np.ndarray, normalize: str,
+              scratch: Any, progress, cancel):
+    """``(series cleaned by ``model`` and normalized, record of the cleaning)``.
+
+    With a ``scratch`` folder and a series that is a mapped file the cleaned series is a file of
+    its own in that folder, mapped here and removed when the block ends, however it ends.
+    Otherwise both are made in memory.
+    """
+    source = None if scratch is None else _mapped_file(series)
+    if source is None:
+        done = _clean.clean(series, model, mask=mask, progress=progress, cancel=cancel)
+        yield (_steps.normalize(done.data, normalize, mask, ~model.left_out), done.record)
+        return
+    path = Path(scratch) / ("brkraw-fmri-clean-%s.nii" % uuid.uuid4().hex)
+    try:
+        done = _clean.clean_file(source, path, model, mask, normalize,
+                                 progress=_upward(progress), cancel=cancel)
+        yield done.data._mapped(), done.record
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def _label_series(base: _Base) -> Dict[str, np.ndarray]:
@@ -1131,7 +1206,7 @@ def _design(base: _Base, plan: _Plan, progress, cancel):
     if motion:
         columns += list(_ops.motion_confounds(base.result.motion, motion).T)
     if settings.global_signal:
-        columns.append(_global(base))
+        columns.append(_global(base, cancel))
         nuisance_names.append("global_signal")
     for name, signal in _label_series(base).items():
         columns.append(signal)
@@ -1375,6 +1450,70 @@ class TaskResult:
     more_maps: dict = field(default_factory=dict, repr=False)
 
 
+class _Residuals(np.lib.mixins.NDArrayOperatorsMixin):
+    """The residuals (volumes, voxels of ``mask``) of a GLM of the 4D ``data``, made for the
+    voxels that are asked for and not kept. NaN at the volumes that are not in ``keep``."""
+
+    ndim = 2
+    dtype = np.dtype(float)
+
+    def __init__(self, data: np.ndarray, mask: np.ndarray, X: np.ndarray, ar1: bool, keep: Any,
+                 names: list, rho: Optional[np.ndarray]):
+        self._data, self._mask, self._X = data, mask, X
+        self._ar1, self._keep, self._names, self._rho = ar1, keep, names, rho
+        self.shape = (data.shape[3], int(mask.sum()))
+        self.size = self.shape[0] * self.shape[1]
+
+    def _made(self, columns: np.ndarray) -> np.ndarray:
+        """(volumes, ``columns``): the fit again, a block of these voxels at a time."""
+        total, n = self.shape
+        setup = _glm._setup(total, self._X, self._ar1, self._keep, self._names)
+        rows = np.arange(total) if setup.used is None else np.flatnonzero(setup.used)
+        where = tuple(w[columns] for w in np.nonzero(self._mask))
+        shared = None
+        if self._ar1:  # a bin of rho that holds one voxel here may hold more in the whole fit
+            _, which, counts = np.unique(self._rho, return_inverse=True, return_counts=True)
+            shared = (counts[which.reshape(-1)] > 1)[columns]
+        out = np.full((total, columns.size), np.nan)
+        size = max(1, _glm._SLAB_BYTES // (8 * 6 * rows.size))
+        for first in range(0, columns.size, size):
+            at = tuple(w[first:first + size] for w in where)
+            own = at[0].size
+            values = np.empty((own, rows.size))
+            for row, volume in enumerate(rows):
+                values[:, row] = self._data[..., volume][at]
+            if n > 1 and own == 1:  # as in the fit: one series alone is solved as two
+                values = np.repeat(values, 2, axis=0)
+            here = None if shared is None else np.resize(shared[first:first + size],
+                                                         values.shape[0])
+            found = _glm._fit_series(values.T, setup, self._ar1, lambda _f: None, here)[1]
+            out[np.ix_(rows, np.arange(first, first + own))] = found[:, :own]
+        return out
+
+    def __len__(self) -> int:
+        return self.shape[0]
+
+    def __getitem__(self, key: Any) -> np.ndarray:
+        total, n = self.shape
+        rows = np.broadcast_to(np.arange(total)[:, None], self.shape)[key]
+        columns = np.broadcast_to(np.arange(n), self.shape)[key]
+        asked, at = np.unique(columns, return_inverse=True)
+        return self._made(asked)[rows, at.reshape(np.shape(columns))]
+
+    def __array__(self, dtype=None, copy=None) -> np.ndarray:
+        out = self._made(np.arange(self.shape[1]))
+        return out if dtype is None else out.astype(dtype, copy=False)
+
+    def __array_ufunc__(self, ufunc, method, *inputs, **kwargs):
+        return getattr(ufunc, method)(
+            *[np.asarray(v) if isinstance(v, _Residuals) else v for v in inputs], **kwargs)
+
+    def __getattr__(self, name: str) -> Any:  # every other member of an array
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(np.asarray(self), name)
+
+
 def minus_log10_p(entry: Mapping[str, Any], dof: float, two_sided: bool, mask: np.ndarray) -> np.ndarray:
     """The map of -log10 p of the maps of a contrast (``TaskResult.maps``), 0 outside ``mask``."""
     out = np.zeros(mask.shape)
@@ -1454,12 +1593,14 @@ def _clusters_of(maps: dict, mask, voxel, labels, names, fwhm, settings: TaskSet
 def _cleaned(series: np.ndarray, keep: np.ndarray, sel: np.ndarray, model: TaskModel) -> np.ndarray:
     """``series`` without motion, global and label signals and drift, fitted with the response;
     only the voxels of ``sel``. The left-out volumes hold the mean of the kept ones."""
+    out = np.full(series.shape, np.nan)
+    if not sel.any():
+        return out
     # contiguous, so that the fit gives the same bits as one made by hand
     confounds = np.ascontiguousarray(model.X[keep][:, model.nuisance_columns])
     together = np.ascontiguousarray(model.X[keep][:, model.response_columns])
     part = np.array(series[..., keep], dtype=float)
     done = _ops.regress_nuisance(part, confounds, sel, together=together)
-    out = np.full(series.shape, np.nan)
     values = done[sel]
     full = np.repeat(values.mean(axis=1, keepdims=True), keep.size, axis=1)
     full[:, keep] = values
@@ -1479,6 +1620,40 @@ def _peri_events(model: TaskModel, tr: float, reference: float) -> tuple:
         else:
             rows.append(dict(moved, onset=moved["onset"] - reference))
     return rows, dropped
+
+
+def _average_by_slabs(series: np.ndarray, keep: np.ndarray, sel: np.ndarray, model: TaskModel,
+                      tr: float, rows: list, pre: float, post: float, baseline: str,
+                      offset: float, progress, cancel) -> Any:
+    """:func:`brkraw_fmri.epochs.peri_event` of the :func:`_cleaned` series, made and averaged a
+    slab of the third axis at a time, so that no whole cleaned series exists."""
+    n = keep.size
+    # per voxel of ``sel``: the copies of the fit; per voxel of the grid: the cleaned slab
+    slabs = list(_metrics._slabs(sel, 64 * n, 32 * n * sel.shape[0] * sel.shape[1]))
+    first = None
+    whole: Dict[str, list] = {}
+    for i, (z0, z1) in enumerate(slabs):
+        _tick(progress, cancel, "average", i / len(slabs))
+        part = _cleaned(series[:, :, z0:z1], keep, sel[:, :, z0:z1], model)
+        _tick(progress, cancel, "average", (i + 0.5) / len(slabs))
+        found = _epochs.peri_event(part, tr, rows, pre, post, baseline=baseline, censored=~keep,
+                                   offset=offset)
+        del part
+        if len(slabs) == 1:
+            return found
+        if first is None:
+            first = found
+            whole = {name: [np.empty(sel.shape + found.time.shape, dtype=a.dtype)
+                            for a in (c.mean, c.sd, c.sem, c.n)]
+                     for name, c in found.conditions.items()}
+        for name, c in found.conditions.items():
+            for into, values in zip(whole[name], (c.mean, c.sd, c.sem, c.n)):
+                into[:, :, z0:z1] = values
+    conditions = {name: replace(c, mean=whole[name][0].view(type(c.mean)),
+                                sd=whole[name][1].view(type(c.sd)),
+                                sem=whole[name][2].view(type(c.sem)), n=whole[name][3])
+                  for name, c in first.conditions.items()}
+    return replace(first, conditions=conditions, data_shape=tuple(int(v) for v in series.shape))
 
 
 def _first_point(record: Mapping[str, Any]) -> float:
@@ -1593,12 +1768,11 @@ def run_task(result: PreprocessResult, affine, mask, settings: TaskSettings, eve
     def around(unit: str, start: float) -> Any:
         """The average around the events of the run without its nuisance signals."""
         _tick(progress, cancel, "average", start)
-        sel = _finite_voxels(result.series, inside, keep)
-        series = _cleaned(result.series, keep, sel, model)
-        _tick(progress, cancel, "average", start + 0.1)
-        return _epochs.peri_event(
-            series, base.s.tr, _peri_events(model, base.s.tr, base.reference)[0],
-            s.pre, s.post, baseline=unit, censored=~keep, offset=_first_point(model.record))
+        sel = _finite_voxels(result.series, inside, keep, cancel)
+        return _average_by_slabs(
+            result.series, keep, sel, model, base.s.tr,
+            _peri_events(model, base.s.tr, base.reference)[0], s.pre, s.post, unit,
+            _first_point(model.record), _part(progress, start, start + 0.15), cancel)
 
     average = reason = blocks = in_percent = None
     data, X, column_names, used, vectors = (result.series, model.X, model.names, keep,
@@ -1621,7 +1795,11 @@ def run_task(result: PreprocessResult, affine, mask, settings: TaskSettings, eve
                 "them, sorted"
                 % ", ".join(uneven),))
         # a voxel without a percent change has no effect, as in the fit of the run
-        level = np.asarray(result.series[inside][:, keep], dtype=float).mean(axis=1)
+        level = np.zeros(int(inside.sum()))
+        for t in np.flatnonzero(keep):
+            _tick(None, cancel, "mean level", 0.0)
+            level += result.series[..., t][inside]
+        level /= int(keep.sum())
         without = np.zeros(inside.shape, dtype=bool)
         without[inside] = ~(level > 0) | ~np.isfinite(
             blocks.values[inside][:, blocks.keep]).all(axis=1)
@@ -1630,7 +1808,8 @@ def run_task(result: PreprocessResult, affine, mask, settings: TaskSettings, eve
         data[without] = 0.0
     _tick(progress, cancel, "glm", begin)
     fit = _glm.fit_glm_4d(data, inside, X, ar1=s.ar1, names=column_names,
-                          keep=used, progress=_part(progress, begin, 0.4), cancel=cancel)
+                          keep=used, progress=_part(progress, begin, 0.4), cancel=cancel,
+                          residuals=False)
     maps: Dict[str, Dict[str, np.ndarray]] = {}
     more: Dict[str, Any] = {"log10p": {}}
     for name, c in vectors.items():
@@ -1650,6 +1829,9 @@ def run_task(result: PreprocessResult, affine, mask, settings: TaskSettings, eve
     more.update(_glm.model_maps(fit, inside))
     _tick(progress, cancel, "smoothness", 0.45)
     fwhm = np.asarray(_glm.residual_fwhm(fit, inside), dtype=float)
+    # the fit of the result is as one that keeps its residuals: they are made when asked for
+    fit = replace(fit, fwhm=None, residuals=_Residuals(
+        np.asarray(data), inside, X, s.ar1, used, column_names, fit.ar1_rho))
     # an axis with one slice has no neighbors (NaN); a perfect correlation has no end (inf)
     fwhm = np.where(np.isnan(fwhm), 0.0, np.minimum(fwhm, np.asarray(inside.shape, dtype=float)))
     names = None if base.labels is None else _region_names(base)
@@ -1940,14 +2122,15 @@ def _fit_blocks(t: TaskResult, y: np.ndarray, sel: np.ndarray, progress, cancel)
 
 # --------------------------------------------------------------------------- rest
 
-def _model_of(base: _Base, gsr: bool, filtered: bool = True) -> _clean.Model:
+def _model_of(base: _Base, gsr: bool, filtered: bool = True,
+              cancel: Any = None) -> _clean.Model:
     """The model of the preprocessing, with or without global signal and temporal filter; the
     signals of its labels are in all of them."""
     s = base.s
     columns = None
     if s.regress_motion:
         columns = _ops.motion_confounds(base.result.motion, s.regress_motion)
-    extra = {"global_signal": _global(base)} if gsr else {}
+    extra = {"global_signal": _global(base, cancel)} if gsr else {}
     extra.update(_label_series(base))
     flt = s if filtered else replace(s, filter_kind="none", low=None, high=None, notch=())
     return _clean.build_model(base.n, s.tr, flt.filter, drift=flt.drift, motion=columns,
@@ -1958,15 +2141,23 @@ def _dof_used(base: _Base, model: _clean.Model) -> int:
     return max(int(base.keep.sum()) - model.dof - 1, 0)
 
 
-def _series_of(base: _Base, gsr: bool, progress, cancel):
-    """``(cleaned series, its dof_used, the record)`` of one global signal variant."""
+@contextlib.contextmanager
+def _variant(base: _Base, gsr: bool, scratch: Any, progress, cancel):
+    """``(cleaned series, its dof_used, the record)`` of one global signal variant; a series in
+    a file of ``scratch`` is there until the block ends (:func:`_cleaning`)."""
     if gsr == base.s.global_signal:
-        return base.result.cleaned, _dof_used(base, base.result.model), None
-    model = _model_of(base, gsr)
-    done = _clean.clean(base.result.series, model, mask=base.mask, progress=progress,
-                        cancel=cancel)
-    return (_steps.normalize(done.data, base.s.normalize, base.mask, base.keep),
-            _dof_used(base, model), done.record)
+        yield base.result.cleaned, _dof_used(base, base.result.model), None
+        return
+    model = _model_of(base, gsr, cancel=cancel)
+    with _cleaning(base.result.series, model, base.mask, base.s.normalize, scratch, progress,
+                   cancel) as (series, record):
+        yield series, _dof_used(base, model), record
+
+
+def _series_of(base: _Base, gsr: bool, progress, cancel):
+    """:func:`_variant` with the series in memory."""
+    with _variant(base, gsr, None, progress, cancel) as found:
+        return found
 
 
 def _band(base: _Base, settings: RestSettings) -> tuple:
@@ -2126,13 +2317,13 @@ def _convert(function, *args, **kwargs):
         raise Cancelled(str(exc)) from None
 
 
-def _with_signal(result: Any, affine: Any) -> np.ndarray:
+def _with_signal(result: Any, affine: Any, cancel: Any = None) -> np.ndarray:
     """The voxels with signal of a preprocessed scan, finite in every kept volume."""
     from .window_model_analysis import signal_voxels
 
     _result(result)
     used, _ = signal_voxels(result.mean, _affine(affine, "affine"))
-    return used & np.isfinite(result.series[..., np.array(result.censor, dtype=bool)]).all(axis=3)
+    return _finite_voxels(result.series, used, np.array(result.censor, dtype=bool), cancel)
 
 
 def _no_band(base: _Base, settings: RestSettings) -> str:
@@ -2163,7 +2354,7 @@ def _one_of(names: tuple, reasons: dict, keep_going: bool):
 
 def run_rest(result: PreprocessResult, affine, mask, settings: Optional[RestSettings] = None,
              labels=None, table=None, progress=None, cancel=None,
-             keep_going: bool = False) -> RestResult:
+             keep_going: bool = False, scratch: Optional[Any] = None) -> RestResult:
     """The connectivity and maps of step 4 for one resting-state scan.
 
     Seeds, the connected pair and the not connected regions are names of ``table`` that have a
@@ -2174,12 +2365,15 @@ def run_rest(result: PreprocessResult, affine, mask, settings: Optional[RestSett
     ``keep_going``: a calculation that cannot be made (the matrix, ALFF, fALFF, ReHo, the
     specificity) is None or empty and ``reasons`` says why, under "matrix", "alff", "falff",
     "reho" or "specificity"; the others are made. Without it the first one raises.
+    ``scratch``: an existing folder. A series that is a mapped file (``steps.preprocess_files``)
+    is then cleaned into a file of that folder, one at a time and removed after use.
     """
     _hooks(progress, cancel)
+    _scratch(scratch)
     signal_only = mask is None or (isinstance(settings, RestSettings)
                                    and not settings.restrict_to_mask)
     if signal_only:
-        mask = _with_signal(result, affine)
+        mask = _with_signal(result, affine, cancel)
     base = _base(result, affine, mask, labels, table)
     if signal_only:
         base.brain = False
@@ -2229,9 +2423,9 @@ def run_rest(result: PreprocessResult, affine, mask, settings: Optional[RestSett
     for i, variant in enumerate(variants):
         low, high = 0.3 * i / len(variants), 0.3 * (i + 1) / len(variants)
         _tick(progress, cancel, "connectivity " + variant, low)
-        with _one_of(("matrix",), reasons, keep_going):
-            series, dof, record = _series_of(base, variant == "with_gsr",
-                                             _part(progress, low, high), cancel)
+        with _one_of(("matrix",), reasons, keep_going), _variant(
+                base, variant == "with_gsr", scratch, _part(progress, low, high),
+                cancel) as (series, dof, record):
             dofs[variant] = dof
             called[variant] = {"dof_used": dof, "clean": record}
             _tick(progress, cancel, "connectivity " + variant, high)
@@ -2250,47 +2444,48 @@ def run_rest(result: PreprocessResult, affine, mask, settings: Optional[RestSett
                 values = found.z if settings.fisher else found.r
                 seed_values[variant] = {n: values[k] for k, n in enumerate(found.names)}
                 called[variant]["seed_maps"] = found.record()
+            del series  # before its file goes
     if base.labels is None:
         reasons["regions"] = "no labels: no region series, matrix, homotopic pairs or specificity"
 
     alff = falff = reho = None
-    amplitude = None
     if amplitudes:
         _tick(progress, cancel, "amplitude", 0.3)
         wanted = tuple(n for n in ("alff", "falff") if getattr(settings, n))
         with _one_of(wanted, reasons, keep_going):
-            model = _model_of(base, s.global_signal, filtered=False)
-            done = _clean.clean(result.series, model, mask=inside,
-                                progress=_part(progress, 0.3, 0.4), cancel=cancel)
-            called["amplitude_clean"] = done.record
-            amplitude = _steps.normalize(done.data, s.normalize, inside, keep)
-    if amplitude is not None:
-        if settings.alff:
-            _tick(progress, cancel, "ALFF", 0.4)
-            with _one_of(("alff",), reasons, keep_going):
-                info: dict = {}
-                alff = _metrics.alff(amplitude, s.tr, *band, mask=inside, keep=keep, info=info)
-                called["alff"] = info
-        if settings.falff:
-            _tick(progress, cancel, "fALFF", 0.45)
-            with _one_of(("falff",), reasons, keep_going):
-                falff = _metrics.falff(amplitude, s.tr, *band, mask=inside, keep=keep)
+            model = _model_of(base, s.global_signal, filtered=False, cancel=cancel)
+            with _cleaning(result.series, model, inside, s.normalize, scratch,
+                           _part(progress, 0.3, 0.4), cancel) as (amplitude, record):
+                called["amplitude_clean"] = record
+                if settings.alff:
+                    _tick(progress, cancel, "ALFF", 0.4)
+                    with _one_of(("alff",), reasons, keep_going):
+                        info: dict = {}
+                        alff = _metrics.alff(amplitude, s.tr, *band, mask=inside, keep=keep,
+                                             info=info)
+                        called["alff"] = info
+                if settings.falff:
+                    _tick(progress, cancel, "fALFF", 0.45)
+                    with _one_of(("falff",), reasons, keep_going):
+                        falff = _metrics.falff(amplitude, s.tr, *band, mask=inside, keep=keep)
+                del amplitude  # before its file goes
     if homogeneity:
         _tick(progress, cancel, "ReHo", 0.5)
-        with _one_of(("reho",), reasons, keep_going):
-            done = _clean.clean(unsmoothed, result.model, mask=inside,
-                                progress=_part(progress, 0.5, 0.55), cancel=cancel)
+        with _one_of(("reho",), reasons, keep_going), _cleaning(
+                unsmoothed, result.model, inside, "none", scratch,
+                _part(progress, 0.5, 0.55), cancel) as (cleaned, _record):
             # a voxel without a series would be ranked as if it rose over time
-            ok = _finite_voxels(done.data, inside, keep)
+            ok = _finite_voxels(cleaned, inside, keep, cancel)
             if ok.any():
                 values, record = _metrics.reho_map(
-                    done.data, ok, settings.reho_neighbors,
+                    cleaned, ok, settings.reho_neighbors,
                     source="series before smoothing, cleaned with the model of the preprocessing",
                     fwhm_mm=smooth_mm, voxel_size=voxel, keep=keep)
                 reho = np.where(inside & ~ok, np.nan, values)
                 called["reho"] = record
             else:
                 reasons["reho"] = "no voxel of the mask has a series"
+            del cleaned
     fd = _displacement(_motion_items(base, None, _part(progress, 0.55, 0.6), cancel))
     _tick(progress, cancel, "specificity", 0.6)
 
@@ -2314,9 +2509,9 @@ def run_rest(result: PreprocessResult, affine, mask, settings: Optional[RestSett
         else:
             with _one_of(("specificity",), reasons, keep_going):
                 pre = result.unsmoothed if result.unsmoothed is not None else result.series
-                tsnr_items = _convert(_common.tsnr, np.asarray(pre)[..., keep], inside, base.labels,
+                tsnr_items = _convert(_common.tsnr, pre, inside, base.labels,
                                       names, progress=_part(progress, 0.6, 0.65), cancel=cancel,
-                                      times=np.flatnonzero(keep))
+                                      times=np.flatnonzero(keep), keep=keep)
                 tsnr = None
                 if tsnr_items[1].value is not None:
                     tsnr = {r["name"]: r["median"] for r in tsnr_items[1].value
@@ -2327,7 +2522,7 @@ def run_rest(result: PreprocessResult, affine, mask, settings: Optional[RestSett
                     later[0] = False
                     if later.any():
                         mean_fd = float(fd[later].mean())
-                signal = _global(base)
+                signal = _global(base, cancel)
                 scans = {v: _specificity.Scan(series=regions[v], tr=s.tr, dof_used=dofs[v],
                                               tsnr=tsnr, mean_fd=mean_fd, global_signal=signal)
                          if v in regions else None for v in _VARIANTS}
@@ -2367,13 +2562,14 @@ class SeedResult:
 
 def seed_map(result: PreprocessResult, affine, mask, where, labels=None, table=None,
              global_signal: Optional[bool] = None, fisher: bool = True, progress=None,
-             cancel=None) -> SeedResult:
+             cancel=None, scratch: Optional[Any] = None) -> SeedResult:
     """One seed map for ``where`` (voxel index, boolean mask, label or region name).
 
     ``global_signal`` None takes the series of the preprocessing as it is, True and False the
-    variant with and without global signal regression.
+    variant with and without global signal regression. ``scratch`` is that of :func:`run_rest`.
     """
     _hooks(progress, cancel)
+    _scratch(scratch)
     base = _base(result, affine, mask, labels, table)
     fisher = _flag("fisher", fisher)
     gsr = base.s.global_signal if global_signal is None else _flag("global_signal", global_signal)
@@ -2386,9 +2582,11 @@ def seed_map(result: PreprocessResult, affine, mask, where, labels=None, table=N
     if not sel.any():
         raise _bad("where", "no voxel inside the mask", "a seed with a voxel inside the mask")
     _tick(progress, cancel, "seed map", 0.0)
-    series, dof, clean_record = _series_of(base, gsr, _part(progress, 0.0, 0.5), cancel)
-    _tick(progress, cancel, "seed map", 0.5)
-    maps = _rest.seed_maps(series, {"seed": sel}, base.mask, base.keep, dof)
+    with _variant(base, gsr, scratch, _part(progress, 0.0, 0.5), cancel) as (series, dof,
+                                                                             clean_record):
+        _tick(progress, cancel, "seed map", 0.5)
+        maps = _rest.seed_maps(series, {"seed": sel}, base.mask, base.keep, dof)
+        del series  # before its file goes
     record = _head("seed map", base)
     record.update(_plain({"global_signal": gsr, "fisher": fisher,
                           "modules": {"clean": clean_record, "seed_maps": maps.record()}}))
@@ -2613,7 +2811,8 @@ def run_quality(mode: str, raw, result: Optional[PreprocessResult], affine, mask
                 task_settings: Optional[TaskSettings] = None, progress=None,
                 cancel=None, *, tr: Optional[float] = None, motion_params=None,
                 leave_out: Optional[int] = None, radius_mm: Optional[float] = None,
-                species: str = "", brain_mask: Optional[bool] = None) -> QualityResult:
+                species: str = "", brain_mask: Optional[bool] = None,
+                scratch: Optional[Any] = None) -> QualityResult:
     """The quality check of step 3 for one scan.
 
     ``raw`` is the whole series as loaded, with the volumes left out later: those are used for the
@@ -2639,8 +2838,11 @@ def run_quality(mode: str, raw, result: Optional[PreprocessResult], affine, mask
     repeated call can check that it has the same ones: "raw" (``digest_of`` says whether of all
     values or of a fixed sample), "labels", "template_mask" and "motion_params" (without the
     volumes left out).
+
+    ``scratch`` is that of :func:`run_rest`: the series cleaned for GCOR goes into a file there.
     """
     _hooks(progress, cancel)
+    _scratch(scratch)
     if isinstance(cancel, type):  # threading.Event for threading.Event()
         raise _bad("cancel", "the class " + cancel.__name__, "None or a threading.Event")
     events = _listed(events)
@@ -2759,9 +2961,9 @@ def run_quality(mode: str, raw, result: Optional[PreprocessResult], affine, mask
                 item.reason = item.reason or "not computed: there are no motion parameters"
     add("motion", "Motion", motion + [dvars])
 
-    signal = _convert(_common.tsnr, np.asarray(before)[..., keep], inside, base.labels,
+    signal = _convert(_common.tsnr, before, inside, base.labels,
                       _region_names(base) or None, progress=_part(progress, 0.45, 0.55),
-                      cancel=cancel, times=np.flatnonzero(keep))
+                      cancel=cancel, times=np.flatnonzero(keep), keep=keep)
     if note:
         for item in signal:
             item.notes.append(note)
@@ -2828,17 +3030,21 @@ def run_quality(mode: str, raw, result: Optional[PreprocessResult], affine, mask
             columns = None
             if s.regress_motion:
                 columns = _ops.motion_confounds(params, s.regress_motion)
+            made = False
             try:  # too few volumes left for the drift and motion columns
                 drift = _clean.build_model(n, s.tr, drift=1, motion=columns, leave_out=~keep)
-                done = _clean.clean(result.series, drift, mask=inside,
-                                    progress=_part(progress, 0.7, 0.8), cancel=cancel)
+                with _cleaning(result.series, drift, inside, "none", scratch,
+                               _part(progress, 0.7, 0.8), cancel) as (cleaned, _record):
+                    made = True
+                    found = _convert(_common.global_signal, cleaned, inside, keep,
+                                     progress=_part(progress, 0.8, 0.9), cancel=cancel)
+                    del cleaned  # before its file goes
             except ValueError as exc:
+                if made:  # not of the cleaning
+                    raise
                 found = [_missing("gcor", "GCOR: mean correlation of all voxel pairs", str(exc)),
                          _missing("global_map", "Correlation of each voxel with the mean series",
                                   str(exc))]
-            else:
-                found = _convert(_common.global_signal, done.data, inside, keep,
-                                 progress=_part(progress, 0.8, 0.9), cancel=cancel)
         add("global_signal", "Global signal", found)
         _tick(progress, cancel, "quality motion explained", 0.9)
         title = "Signal explained by the motion columns"

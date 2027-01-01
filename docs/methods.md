@@ -1,6 +1,6 @@
 # Methods
 
-The built-in code is numpy, with the smoothing in Rust where the compiled file is there ([Rust or numpy](index.md#rust-or-numpy)); there is no scipy dependency. External registration engines (`sprep`, `ants`) are optional programs called as subprocesses, never linked or required.
+The built-in code is numpy. Where the compiled file is there, smoothing, EPI distortion correction and the file-to-file preprocessing steps run in Rust; the distortion correction has no numpy version ([Rust or numpy](index.md#rust-or-numpy)). There is no scipy dependency. External registration engines (`sprep`, `ants`) are optional programs called as subprocesses, never linked or required.
 
 ## GLM
 
@@ -37,6 +37,10 @@ replicated). The default mask is the temporal mean above 20 % of its 98th percen
 
 Parameters are six columns per volume: `tx ty tz rx ry rz`, translations in mm and rotations in
 radians (FSL order). They come from a file (`--motion`) or from the built-in correction.
+
+Steps 2 and 3 of the window correct motion from file to file (`steps.preprocess_files`,
+`steps.realign_held_file`): in Rust with the compiled file, in numpy without it. The rest of this section is about
+`--motion-correct` on the command line.
 
 `--motion-correct` estimates rigid-body motion (6 parameters) per volume against the mean volume as
 reference, coarse-to-fine, with a Gauss-Newton fit on the mean squared difference and trilinear

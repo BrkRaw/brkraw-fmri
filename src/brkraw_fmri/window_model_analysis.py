@@ -20,7 +20,6 @@ import re
 import threading
 import time
 from dataclasses import dataclass, replace
-from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -333,9 +332,10 @@ def read_preprocessed(path: str) -> Tuple[Any, np.ndarray]:
 
     The file holds the series before cleaning (task mode); no task analysis reads ``cleaned``.
     """
-    from .viewer import FmriController
+    from .window_model_rest import kept_result
 
-    return preprocessed(*FmriController._cache_read(Path(path)))
+    kept = kept_result(path)
+    return preprocessed(kept.shown(), kept.meta)
 
 
 def preprocessed(series: np.ndarray, meta: Dict[str, Any]) -> Tuple[Any, np.ndarray]:

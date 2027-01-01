@@ -670,16 +670,19 @@ def steady_start(data, mask, progress=None, cancel=None, left_out: int = 0, keep
 # --- tSNR -------------------------------------------------------------------------------------
 
 def tsnr(data, mask, labels=None, names: Optional[Mapping[int, str]] = None, progress=None,
-         cancel=None, times=None) -> list:
+         cancel=None, times=None, keep=None) -> list:
     """tSNR map (mean over sd of the linearly detrended series) and its median by region.
 
     The map is NaN outside M, where the sd is 0 and where a value is missing. ``labels`` is a
     3D label volume (0 is background), ``names`` maps label to region name. ``times`` are the times
     of the volumes in any unit (None: evenly spaced); give them when ``data`` holds the kept
     volumes of a censored run only, so that the trend is a line in time over the gaps too.
+    ``keep`` (boolean, one per volume; None: all) takes these volumes of ``data`` block by block,
+    so that the caller makes no copy of the series; ``times`` are then those of the kept ones.
     """
     data, mask = _series_and_mask(data, mask)
-    n = data.shape[3]
+    use = _kept(keep, data.shape[3])
+    n = int(use.sum())
     if times is not None:
         times = _curve(times, "times", n)
         if not (np.isfinite(times).all() and (np.diff(times) > 0).all()):
@@ -699,6 +702,8 @@ def tsnr(data, mask, labels=None, names: Optional[Mapping[int, str]] = None, pro
         return [map_item, table]
     out = np.full(mask.shape, np.nan)
     for at, y in _blocks(data, np.nonzero(mask), "tSNR", progress, cancel):
+        # in C order whatever the layout of ``data``, so that the sums round alike
+        y = np.ascontiguousarray(y if n == use.size else y[:, use])
         finite = np.isfinite(y).all(axis=1)
         y = np.where(finite[:, None], y, 0.0)
         sd = np.sqrt((_detrend(y, times) ** 2).sum(axis=1) / (n - 1))

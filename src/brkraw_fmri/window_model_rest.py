@@ -12,13 +12,12 @@ from __future__ import annotations
 import json
 import logging
 import math
-import os
 import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 
@@ -26,7 +25,8 @@ from .window_model_analysis import Say, Told, _moved, _plain, _read, preprocesse
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["StepRest", "RestMaps", "SeedMap", "write_more", "read_rest", "region_names",
+__all__ = ["StepRest", "RestMaps", "SeedMap", "write_kept", "kept_result", "read_rest",
+           "region_names",
            "seed_ball", "SEED_WINDOW", "specificity_of", "specificity_rows", "specificity_table",
            "specificity_panel", "map_colors"]
 
@@ -95,34 +95,9 @@ class RestMaps:
 
 # -- the files of step 2 -----------------------------------------------------------
 
-def _write_series(path: str, data: np.ndarray) -> List[str]:
-    """Write a series as int16 with a scale of its own for every voxel; returns the two files.
-
-    With one scale for all, as in the file the viewer shows, a voxel with little signal beside
-    bright ones would lose its course over time, and with it its value in every map.
-    """
-    stored = np.empty(data.shape, dtype=np.int16)
-    scale = np.empty(data.shape[:3] + (2,))  # step and middle
-    for x in range(data.shape[0]):
-        block = np.asarray(data[x], dtype=float)
-        finite = np.isfinite(block)
-        some = finite.any(axis=-1)
-        low = np.where(some, np.where(finite, block, np.inf).min(axis=-1), 0.0)
-        high = np.where(some, np.where(finite, block, -np.inf).max(axis=-1), 0.0)
-        step = (high - low) / (2 * _TOP)
-        step[~(step > 0)] = 1.0
-        middle = low + (high - low) / 2.0
-        counts = np.rint((np.where(finite, block, 0.0) - middle[..., None]) / step[..., None])
-        stored[x] = np.where(finite, np.clip(counts, -_TOP, _TOP), _NO_VALUE)
-        scale[x] = np.stack([step, middle], axis=-1)
-    files = [path + ".npy", path + "_scale.npy"]
-    for file, values in zip(files, (stored, scale)):
-        np.save(file, values)
-    return files
-
-
 def _read_series(path: str) -> np.ndarray:
-    """The float32 series of :func:`_write_series`."""
+    """The float32 series of the int16 form that earlier versions kept: ``path``.npy with a
+    scale of its own for every voxel in ``path``_scale.npy."""
     stored = np.load(path + ".npy", mmap_mode="r")
     scale = np.load(path + "_scale.npy").astype(np.float32)
     out = np.empty(stored.shape, dtype=np.float32)
@@ -135,37 +110,88 @@ def _read_series(path: str) -> np.ndarray:
     return out
 
 
-def write_more(folder: str, result: Any) -> Tuple[List[str], List[str]]:
-    """Write what the resting-state step reads of step 2: (names of the series, their files).
+_UNKNOWN_FORM = "The result of step 2 is in a form that this version cannot read."
 
-    ``unsmoothed`` is left out when nothing was smoothed.
+
+def write_kept(files: Mapping[str, Any], affine: np.ndarray, tr: float,
+               meta: Mapping[str, Any]) -> List[str]:
+    """Write the JSON of a result of step 2 in the float32 form, last; returns every file of it.
+
+    ``files``: role ("series", "cleaned", "unsmoothed", "normalized") -> the float32 file of the
+    cache that holds it. ``meta`` has "more" at rest, where the shown file is that of "cleaned",
+    else that of "series". The shown file comes first, then its JSON.
     """
-    Path(folder).mkdir(parents=True, exist_ok=True)
-    names, files = [], []
-    for name in ("cleaned", "series", "unsmoothed"):
-        data = getattr(result, name)
-        if name == "unsmoothed" and (data is None or data is result.series):
-            continue
-        files += _write_series(os.path.join(folder, "rest_" + name), data)
-        names.append(name)
-    return names, files
+    from . import __version__ as version
+    from .held import Held
+    from .viewer import CACHE_VERSION, _jsonable
+
+    paths = {role: Path(path) for role, path in files.items()}
+    shown = paths["cleaned" if "more" in meta else "series"]
+    doc = dict(meta, version=CACHE_VERSION, kind="preprocessed", key="preprocessed",
+               data_id="series", tr=tr, shape=list(Held.open(shown).shape), dtype="float32",
+               affine=np.asarray(affine, dtype=float).tolist(), created=time.time(),
+               brkraw_fmri_version=version, form="float32",
+               files={role: path.name for role, path in paths.items()})
+    beside = shown.with_suffix(".json")
+    part = beside.with_name(beside.name + ".part")
+    part.write_text(json.dumps(doc, default=_jsonable, indent=1))
+    part.replace(beside)
+    return list(dict.fromkeys(str(path) for path in (shown, beside, *paths.values())))
 
 
-def write_normalized(folder: str, data: np.ndarray) -> List[str]:
-    """Write the normalized series of a task beside the file of its series, which the GLM reads."""
-    Path(folder).mkdir(parents=True, exist_ok=True)
-    return _write_series(os.path.join(folder, "task_normalized"), data)
+@dataclass(eq=False)
+class Kept:
+    """A kept result of step 2: what lies in the JSON, and its series."""
+
+    meta: Dict[str, Any]
+    names: Tuple[str, ...]  # the roles that are there
+    series: Callable[[str], np.ndarray]  # of a role
+    shown: Callable[[], np.ndarray]  # of the file itself
+
+
+def kept_result(path: Any) -> Kept:
+    """The result of step 2 whose shown file is ``path``; nothing of a series is read yet.
+
+    The one place that knows the two forms. With the mark "form": "float32" a series is the
+    read-only mapped array of its file; without it the int16 form of earlier versions is decoded.
+    """
+    from .viewer import FmriController
+
+    file = Path(path)
+    meta = json.loads(file.with_suffix(".json").read_text())
+    form, rest = meta.get("form"), "more" in meta
+    if form == "float32":
+        from .held import Held
+
+        def mapped(name: str) -> np.ndarray:
+            return Held.open(file.with_name(name))._mapped()
+
+        names = meta["files"]
+        return Kept(meta, tuple(names), lambda role: mapped(names[role]),
+                    lambda: mapped(file.name))
+    if form is not None:
+        raise ValueError(_UNKNOWN_FORM)
+
+    def shown() -> np.ndarray:
+        return FmriController._cache_read(file)[0]
+
+    if rest:
+        return Kept(meta, tuple(meta["more"]),
+                    lambda role: _read_series(str(file.with_name("rest_" + role))), shown)
+    beside = file.with_name("task_normalized")
+    names = ("series",) + (("normalized",) if Path(str(beside) + ".npy").is_file() else ())
+    return Kept(meta, names,
+                lambda role: shown() if role == "series" else _read_series(str(beside)), shown)
 
 
 def shown_series(path: str) -> Optional[np.ndarray]:
     """The normalized series of the result of step 2 whose file is ``path``; None: that file is
     what is shown."""
-    file = Path(path)
-    meta = json.loads(file.with_suffix(".json").read_text())
-    beside = file.with_name("rest_cleaned" if "more" in meta else "task_normalized")
-    if "normalize" not in meta["record"] or not Path(str(beside) + ".npy").is_file():
+    kept = kept_result(path)
+    name = "cleaned" if "more" in kept.meta else "normalized"
+    if "normalize" not in kept.meta["record"] or name not in kept.names:
         return None
-    return _read_series(str(beside))
+    return kept.series(name)
 
 
 def read_rest(path: str, unsmoothed: bool = True) -> Tuple[Any, np.ndarray]:
@@ -174,9 +200,9 @@ def read_rest(path: str, unsmoothed: bool = True) -> Tuple[Any, np.ndarray]:
     ``path`` is the file the viewer shows; the series are read from those beside it. The ``model``
     is missing: :func:`_with_model` makes it, once the voxels are known.
     """
-    file = Path(path)
-    meta = json.loads(file.with_suffix(".json").read_text())
-    read = {name: _read_series(str(file.with_name("rest_" + name))) for name in meta["more"]
+    kept = kept_result(path)
+    meta = kept.meta
+    read = {name: kept.series(name) for name in meta["more"]
             if unsmoothed or name != "unsmoothed"}
     made, affine = preprocessed(read["series"], meta)
     return replace(made, cleaned=read["cleaned"],

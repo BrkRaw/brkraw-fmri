@@ -17,7 +17,7 @@ of the study with their mode, their state per step and what comes next. **Run al
 built yet.
 
 A click on the title of a part opens it. Its dot and word say how far it is: white is not done, blue
-is running, green is done, and orange asks you to look or to run again. **Results ▸** opens the panel
+is running, green is done, and orange asks you to look or to run again. The **Results** button opens the panel
 with curves, tables and pictures. Longer messages go to the Log of the viewer.
 
 ## Scan and position
@@ -98,6 +98,12 @@ makes no result. Press **Run**. Done: the part says `done`, and **Show result** 
 corrected** open the series in the viewer.
 
 For a task scan, motion, filter and signals are applied in the model of step 4.
+
+Steps 2 and 3 correct motion from file to file, and step 2 runs its other steps from file to file too: in Rust
+with the compiled Rust part, in numpy without it (then the model and the normalization read the whole series).
+The window keeps its working files as float32 in `<brkraw cache>/fmri/`: a copy of the scan and the motion
+correction of step 3 in the folder of the scan, and the series of step 2 in the run folder. Each takes
+voxels x volumes x 4 bytes per scan. **Save** keeps results outside the cache.
 
 When it cannot run: **Confirm** step 1 first if you began it. A step 1 that you did not touch is
 passed over. **Global signal** needs a brain mask.

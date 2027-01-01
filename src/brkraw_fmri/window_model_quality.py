@@ -9,13 +9,12 @@ its own stage and scan only. All numbers come from :mod:`brkraw_fmri.quality`, m
 from __future__ import annotations
 
 import copy
-import json
 import logging
+import os
 import threading
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -31,6 +30,7 @@ from .window_model_rest import (
     COLOR_RULE,
     _spread,
     _with_model,
+    kept_result,
     read_rest,
     specificity_claim,
     specificity_of,
@@ -439,7 +439,7 @@ def _step_two_motion(file: str, shape: Sequence[int], affine: np.ndarray, leave_
     """The motion that a run of step 2 (its result ``file``) estimated from this series with
     fitting settings; None when there is none, also for motion from a file."""
     try:
-        meta = json.loads(Path(file).with_suffix(".json").read_text())
+        meta = kept_result(file).meta
         record = meta["record"]
         settings = record["settings"]
         if (record["motion_from"] != "realign" or settings["slice_times"] is not None
@@ -719,7 +719,7 @@ class StepQuality:
                     why = "not computed: a scan of one slice has no motion estimate"
             estimate = stage == BEFORE and known is None and not why
             if estimate:
-                loaded.moved = None  # no second series is held
+                self._forget_moved(loaded)  # no second series is held
             space = self._space()
         except Exception as exc:  # noqa: BLE001 - said in plain words
             self._qc_run = None
@@ -730,6 +730,10 @@ class StepQuality:
             return
 
         order = self.motion_file_note() if stage == AFTER else ""
+        ident, turn = (loaded.key, key), self._scan_turn
+        from .window_model import _cache_root
+
+        moved_file = os.path.join(_cache_root(), session.key, "moved-%s.nii" % uuid.uuid4().hex)
 
         found: Dict[str, Any] = {}
 
@@ -746,9 +750,17 @@ class StepQuality:
                         report(label, 0.6 + 0.4 * fraction)
 
                     try:
-                        moved = steps.realign_held(
-                            np.asarray(raw)[..., leave_out:], space_of.voxel_size(affine),
-                            reference, progress=part, cancel=stop)
+                        def wrote(label: str, fraction: float) -> None:
+                            part(label, 0.2 * fraction)
+
+                        def estimated(label: str, fraction: float) -> None:
+                            part(label, 0.2 + 0.8 * fraction)
+
+                        scan = self._scan_held(ident, turn, raw, affine, tr, wrote, stop)
+                        moved = steps.realign_held_file(
+                            scan.after(leave_out), moved_file, space_of.voxel_size(affine),
+                            reference, progress=estimated, cancel=stop,
+                            floating=True)  # step 2 may keep it as a result
                         found["moved"], params = moved, moved.params
                     except (Cancelled, common.Cancelled):
                         raise
@@ -762,17 +774,27 @@ class StepQuality:
                     made.notes += ("Motion file %s." % order,)
                 return made
             except (Cancelled, common.Cancelled):
+                self._cache.remove(moved_file)
                 return None
+            except BaseException:
+                self._cache.remove(moved_file)
+                raise
 
         def done(result: Any, error: Optional[BaseException]) -> None:
             if self._qc_run is not run:
+                self._cache.remove(moved_file)
                 return
             self._qc_run = None
-            moved = found.get("moved")
+            moved, taken = found.get("moved"), False
             if moved is not None:
                 loaded.motion_found[sign] = moved.params
-                if loaded is self._loaded and key == self.key:  # the series of the shown scan only
+                # the series of the shown scan only, of a step that ended well
+                if (loaded is self._loaded and key == self.key and error is None
+                        and result is not None):
                     loaded.moved = {"signature": sign, "space": space, "realigned": moved}
+                    taken = True
+            if not taken:
+                self._cache.remove(moved_file)
             if error is not None:
                 self._say2(loaded, key, _plain(error, "The report was"), "message3")
             elif result is not None:
@@ -781,6 +803,7 @@ class StepQuality:
                 self.changed()
 
         def canceled() -> None:
+            self._cache.remove(moved_file)  # once the thread has ended
             if self._qc_run is run:
                 self._qc_run = None
 

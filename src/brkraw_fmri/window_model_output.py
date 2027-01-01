@@ -96,13 +96,12 @@ from .window_model_quality import (
 from .window_model_rest import (
     RestMaps,
     SeedMap,
-    _read_series,
+    kept_result,
     map_colors,
     shown_series,
     specificity_of,
     specificity_table,
-    write_more,
-    write_normalized,
+    write_kept,
 )
 
 logger = logging.getLogger(__name__)
@@ -242,13 +241,13 @@ def _mask_files(stem: str, part: Mapping[str, Any]) -> _Files:
 
 def _series_files(stem: str, part: Mapping[str, Any]) -> _Files:
     """The series of step 2, from its files in the cache."""
-    from .viewer import FmriController
-
     file = Path(part["file"])
-    data, meta = FmriController._cache_read(file)
-    series = {"series": data}
-    if "more" in meta:  # resting state: the shown file has one scale for all voxels
-        series = {name: _read_series(str(file.with_name("rest_" + name))) for name in meta["more"]}
+    kept = kept_result(file)
+    meta = kept.meta
+    if "more" in meta:  # resting state
+        series = {name: kept.series(name) for name in meta["more"]}
+    else:
+        series = {"series": kept.shown()}
     normalized = None if "more" in meta else shown_series(str(file))
     if normalized is not None:  # of a task: what is shown; "series" is what the GLM reads
         series["normalized"] = normalized
@@ -875,25 +874,30 @@ def _read_labels(record: Mapping[str, Any], shape: Sequence[int],
 def _read_preprocessed(saved: _Saved, folder: str, masked: bool) -> Dict[str, Any]:
     """The series, written to the cache ``folder`` as step 2 leaves them there. ``masked``: the mask
     of the save was read."""
-    from .viewer import FmriController
+    from .held import _write_float
 
     series, affine, facts = saved.image("series")
     if facts["cache"]["record"].get("mask") == "given" and not masked:
         raise ValueError(_LACKS % _MASK)
-    meta, shown, more = dict(facts["cache"]), series, []
+    meta, roles = dict(facts["cache"]), {"series": series}
     if saved.has("cleaned"):
-        shown = saved.image("cleaned")[0]
-        meta["more"], more = write_more(folder, SimpleNamespace(
-            cleaned=shown, series=series,
-            unsmoothed=saved.image("unsmoothed")[0] if saved.has("unsmoothed") else None))
+        roles["cleaned"] = saved.image("cleaned")[0]
+        if saved.has("unsmoothed"):
+            roles["unsmoothed"] = saved.image("unsmoothed")[0]
+        meta["more"] = [n for n in ("cleaned", "series", "unsmoothed") if n in roles]
     if saved.has("normalized"):
-        more += write_normalized(folder, saved.image("normalized")[0])
-    FmriController._cache_write(Path(folder), "series", "preprocessed", shown, affine,
-                                float(facts["RepetitionTime"]), meta)
+        roles["normalized"] = saved.image("normalized")[0]
+    tr = float(facts["RepetitionTime"])
+    Path(folder).mkdir(parents=True, exist_ok=True)
+    made = {}
+    for role, data in roles.items():
+        path = Path(folder) / ("%s-%s.nii" % (role, uuid.uuid4().hex))
+        _write_float(path, np.asarray(data), np.asarray(affine, dtype=float), tr)
+        made[role] = path
+    files = write_kept(made, affine, tr, meta)
     motion = facts["motion"]
     return {
-        "series": series, "files": [str(f) for f in FmriController._cache_paths(
-            Path(folder), "series", "preprocessed")] + more,
+        "series": series, "files": files,
         **_read_choices(facts, series.shape[:3]),
         "result": {"folder": folder, "motion": None if motion is None else np.array(motion),
                    "censor": np.array(facts["censor"], dtype=bool), "dof": facts["dof"],
@@ -1968,7 +1972,7 @@ class StepOutput:
             self._say5(loaded, key, said(Say.NOT_OPENED + ".", why or "choose a folder"))
             self.on_change()
             return
-        from .window_model import _cache_root, _drop_run
+        from .window_model import _cache_root
 
         cache = os.path.join(_cache_root(), key, "preprocess-opened-%s" % uuid.uuid4().hex)
         notes: List[str] = []  # what is left out
@@ -1977,7 +1981,7 @@ class StepOutput:
             """Remove the series written for the saves, but not the folder ``kept``."""
             for one in Path(cache).parent.glob(Path(cache).name + "-*"):
                 if str(one) != kept:
-                    _drop_run(str(one))
+                    self._cache.remove(str(one))
 
         def work(stop: threading.Event, report: Any) -> Dict[str, Any]:
             try:
@@ -1985,6 +1989,8 @@ class StepOutput:
                 if not saved:
                     raise ValueError(_NOTHING % (asked[2], folder))
                 drop(saved["folder"])
+                if stop.is_set():  # canceled, or the window was closed
+                    drop()
                 return saved
             except BaseException:
                 drop()

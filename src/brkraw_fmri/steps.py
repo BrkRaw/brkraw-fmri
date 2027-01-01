@@ -1237,11 +1237,13 @@ class _Files:
             self.drop(path)
 
 
-def realign_held_file(source, out, voxel, reference="mean", progress=None, cancel=None) -> Realigned:
+def realign_held_file(source, out, voxel, reference="mean", progress=None, cancel=None,
+                      floating=False) -> Realigned:
     """:func:`realign_held` from file to file: ``series`` of the result is the ``held.Held`` of ``out``.
 
     ``source`` is a ``held.Held`` or the path of an uncompressed NIfTI; for a series without its
-    first volumes give ``Held.open(path).after(leave_out)``.
+    first volumes give ``Held.open(path).after(leave_out)``. ``floating``: ``out`` is float32,
+    as a series that ``preprocess_files`` keeps as a result has to be.
     """
     _hooks(progress, cancel)
     image = _file_source(source)
@@ -1260,7 +1262,8 @@ def realign_held_file(source, out, voxel, reference="mean", progress=None, cance
         reference = _whole("reference", reference, allowed, lambda v: 0 <= v < image.shape[3])
     elif reference not in ("mean", "first"):
         raise _bad("reference", reference, allowed)
-    return _realign_into(image, out, size, reference, progress, cancel, False)
+    return _realign_into(image, out, size, reference, progress, cancel,
+                         _flag("floating", floating))
 
 
 def _realign_into(source, out, voxel, reference, progress, cancel, floating) -> Realigned:
